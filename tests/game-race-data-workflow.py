@@ -29,6 +29,8 @@ class GameRaceDataTests(unittest.TestCase):
             db.executescript('''CREATE TABLE race_instance(id INTEGER, race_id INTEGER, time INTEGER);
                 CREATE TABLE race(id INTEGER, course_set INTEGER, grade INTEGER);
                 CREATE TABLE race_course_set(id INTEGER);
+                CREATE TABLE single_mode_program(id INTEGER,race_instance_id INTEGER);
+                INSERT INTO single_mode_program VALUES (2624,678901);
                 CREATE TABLE private_account(secret TEXT);
                 INSERT INTO private_account VALUES ('DO_NOT_EXPORT');
                 INSERT INTO race_course_set VALUES (10701);
@@ -37,16 +39,59 @@ class GameRaceDataTests(unittest.TestCase):
         self.reader = GameRaceData(lambda: (self.path,))
         self.base = json.dumps({'raceInstances': {'42': 10606}, 'raceInstanceConditions': {}}).encode()
 
+    def test_reference_report_tracks_changed_definitions_and_ids(self):
+        import runpy
+        script = Path(__file__).resolve().parents[1] / 'scripts/refresh-grandmasters.py'
+        compare = runpy.run_path(str(script))['compare_references']
+        data = {'installedGameRaceSource': {'sha256': 'test'}, 'skills': {'1': 20, '2': 7, '3': 4}}
+        after = dict(data, skills={'1': 19, '2': 7, '4': 4})
+        self.assertEqual(compare(data, after)['tables']['skills'],
+                         {'total': 3, 'changed': ['1'], 'added': ['4'], 'removed': ['3']})
+        self.assertEqual(compare(data, data)['tables']['skills'], {'total': 3})
+
     def test_default_discovery_and_projection(self):
         with patch.dict(os.environ, {'LOCALAPPDATA': str(self.root / 'Local'), 'USERPROFILE': str(self.root / 'profile')}):
             self.assertEqual(master_candidates()[0], self.path)
             actual = GameRaceData().metadata(self.base)
         value = json.loads(actual)
         self.assertEqual(value['raceInstances']['678901'], 10701)
+        self.assertEqual(value['racePrograms']['2624'], 678901)
         self.assertEqual(value['raceInstanceConditions']['678901'], {'grade': 100, 'time': 2})
         self.assertEqual(value['installedGameRaceSource']['sha256'], hashlib.sha256(self.path.read_bytes()).hexdigest())
         self.assertNotIn('DO_NOT_EXPORT', actual.decode())
         self.assertNotIn(str(self.path), actual.decode())
+
+    def test_exact_archive_recovers_career_without_changing_storage(self):
+        service = Service.__new__(Service)
+        service.inbox = self.root / 'races'
+        service.inbox.mkdir()
+        service.game_race_data = self.reader
+        service.reference_data = type('Reference', (), {'assets': {'metadata.json': self.base,
+            'courses.json': b'{"10701":{"distance":1200}}'}, 'status': {}})()
+        service._summary_reference_key = None
+        service._race_metadata = {}
+        entry = {'race_category':'other', 'race_scenario':'recorded-scenario', 'captured_at':'2026-12-02T19:22:07.345+00:00'}
+        race_path = service.inbox / 'observed-example.json'
+        original = json.dumps(entry).encode()
+        race_path.write_bytes(original)
+        folder = self.root / 'cache/responses'
+        folder.mkdir(parents=True)
+        archive = {'status':200, 'route':'/\x75mamusume/single_mode_venus/venus_race_start',
+                   'body':{'data':{'venus_data_set':{'race_scenario':'different', 'race_start_info':{'program_id':2624}}}}}
+        path = folder / '20261202T192207-00000000.json'
+        path.write_text(json.dumps(archive))
+        self.assertIsNone(service.archived_career_program(entry))
+        archive['body']['data']['venus_data_set']['race_scenario'] = entry['race_scenario']
+        path.write_text(json.dumps(archive))
+        row = service.races(summary=True)['races'][0]
+        self.assertEqual((row['category'], row['raceInstanceId'], row['courseId'], row['distance']), ('career',678901,10701,1200))
+        detail = service.races(wanted=row['id'])[0]
+        self.assertEqual(detail['data'], [entry])
+        self.assertEqual(row['sha256'], hashlib.sha256(original).hexdigest())
+        self.assertEqual(race_path.read_bytes(), original)
+        archive['body']['data']['venus_data_set']['race_start_info']['program_id'] = 2625
+        (folder / '20261202T192207-00000001.json').write_text(json.dumps(archive))
+        self.assertIsNone(service.archived_career_program(entry))
 
     def test_refresh_and_missing_or_corrupt_database(self):
         original = self.reader.metadata(self.base)
@@ -123,7 +168,7 @@ class GameRaceDataTests(unittest.TestCase):
 
     def test_program_context_and_simulation_cache_refresh(self):
         with closing(sqlite3.connect(self.path)) as db, db:
-            db.executescript('CREATE TABLE single_mode_program(id INTEGER,race_instance_id INTEGER); INSERT INTO single_mode_program VALUES (77,678901);')
+            db.executescript('INSERT INTO single_mode_program VALUES (77,678901);')
         context = self.reader.context({'race_horse_data_array': [], 'race_program_id': 77})
         self.assertEqual(context['raceInstanceId'], 678901)
         capture = {'race_horse_data_array': [], 'race_instance_id': 678901}

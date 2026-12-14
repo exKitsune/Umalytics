@@ -4,6 +4,7 @@ from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 root = Path(SPECPATH).parent
 datas = [(str(root / 'public' / 'data'), 'dist/data')]
+datas += [(str(root / 'src/data' / name), 'src/data') for name in ('grandmasters.json','career-reference.json','advisor-reference.json')]
 datas += [(str(root / 'simulation' / 'engine-registry.json'), 'simulation')]
 if (root / 'simulation' / 'installed-bundles.json').is_file():
     datas += [(str(root / 'simulation' / 'installed-bundles.json'), 'simulation'),
@@ -17,7 +18,7 @@ datas += [(str(root / 'desktop' / name), 'desktop')
 # App releases have their own identity, outside this stable collector artifact.
 datas += [(str(root / '.cache/collector-build/build-info.json'), 'desktop')]
 datas += [(str(root / 'scripts' / 'proxy' / name), 'scripts/proxy')
-          for name in ('observer.py', 'race_extract.py', 'uma_envelope.py', 'development_capture.py')]
+          for name in ('observer.py', 'career_projection.py', 'race_extract.py', 'uma_envelope.py', 'development_capture.py')]
 datas += [(str(root / 'simulation/analysis'), 'simulation/analysis')]
 datas += [(str(root / '.cache/analysis-runtime/LICENSE'), 'analysis-runtime')]
 binaries = [(str(root / '.cache/analysis-runtime/node.exe'), 'analysis-runtime')]
@@ -29,7 +30,7 @@ for package in ('mitmproxy', 'mitmproxy_rs', 'msgpack', 'cryptography'):
     hiddenimports += package_hidden
 hiddenimports += collect_submodules('aioquic')
 
-a = Analysis([str(root / 'desktop' / 'service.py')], pathex=[str(root)], binaries=binaries,
+a = Analysis([str(root / 'desktop' / 'service.py')], pathex=[str(root),str(root / "scripts/proxy")], binaries=binaries,
              datas=datas, hiddenimports=hiddenimports, hookspath=[], hooksconfig={},
              runtime_hooks=[], excludes=['tkinter', 'IPython', 'pytest'], noarchive=False)
 pyz = PYZ(a.pure)

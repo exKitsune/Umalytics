@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {equipSkill,withOwnUnique,ownInherited,outfitUniques,editorSkillName} from '../src/sandbox/editor';
+import {equipSkill,withOwnUnique,ownInherited,outfitUniques,displaySkills,editorSkillName} from '../src/sandbox/editor';
 import type {ReferenceData} from '../src/data/reference';
 import {blankUma,participant} from '../src/sandbox/model';
 import {defaultAptitudes,buildAptitudes,syncParticipantAptitudes,setRaceAptitude,replaceParticipantBuild,runnerAptitudes} from '../src/sandbox/aptitudes';
@@ -42,7 +42,9 @@ for(const id of ownInherited(saved.cardId))equipped=equipSkill(equipped,id,refer
 assert.ok(!equipped.skills.some(s=>ownInherited(saved.cardId).includes(s.id)),'Cannot equip inherited version of own unique');
 assert.deepEqual(equipped.skills[0],unique,'Own unique stays first and preserves its level');
 const another=outfitUniques(reference,100101)[0];if(another){equipped=equipSkill(equipped,another,reference);assert.ok(!equipped.skills.some(s=>s.id===another));}
-const names=equipped.skills.slice(1).map(s=>editorSkillName(reference,s.id));assert.deepEqual(names,[...names].sort((a,b)=>a.localeCompare(b)));
+const order=equipped.skills.map(s=>s.id);
+const names=displaySkills(equipped,reference).slice(1).map(s=>editorSkillName(reference,s.id));assert.deepEqual(names,[...names].sort((a,b)=>a.localeCompare(b)));
+assert.deepEqual(equipped.skills.map(s=>s.id),order,'Display sorting cannot alter simulation order');
 const dirty={...equipped,skills:[...equipped.skills,{id:200331,level:1},{id:200332,level:1},{id:200332,level:1}]};
 const clean=withOwnUnique(dirty,reference);assert.equal(clean.skills.filter(s=>reference.metadata.skills[s.id]?.groupId===20033).length,1);
 assert.deepEqual(withOwnUnique(clean,reference),clean,'Normalization is idempotent and covers loaded builds/templates');

@@ -1,0 +1,1764 @@
+--- a/src/activation_conditions.rs
++++ b/src/activation_conditions.rs
+@@ -999,7 +999,7 @@
+     Ok((rmap_one(&mapped, |r| r.intersect(&half_bounds)), None))
+ }
+ 
+-fn gate_block(gate_number: i64, num_umas: i64) -> i64 {
++pub(crate) fn gate_block(gate_number: i64, num_umas: i64) -> i64 {
+     if num_umas < 1 || gate_number < 0 || gate_number >= num_umas { return 1; }
+     if num_umas <= 8 { return gate_number + 1; }
+     // Extracted client table through 18; balanced extension for custom rooms.
+@@ -1403,6 +1403,8 @@
+     Or(Box<Op>, Box<Op>, SamplePolicy),
+ }
+ 
++include!("advisor/conditions.rs");
++
+ impl Op {
+     pub fn sample_policy(&self) -> &SamplePolicy {
+         match self {
+@@ -1414,13 +1416,16 @@
+     }
+ 
+     pub fn apply(&self, regions: &[Region], course: &CourseData, horse: &HorseParameters, extra: &RaceParametersWithSkillId) -> CondResult<(Vec<Region>, OptCond)> {
+-        self.apply_sampled(regions, course, horse, extra, &[])
++        self.apply_sampled(regions, course, horse, extra, &[], &mut None)
+     }
+ 
++    pub(crate) fn checkout_apply(&self,regions:&[Region],course:&CourseData,horse:&HorseParameters,extra:&RaceParametersWithSkillId,out:&mut Rules) -> CondResult<(Vec<Region>, OptCond)>{
++        self.apply_sampled(regions,course,horse,extra,&[],&mut Some(out))
++    }
+     fn apply_sampled(&self, regions: &[Region], course: &CourseData, horse: &HorseParameters, extra: &RaceParametersWithSkillId,
+-        sampled: &[crate::retail_initialization::Windows]) -> CondResult<(Vec<Region>, OptCond)> {
++        sampled: &[crate::retail_initialization::Windows], rule:&mut Option<&mut Rules>) -> CondResult<(Vec<Region>, OptCond)> {
+         match self {
+-            Op::Shared(root, windows) => root.apply_sampled(regions, course, horse, extra, windows),
++            Op::Shared(root, windows) => root.apply_sampled(regions, course, horse, extra, windows, rule),
+             Op::Sampled(index) => Self::apply_windows(&sampled[*index], regions),
+             Op::Fixed(crate::retail_initialization::Windows::Lottery(enabled)) =>
+                 Ok((if *enabled {regions.to_vec()} else {Vec::new()},None)),
+@@ -1438,6 +1443,7 @@
+                     CmpKind::Gte => &cond.filter_gte,
+                 };
+                 let (windows, predicate) = f(regions, *arg, course, horse, extra)?;
++                if predicate.is_some(){if let Some(plan)=rule{plan.add(name,*kind,*arg);}}
+                 let operator = match kind { CmpKind::Eq => "==", CmpKind::Neq => "!=", CmpKind::Lt => "<", CmpKind::Lte => "<=", CmpKind::Gt => ">", CmpKind::Gte => ">=" };
+                 crate::decision_trace::event("static-condition", || crate::json::obj(vec![
+                     ("predicate", crate::json::Value::String(name.clone())), ("operator", crate::json::Value::String(operator.into())),
+@@ -1452,8 +1458,8 @@
+                 Ok((windows, predicate))
+             }
+             Op::And(left, right, _) => {
+-                let (leftval, leftcond) = left.apply_sampled(regions, course, horse, extra, sampled)?;
+-                let (rightval, rightcond) = right.apply_sampled(&leftval, course, horse, extra, sampled)?;
++                let (leftval, leftcond) = left.apply_sampled(regions, course, horse, extra, sampled, rule)?;
++                let (rightval, rightcond) = right.apply_sampled(&leftval, course, horse, extra, sampled, rule)?;
+                 match (leftcond, rightcond) {
+                     (None, None) => Ok((rightval, None)),
+                     (Some(cond), None) | (None, Some(cond)) => Ok((rightval, Some(cond))),
+@@ -1464,8 +1470,12 @@
+                 }
+             }
+             Op::Or(left, right, _) => {
+-                let (leftval, leftcond) = left.apply_sampled(regions, course, horse, extra, sampled)?;
+-                let (rightval, rightcond) = right.apply_sampled(regions, course, horse, extra, sampled)?;
++                let at=rule.as_ref().map_or(0,|v|v.terms.len());
++                let (leftval, leftcond) = left.apply_sampled(regions, course, horse, extra, sampled, rule)?;
++                if let Some(plan)=rule{plan.limits(at,&leftval);}
++                let at=rule.as_ref().map_or(0,|v|v.terms.len());
++                let (rightval, rightcond) = right.apply_sampled(regions, course, horse, extra, sampled, rule)?;
++                if !matches!(**right,Op::Or(..)){if let Some(plan)=rule{plan.limits(at,&rightval);}}
+                 let merged = union(&leftval, &rightval);
+                 let lc = leftcond.unwrap_or_else(|| std::rc::Rc::new(|_: &RaceSolver, _: Option<&RaceField>| true));
+                 let rc = rightcond.unwrap_or_else(|| std::rc::Rc::new(|_: &RaceSolver, _: Option<&RaceField>| true));
+--- a/src/advisor_batch.rs
++++ b/src/advisor_batch.rs
+@@ -1,70 +1 @@
+-use super::*;
+-use std::sync::{Arc, mpsc};
+-use std::sync::atomic::{AtomicUsize, Ordering};
+-
+-// Job-local immutable catalog and independent full rosters. Entries are never
+-// keyed by a caller-provided ID. The same threads keep their course caches.
+-struct Batch {
+-    entries: Vec<Value>,
+-    catalog: Value,
+-    next: AtomicUsize,
+-}
+-type Work = (Arc<Batch>, mpsc::Sender<(usize, Result<Value, String>)>);
+-
+-#[derive(Default)]
+-pub(super) struct Pool(Vec<mpsc::Sender<Work>>);
+-
+-fn run(entry: &Value, data: &Value, setups: &mut seed_sampling::SetupCache) -> Result<Value, String> {
+-    let mut request = entry.clone();
+-    let Value::Object(map) = &mut request else { return Err("Bad checkout".into()) };
+-    map.insert("skillData".into(), data.clone());
+-    let n = request.get_array("horses")?.len();
+-    if !matches!(n, 9 | 12) || request.get_i64("playerHorseIndex")? != 0 ||
+-        request.get("experimentalRetailRuntime").and_then(Value::as_bool) != Some(true) {
+-        return Err("Expected a complete retail lineup".into());
+-    }
+-    let seed = request.get_i64("seed")?;
+-    let race = setups.prepare(&request).ok_or("Could not prepare checkout")?;
+-    race.checkout(seed, request.get("omitPurchase").and_then(Value::as_str))
+-}
+-
+-fn serve(jobs: mpsc::Receiver<Work>) {
+-    let mut setups = seed_sampling::SetupCache::default();
+-    for (batch, replies) in jobs {
+-        loop {
+-            let i = batch.next.fetch_add(1, Ordering::Relaxed);
+-            let Some(entry) = batch.entries.get(i) else { break };
+-            if replies.send((i, run(entry, &batch.catalog, &mut setups))).is_err() { break; }
+-        }
+-    }
+-}
+-
+-impl Pool {
+-    pub(super) fn evaluate(&mut self, request: Value, threads: usize) -> Result<Value, String> {
+-        let Value::Object(mut map) = request else { return Err("Invalid batch".into()) };
+-        let Some(Value::Array(entries)) = map.remove("advisorRaces") else { return Err("Invalid races".into()) };
+-        let catalog = map.remove("skillData").ok_or("No catalog")?;
+-        let n = entries.len();
+-        if !(1..=384).contains(&n) || !(1..=32).contains(&threads) {
+-            return Err("Invalid checkout batch size".into());
+-        }
+-        let batch = Arc::new(Batch { entries, catalog, next: AtomicUsize::new(0) });
+-        let (tx, rx) = mpsc::channel();
+-        while self.0.len() < threads.min(n) {
+-            let (send, receive) = mpsc::channel();
+-            std::thread::Builder::new().name("advisor".into()).spawn(move || serve(receive))
+-                .map_err(|e| e.to_string())?;
+-            self.0.push(send);
+-        }
+-        for worker in self.0.iter().take(threads.min(n)) {
+-            worker.send((batch.clone(), tx.clone())).map_err(|_| "Advisor thread stopped")?;
+-        }
+-        drop(tx);
+-        let mut ordered = vec![Value::Null; n];
+-        for _ in 0..n {
+-            let (index, result) = rx.recv().map_err(|_| "Lost checkout race")?;
+-            ordered[index] = result?;
+-        }
+-        Ok(json::obj(vec![("advisorResults", Value::Array(ordered))]))
+-    }
+-}
++include!("advisor/batch.rs");
+--- a/src/api.rs
++++ b/src/api.rs
+@@ -43,6 +43,10 @@
+     /// Prepare a parsed request. `skills`, when given, must be the decoded
+     /// table of the request's `skillData` (or of the bundled table).
+     pub(crate) fn prepare(input: Value, skills: Option<Rc<SkillTable>>) -> Result<Self, String> {
++        Self::prepare_inner(input,skills,None)
++    }
++    pub(crate) fn prepare_inner(input:Value,skills:Option<Rc<SkillTable>>,cache:Option<&mut retail_initialization::SkillFactsCache>)->Result<Self,String>{
++        if cache.is_none() && input.get("advisorCompact").is_some(){return Err("Compact inputs are only accepted in Advisor batches".into());}
+         let (input, gate_perm) = gate_order(input)?;
+         let raw_skills = match input.get("skillData") {
+             Some(data) => data,
+@@ -75,6 +79,10 @@
+         let retail_sections = input.get("experimentalRetailSections").and_then(Value::as_bool) == Some(true);
+         let initialization = if input.get("experimentalRetailInitialization").and_then(Value::as_bool) == Some(true)
+             || retail_sections || retail_runtime {
++            if let Some(facts)=cache {
++                Some(retail_initialization::PreparedInitialization::for_checkout(&spec.horses,course,raw_skills,
++                    bundled_parameters()?.get("parameters").ok_or("Missing retail parameters")?,facts,spec.player_horse_index,input.get("advisorRolls"))?)
++            }else{
+             let horses = spec.horses.iter().map(|horse| {
+                 Ok(json::obj(vec![
+                     ("skills", Value::Array(horse.skills.iter().map(|(sid, level, _)| json::obj(vec![
+@@ -88,15 +96,23 @@
+             }).collect::<Result<Vec<_>, String>>()?;
+             Some(retail_initialization::PreparedInitialization::new(&horses, course, raw_skills,
+                 bundled_parameters()?.get("parameters").ok_or("Missing retail parameters")?)?)
+-        } else { None };
++        }} else { None };
+         Ok(Self { trace_diagnostics: input.get("traceDiagnostics").and_then(Value::as_bool) == Some(true), decision_trace: input.get("decisionTrace").and_then(Value::as_bool) == Some(true), spec, skills, initialization, retail_sections, retail_runtime,
+             world_geometry, startup_pass, retain_all_frames: input.get("retainAllFrames").and_then(Value::as_bool) == Some(true),
+             gate_perm, signature: input.get("dataSignature").cloned(), roster: None })
+     }
+ 
++    // The popularity table uses original lineup order. Apply it after the
++    // gate permutation and before building the retail field.
++    pub(super) fn checkout_ranks(&mut self, places: &[i32; 12]) {
++        for (i, horse) in self.spec.horses.iter_mut().enumerate() {
++            horse.popularity = places[self.gate_perm.as_ref().map_or(i, |v| v[i])];
++        }
++    }
++
+     /// The paired control consumes identical trigger and Wit draws, but
+     /// omits the endpoint before building solvers (including start modifiers).
+-    pub(super) fn checkout(mut self, seed: i64, omit: Option<&str>) -> Result<Value, String> {
++    pub(super) fn checkout(mut self, seed: i64, omit: Option<&str>, mut job: Option<&mut advisor_batch::Job>) -> Result<Value, String> {
+         self.spec.checkout = true;
+         self.signature = None;
+         if let Some(id) = omit {
+@@ -106,7 +122,8 @@
+             skills.remove(slot);
+             self.initialization.as_mut().ok_or("Missing retail setup")?.omit_delay(i, id);
+         }
+-        self.run_value(seed, false)
++        if let Some(j)=job.as_deref_mut(){ j.set_perm(self.gate_perm.as_deref()); }
++        self.run_inner(seed, false, job)
+     }
+ 
+     /// Run one independent seed with every mutable solver, RNG, timer and
+@@ -118,16 +135,19 @@
+     /// `run` as the worker's reply value. Without `capture_frames` the reply
+     /// carries no replay frames or frame metadata; every other key is unchanged.
+     pub(crate) fn run_value(&mut self, seed: i64, capture_frames: bool) -> Result<Value, String> {
++        self.run_inner(seed,capture_frames,None)
++    }
++    fn run_inner(&mut self,seed:i64,capture_frames:bool,job:Option<&mut advisor_batch::Job>) -> Result<Value,String> {
+         let _trace_session = decision_trace::Session::new(self.decision_trace, self.trace_diagnostics);
+         self.spec.seed = seed;
+-        let initialization = self.initialization.as_ref().map(|plan| {
++        let mut initialization = self.initialization.as_ref().map(|plan| {
+             let seed = i32::try_from(seed).map_err(|_| "Retail seed must be a signed 32-bit integer".to_string())?;
+             plan.initialize(seed)
+         }).transpose()?;
+         let mut value = race_solver_builder::with_skills(self.skills.clone(), || run_race(
+-            &self.spec, conditions(), initialization.as_ref(), self.retail_sections, self.retail_runtime,
++            &self.spec, conditions(), initialization.as_mut(), self.retail_sections, self.retail_runtime,
+             self.world_geometry.clone(), self.startup_pass, self.retain_all_frames, capture_frames, None,
+-            &mut self.roster))?;
++            &mut self.roster,job))?;
+         if let Value::Object(map) = &mut value {
+             map.insert("experimentalRetailInitialization".into(), Value::Bool(initialization.is_some()));
+             if let Some(signature) = &self.signature { map.insert("dataSignature".into(), signature.clone()); }
+--- a/src/condition_parser.rs
++++ b/src/condition_parser.rs
+@@ -220,26 +220,54 @@
+     parse_with_retail_runtime(conditions,s,retail,false)
+ }
+ 
++// The checkout path already owns the exact ordered trigger rows. Borrow
++// them when filling cached syntax and clone only the seed-specific windows.
++pub(crate) fn sampled_condition(
++    conditions: &'static BTreeMap<String, Condition>, s: &str,
++    triggers: &[&crate::retail_initialization::Trigger], runtime_phase: bool,
++) -> CondResult<Op> {
++    let context = (conditions as *const _ as usize, runtime_phase, true);
++    if let Some(result) = cached_condition(context, s, triggers.iter().copied()) {
++        return result;
++    }
++    let owned = triggers.iter().map(|t| (**t).clone()).collect();
++    parse_and_cache(conditions, s, Some(owned), context)
++}
++
++fn cached_condition<'a>(
++    context: ParseContext, s: &str,
++    mut triggers: impl Iterator<Item=&'a crate::retail_initialization::Trigger>,
++) -> Option<CondResult<Op>> {
++    let cached = PARSE_CACHE.with(|cache| cache.borrow().contexts.get(&context)
++        .and_then(|entries| entries.get(s)).cloned())?;
++    let mut windows = Vec::with_capacity(cached.sampled_nodes.len());
++    for (name, argument) in &cached.sampled_nodes {
++        let Some(trigger) = triggers.next() else {
++            return Some(Err(format!("Missing sampled retail trigger: {name}")));
++        };
++        if trigger.name != *name || trigger.argument != *argument {
++            return Some(Err("Sampled retail trigger differs from expression node".into()));
++        }
++        windows.push(trigger.windows.clone());
++    }
++    if triggers.next().is_some() {
++        return Some(Err("Unused sampled retail expression nodes".into()));
++    }
++    Some(Ok(Op::Shared(cached.root.clone(), windows)))
++}
++
+ pub fn parse_with_retail_runtime(conditions: &'static BTreeMap<String, Condition>, s: &str,
+     retail: Option<Vec<crate::retail_initialization::Trigger>>, runtime_phase:bool) -> CondResult<Op> {
+     let context = (conditions as *const _ as usize, runtime_phase, retail.is_some());
+-    let cached = PARSE_CACHE.with(|cache| cache.borrow().contexts.get(&context)
+-        .and_then(|entries| entries.get(s)).cloned());
+-    if let Some(cached) = cached {
+-        let mut triggers = retail.unwrap_or_default().into_iter();
+-        let mut windows = Vec::with_capacity(cached.sampled_nodes.len());
+-        for (name, argument) in &cached.sampled_nodes {
+-            let trigger = triggers.next().ok_or_else(|| format!("Missing sampled retail trigger: {name}"))?;
+-            if trigger.name != *name || trigger.argument != *argument {
+-                return Err("Sampled retail trigger differs from expression node".into());
+-            }
+-            windows.push(trigger.windows);
+-        }
+-        if triggers.next().is_some() {
+-            return Err("Unused sampled retail expression nodes".into());
+-        }
+-        return Ok(Op::Shared(cached.root.clone(), windows));
+-    }
++    if let Some(result) = cached_condition(context, s, retail.as_deref().unwrap_or_default().iter()) {
++        return result;
++    }
++    parse_and_cache(conditions, s, retail, context)
++}
++
++fn parse_and_cache(conditions: &'static BTreeMap<String, Condition>, s: &str,
++    retail: Option<Vec<crate::retail_initialization::Trigger>>, context: ParseContext) -> CondResult<Op> {
++    let runtime_phase = context.1;
+     // The first parse uses the original error ordering. Cache only successful
+     // syntax, then remove all runner-specific samples from the stored tree.
+     let sampled_nodes = retail.as_ref().map(|triggers| triggers.iter()
+--- a/src/hp_policy.rs
++++ b/src/hp_policy.rs
+@@ -40,7 +40,7 @@
+ pub struct GameHpState {
+     distance: f64,
+     base_speed: f64,
+-    ground_modifier: f64,
++    pub(crate) ground_modifier: f64,
+     rng: Rule30CARng,
+     pub max_hp: f64,
+     pub hp: f64,
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -19,6 +19,13 @@
+ mod api;
+ mod seed_sampling;
+ mod advisor_batch;
++mod checkout_state { include!(concat!(env!("OUT_DIR"), "/state.rs")); }
++#[cfg(advisor_cuda)]
++#[path = "advisor/device.rs"]
++mod advisor_driver;
++#[cfg(not(advisor_cuda))]
++#[path = "advisor/no_device.rs"]
++mod advisor_driver;
+ mod ffi;
+ pub use api::{PreparedRace, Simulation};
+ #[cfg(feature = "external-geometry")]
+@@ -161,7 +168,7 @@
+ 
+ fn load_skill_value(root: &Value) -> Result<SkillTable, String> {
+     let obj = root.as_object().ok_or("skill_data.json root must be an object")?;
+-    let mut out = BTreeMap::new();
++    let mut out = SkillTable::with_capacity(obj.len());
+     for (skill_id, raw) in obj {
+         let alternatives: Vec<SkillAlternative> = raw
+             .get_array("alternatives")?
+@@ -193,7 +200,8 @@
+         let priority = raw.get("priority").and_then(Value::as_f64).unwrap_or(0.0) as i32;
+         let race_inactive = raw.get("raceInactive").and_then(Value::as_bool).unwrap_or(false);
+         let is_general_skill = raw.get("isGeneralSkill").and_then(Value::as_bool).unwrap_or(true);
+-        out.insert(skill_id.clone(), SkillDef { rarity, priority, wisdom_check, alternatives, has_green_tag, race_inactive, is_general_skill });
++        let facts = race_solver_builder::CatalogFacts::inspect(skill_id, &alternatives);
++        out.insert(skill_id.clone(), SkillDef { facts, rarity, priority, wisdom_check, alternatives, has_green_tag, race_inactive, is_general_skill });
+     }
+     Ok(out)
+ }
+@@ -240,7 +248,8 @@
+     team_id: i64, chara_id: i64, fans: f64, wins: f64,
+ }
+ 
+-struct RaceSpec {
++struct RaceSpec {
++    solo_hp_drain: u8,
+     checkout: bool,
+     trace_conserve_power: bool,
+     experimental_later_stamina_mechanics: bool,
+@@ -301,8 +310,10 @@
+         return Err("playerHorseIndex must be an integer within the horse array.".to_string());
+     }
+     let player_horse_index = player_index as usize;
++    let compact = v.get("advisorCompact").and_then(Value::as_bool)==Some(true);
+     let mut horses = Vec::with_capacity(horses_raw.len());
+     for (i, h) in horses_raw.iter().enumerate() {
++        if compact { horses.push(advisor_batch::compact_horse(h.as_array().ok_or("Expected compact runner")?)?);continue;}
+         let team_rank = match h.get("teamRank") {
+             None => 0,
+             Some(value) => value.as_f64()
+@@ -348,7 +359,14 @@
+         None => false,
+         Some(value) => value.as_bool().ok_or("traceConservePower must be a boolean")?,
+     };
+-    Ok(RaceSpec { checkout: false, trace_conserve_power, seed, player_horse_index, course_id, ground, weather, season, time, grade, is_dirt_grade, horses, wisdom_checks, experimental_grid, single_mode, experimental_later_stamina_mechanics })
++    let solo_hp_drain = match v.get("soloHpDrainPercent") {
++        None => 0,
++        Some(value) if horses.len() == 1 && !compact => value.as_f64()
++            .filter(|n| n.fract() == 0.0 && (0.0..=30.0).contains(n))
++            .ok_or("Expected a whole HP percentage from 0 to 30")? as u8,
++        Some(_) => return Err("HP stress requires a solo time trial".into()),
++    };
++    Ok(RaceSpec { solo_hp_drain, checkout: false, trace_conserve_power, seed, player_horse_index, course_id, ground, weather, season, time, grade, is_dirt_grade, horses, wisdom_checks, experimental_grid, single_mode, experimental_later_stamina_mechanics })
+ }
+ 
+ /// `_STRATEGY_IDS.get(spec["horses"][i]["strategy"], 2)` in Python: an
+@@ -391,6 +409,7 @@
+         } else { None };
+         let mut styles = Vec::with_capacity(spec.horses.len());
+         let mut style_counts = [0; 4];
++        let definitions = spec.checkout.then(race_solver_builder::skills_table);
+         let mut skill_counts = BTreeMap::new();
+         let mut chara_ids = BTreeSet::new();
+         let mut team_totals = BTreeMap::<i64, [f64; 5]>::new();
+@@ -399,7 +418,14 @@
+             let style = Strategy::parse_str(&other.strategy_str)?;
+             styles.push(style);
+             style_counts[(style.base_running_style() - 1) as usize] += 1;
+-            let ids: BTreeSet<_> = other.skills.iter().map(|(id, _, _)| id).collect();
++            // Each same_skill_horse_count query uses its own skill ID.
++            // Only count IDs with an observer, once per runner.
++            let mut ids = BTreeSet::new();
++            for (id, _, _) in &other.skills {
++                if !spec.checkout || definitions.as_ref().is_some_and(|t| t.get(id).is_some_and(|d|d.facts.roster)) {
++                    ids.insert(id);
++                }
++            }
+             for id in ids { *skill_counts.entry(id.clone()).or_insert(0) += 1; }
+             chara_ids.insert(other.chara_id);
+             let mut own = [0.0; 5];
+@@ -421,7 +447,7 @@
+         }
+         Ok(Self { retail_runtime, styles, style_counts, favorite_style,
+             skill_counts: Rc::new(skill_counts), chara_ids: Rc::new(chara_ids), team_stats,
+-            skill_data: (0..spec.horses.len()).map(|_| Default::default()).collect() })
++            skill_data: if spec.checkout { Vec::new() } else { (0..spec.horses.len()).map(|_| Default::default()).collect() } })
+     }
+ }
+ 
+@@ -540,7 +566,7 @@
+     b.roster_conditions(same_style_count, favorite_matches, roster.skill_counts.clone(), h.popularity,
+                         roster.chara_ids.clone(), other_style_counts);
+     b.race_context = race_solver::RaceContext { team_id: h.team_id, chara_id: h.chara_id, fans: h.fans, wins: h.wins, team_stats: Some(roster.team_stats[i]) };
+-    b.skill_cache = Some(roster.skill_data[i].clone());
++    if !spec.checkout { b.skill_cache = Some(roster.skill_data[i].clone()); }
+     b.horse(desc);
+     // Fully Charged is observed in Global; later stamina systems remain opt-in.
+     b.with_asiwotameru();
+@@ -572,11 +598,11 @@
+ }
+ 
+ fn run_race(spec: &RaceSpec, conditions: &'static BTreeMap<String, activation_conditions::Condition>,
+-            retail: Option<&retail_initialization::Initialization>, retail_sections:bool,
++            mut retail: Option<&mut retail_initialization::Initialization>, retail_sections:bool,
+             retail_runtime:bool, world_geometry:Option<Rc<retail_geometry::CourseGeometry>>,
+             startup_pass:bool, retain_all_frames:bool, capture_frames:bool,
+             replay_worker: Option<&mut replay_worker::ReplayWorker>,
+-            prepared_roster: &mut Option<PreparedRoster>) -> Result<Value, String> {
++            prepared_roster: &mut Option<PreparedRoster>, mut fast:Option<&mut advisor_batch::Job>) -> Result<Value, String> {
+     let course = course_data::get_course(spec.course_id);
+     let dt=if retail_runtime {0.0666_f32 as f64} else {DT};
+ 
+@@ -614,7 +640,10 @@
+     for (i, h) in spec.horses.iter().enumerate() {
+         let _trace = decision_trace::runner(Some(i), 0., "build");
+         let mut builder = new_builder(conditions, spec.seed, i, spec, h, retail_runtime, prepared_roster)?;
+-        builder.retail_initialization=retail.map(|init|init.horses[i].clone());
++        builder.checkout_program = fast.as_ref().is_some_and(|j| j.native_program());
++        // The sampled windows and Wit rolls belong to this run alone. Move
++        // the row into the builder and return it before the field-wide pass.
++        builder.retail_initialization = retail.as_mut().map(|init| std::mem::take(&mut init.horses[i]));
+         if let Some(row)=&mut builder.retail_initialization {row.runtime_phase=retail_runtime;}
+         for (skill_id, level, _is_unique) in &h.skills {
+             builder.add_skill(skill_id, *level);
+@@ -759,7 +788,10 @@
+             }
+         };
+ 
+-        if let Some(init)=retail {solver.start_delay=init.horses[i].start_delay as f64;}
++        if let Some(init) = retail.as_mut() {
++            init.horses[i] = builder.retail_initialization.take().ok_or("Missing retail row")?;
++            solver.start_delay = init.horses[i].start_delay as f64;
++        }
+         // The null lane controller keeps this initial target throughout a
+         // straight race, so both lane and target must use the actual gate.
+         solver.set_starting_lane(starts[i].1);
+@@ -773,11 +805,11 @@
+     }
+ 
+     if retail_sections || retail_runtime {
+-        let mut init=retail.ok_or("Retail sections require initialization")?.clone();
++        let init = retail.as_deref_mut().ok_or("Retail sections require initialization")?;
+         let courses=bundled_courses()?;
+         let parameters=bundled_parameters()?;
+         let horses:Vec<_>=solvers.iter().map(|s|(s.horse.wisdom as f32,(s.modifiers_kakari_chance*100.0) as f32)).collect();
+-        retail_initialization::initialize_sections_and_rushing(&mut init,&horses,
++        retail_initialization::initialize_sections_and_rushing(init,&horses,
+             courses.get(&spec.course_id.to_string()).ok_or("Missing retail course")?,
+             parameters.get("parameters").ok_or("Missing retail parameters")?)?;
+         let runtime_config=if retail_runtime {
+@@ -800,6 +832,21 @@
+                 None=>course.distance+9999.0,
+             };
+             if let Some(config)=&runtime_config {
++                if spec.checkout {
++                    solver.checkout = true;
++                    solver.track_bands = false;
++                    solver.track_passing = false;
++                    solver.track_near_lane = false;
++                    // These histories are read only by the owner's skill
++                    // conditions. Inspect both columns before the first tick,
++                    // including alternate details and reservable skills.
++                    for pending in &solver.pending_skills {
++                        let Some(def) = race_solver_builder::checkout_observers(&pending.skill_id) else {continue};
++                        solver.track_bands |= def.0;
++                        solver.track_passing |= def.1;
++                        solver.track_near_lane |= def.2;
++                    }
++                }
+                 solver.enable_retail_runtime(config.clone(),row,race_parameters::parse_ground_condition(&spec.ground)? as i32)?;
+             }
+         }
+@@ -819,7 +866,7 @@
+     // Snapshot adjusted initial stat ranks before runtime skill expiry/changes.
+     // The result ranks treat approximately equal float stats as ties and
+     // resolve those by gate identity, including one-ULP mood differences.
+-    let parameter_orders: Vec<Vec<usize>> = (0..2).map(|stat| {
++    let parameter_orders: Vec<Vec<usize>> = (0..if spec.checkout { 0 } else { 2 }).map(|stat| {
+         let mut order: Vec<usize> = (0..solvers.len()).collect();
+         let value = |i: usize| {
+             let s = &solvers[i];
+@@ -844,6 +891,15 @@
+     }
+ 
+     let n = field.n;
++    if let Some(job)=fast.as_deref_mut() {
++        job.start_log(&field,spec)?;
++        if !startup_pass && !spec.single_mode && !spec.trace_conserve_power && retail_runtime && retail_sections && job.try_start(&field,spec,dt as f32) {
++            return Ok(json::obj(vec![
++                ("activated",Value::Array(std::mem::take(&mut *activations.borrow_mut()))),
++                ("start",json::num(retail.unwrap().horses[spec.player_horse_index].start_delay as f64))
++            ]));
++        }
++    }
+     let mut rushing_scores: Vec<_> = (0..n).map(|_| stadium_score::RushingScore::new()).collect();
+     let mut positioning_scores: Vec<_> = (0..n).map(|_| stadium_score::PositioningScore::new()).collect();
+     let score_styles: Vec<_> = field.solvers.iter().map(|s| s.borrow().horse.strategy.base_running_style()).collect();
+@@ -887,12 +943,15 @@
+     if spec.checkout {
+         let player = spec.player_horse_index;
+         let peers: Vec<_> = (0..n).filter(|&j| j != player && score_styles[j] == score_styles[player]).collect();
++        let mut tick = 0;
+         let mut remaining = n;
+         while remaining != 0 && t < MAX_RACE_SECONDS {
+             let rank = field.order_of(player);
+             let leads = peers.iter().all(|&j| (rank, player) < (field.order_of(j), j));
+             for (cell, pos) in field.solvers.iter().zip(&mut prev_pos) { *pos = cell.borrow().pos; }
+             field.step_all(dt, &all_indices);
++            tick += 1;
++            if let Some(job)=fast.as_deref_mut() { job.log_tick(&field,spec,tick); }
+             field.competition_starts.borrow_mut().clear();
+             let s = field.solvers[player].borrow();
+             rushing_scores[player].update(s.is_kakari, dt);
+@@ -913,10 +972,18 @@
+             t = end as f64;
+         }
+     }
++    let mut hp_drain_pending = spec.solo_hp_drain != 0;
+     while !spec.checkout && finished.iter().any(|f| f.is_none()) && t < MAX_RACE_SECONDS {
+         active.clear();
+         active.extend((0..n).filter(|&i| finished[i].is_none()));
+         for &i in &active { prev_pos[i] = field.solvers[i].borrow().pos; }
++        // One external loss at the first tick past halfway. Use the same
++        // signed max-HP arithmetic as a skill without creating a skill event,
++        // consuming a lottery draw or changing stamina and recovery capacity.
++        if hp_drain_pending && prev_pos[0] >= course.distance * 0.5 {
++            field.solvers[0].borrow_mut().hp.recover(-(spec.solo_hp_drain as f64) / 100.0);
++            hp_drain_pending = false;
++        }
+         let visited = if retail_runtime { &all_indices } else { &active };
+         // Score observers see the cached ranks before CalcHorseOrder, and
+         // the newly committed phase from each horse's Update.
+@@ -1029,6 +1096,7 @@
+     if spec.checkout {
+         let i = spec.player_horse_index;
+         let s = field.solvers[i].borrow();
++        if let Some(job)=fast { job.log_finish(&finished); }
+         let ids = std::mem::take(&mut *activations.borrow_mut());
+         return Ok(json::obj(vec![
+             ("results", Value::Array(order_index.iter().map(|&rank| json::num(rank as f64)).collect())),
+@@ -1036,7 +1104,7 @@
+             ("time", json::num(finished[i].unwrap())),
+             ("spurt", Value::Bool(first_spurt.unwrap_or(false))),
+             ("empty", Value::Bool(s.retail.as_ref().is_some_and(|r| r.hp_empty_on_race))),
+-            ("start", json::num(retail.map_or(s.start_delay, |init| init.horses[i].start_delay as f64))),
++            ("start", json::num(retail.as_ref().map_or(s.start_delay, |init| init.horses[i].start_delay as f64))),
+             ("phases", Value::Array(positioning_scores[i].phases.iter().map(|&p| json::num(p as f64)).collect())),
+             ("rush", json::num(s.temptation_count as f64)),
+             ("penalty", json::num(rushing_scores[i].count as f64)),
+@@ -1053,7 +1121,7 @@
+             ("gutsOrder", json::num(if retail_runtime { parameter_orders[0][i] as f64 } else { 0. })),
+             ("wizOrder", json::num(if retail_runtime { parameter_orders[1][i] as f64 } else { 0. })),
+             ("hpEmptyOnRace", s.retail.as_ref().map_or(Value::Null, |r| Value::Bool(r.hp_empty_on_race))),
+-            ("startDelayTime", json::num(retail.map_or(s.start_delay, |init| init.horses[i].start_delay as f64))),
++            ("startDelayTime", json::num(retail.as_ref().map_or(s.start_delay, |init| init.horses[i].start_delay as f64))),
+             ("lastSpurtStartDistance", json::num(last_spurt)),
+             ("actualLastSpurtStartTime", s.actual_last_spurt_start_time.map(json::num).unwrap_or(Value::Null)),
+             ("actualLastSpurtStartDistance", s.actual_last_spurt_start_distance.map(json::num).unwrap_or(Value::Null)),
+@@ -1198,6 +1266,12 @@
+             map.insert("experimentalGridVersion".to_string(), json::num(1.0));
+         }
+     }
++    if spec.solo_hp_drain != 0 {
++        if hp_drain_pending { return Err("Solo race never reached halfway".into()); }
++        if let Value::Object(map) = &mut result {
++            map.insert("soloHpDrainPercent".into(), json::num(spec.solo_hp_drain as f64));
++        }
++    }
+     match frames.finish()? {
+         _ if !capture_frames => Ok(result),
+         replay_worker::CollectedFrames::Numeric(frames) => Ok(encode_frames(result, frames, retain_all_frames)),
+@@ -1331,7 +1405,8 @@
+         Some(h) => h,
+         None => return Ok((spec, None)),
+     };
+-    let key = |i: usize| horses[i].get("gateIndex").and_then(Value::as_f64).unwrap_or(i as f64);
++    let compact=spec.get("advisorCompact").and_then(Value::as_bool)==Some(true);
++    let key = |i: usize| if compact{horses[i].as_array().and_then(|v|v.get(14))}else{horses[i].get("gateIndex")}.and_then(Value::as_f64).unwrap_or(i as f64);
+     let mut perm: Vec<usize> = (0..horses.len()).collect();
+     perm.sort_by(|&a, &b| key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal));
+     if perm.iter().enumerate().all(|(i, &p)| i == p) {
+@@ -1585,7 +1660,7 @@
+             course_data::get_course(spec.course_id).distance as f32)?)
+     } else {None};
+     let retail_sections=spec_json.get("experimentalRetailSections").and_then(Value::as_bool)==Some(true);
+-    let retail=if spec_json.get("experimentalRetailInitialization").and_then(Value::as_bool)==Some(true) || retail_sections || retail_runtime {
++    let mut retail=if spec_json.get("experimentalRetailInitialization").and_then(Value::as_bool)==Some(true) || retail_sections || retail_runtime {
+         let input_horses:Vec<_>=spec.horses.iter().map(|horse| json::obj(vec![
+             ("skills",Value::Array(horse.skills.iter().map(|(sid,level,_)|json::obj(vec![
+                 ("skill_id",json::num(sid.parse::<f64>().unwrap_or(0.0))),
+@@ -1610,7 +1685,7 @@
+     } else {None};
+     let retain_all_frames = spec_json.get("retainAllFrames").and_then(Value::as_bool)==Some(true);
+     let encoder = if retain_all_frames && capture_frames && gate_perm.is_none() { replay_worker } else { None };
+-    let mut result=run_race(&spec, conditions,retail.as_ref(),retail_sections,retail_runtime,world_geometry,startup_pass,retain_all_frames,capture_frames,encoder,&mut None)?;
++    let mut result=run_race(&spec, conditions,retail.as_mut(),retail_sections,retail_runtime,world_geometry,startup_pass,retain_all_frames,capture_frames,encoder,&mut None,None)?;
+     if let Value::Object(map)=&mut result {
+         map.insert("experimentalRetailInitialization".into(),Value::Bool(retail.is_some()));
+     }
+--- a/src/race_field.rs
++++ b/src/race_field.rs
+@@ -240,6 +240,7 @@
+             if let Ok(s) = self.solvers[i].try_borrow() {
+                 // Continuity is updated from the existing rank before the new
+                 // order is published. Skills read that stored history.
++                if !s.track_bands { continue; }
+                 let tracked_rank = if s.retail.is_some() { prev[i] } else { r };
+                 crate::activation_conditions::track_order_bands(&s, tracked_rank, &self.order_band_thresholds);
+             }
+@@ -259,7 +260,7 @@
+             let ranks = self.rank_of.borrow();
+             let order = self.order.borrow();
+             for i in 0..self.n {
+-                if previous[i] >= self.solvers[i].borrow().course.distance { continue; }
++                if prev[i] == ranks[i] || previous[i] >= self.solvers[i].borrow().course.distance { continue; }
+                 let mut solver = self.solvers[i].borrow_mut();
+                 let improved = prev[i] > ranks[i];
+                 let mut event = improved;
+@@ -272,7 +273,7 @@
+                 }
+                 if event {solver.overtake_target_no_order_up_time=0.0;}
+                 if prev[i]<ranks[i] {solver.overtake_target_no_order_down_time=0.0;}
+-                solver.record_overtakes(usize::from(event));
++                if event { solver.record_overtakes(1); }
+             }
+         }
+         // Keep the previous positions and ordering available until all
+@@ -384,6 +385,13 @@
+         self.advantage_activations.borrow_mut().clear();
+     }
+ 
++    // Before the first tick these are gate activations. They are visible
++    // to other runners only after the first cache_skill_activations call.
++    pub(crate) fn checkout_pending_recoveries(&self) -> u32 {
++        self.advantage_activations.borrow().iter().filter(|entry| entry.1 == 9)
++            .fold(0, |mask, &(i, _)| mask | (1 << i))
++    }
++
+     pub fn other_advantage_active(&self, owner: &RaceSolver, kind: i32) -> bool {
+         let index = owner.field_index.unwrap();
+         self.previous_advantage_activations.borrow().iter().any(|&(i, ability)| i != index
+@@ -771,6 +779,9 @@
+         // effect can still observe restoration of the forward group.
+         // Once restored, late ticks need neither allocation nor style scans.
+         if previous.is_some() && section as f32 >= end && !self.pm_handed.get() { return; }
++        if let Some((_, prior)) = previous {
++            if section <= prior && !self.pm_handed.get() && self.pm_count.get() < threshold { return; }
++        }
+         let mut active = self.pacemaker_active.take();
+         active.clear();
+         active.extend(order.iter().copied().filter(|&i| {
+--- a/src/race_field_retail.rs
++++ b/src/race_field_retail.rs
+@@ -102,14 +102,18 @@
+         self.outgoing.fill(0);
+         self.incoming.resize(field.n, 0);
+         self.incoming.fill(0);
++        self.refresh_order(field);
++        for (i, cell) in field.solvers.iter().enumerate() {
++            self.update(i, &cell.borrow().retail.as_ref().unwrap().lane.targets);
++        }
++    }
++
++    fn refresh_order(&mut self, field: &RaceField) {
+         self.behind.resize(field.n, 0);
+         let mut behind = 0_u128;
+         for &i in field.order.borrow().iter().rev() {
+             self.behind[i] = behind;
+             behind |= 1_u128 << i;
+-        }
+-        for (i, cell) in field.solvers.iter().enumerate() {
+-            self.update(i, &cell.borrow().retail.as_ref().unwrap().lane.targets);
+         }
+     }
+ 
+@@ -176,6 +180,7 @@
+     before_order: Vec<usize>,
+     before_slot: Vec<usize>,
+     passing: PassingSnapshot,
++    track_passing: Option<bool>,
+ }
+ 
+ impl RaceField {
+@@ -183,7 +188,7 @@
+         let tracing = crate::decision_trace::enabled();
+         let mut buffers = self.retail_tick.borrow_mut();
+         let TickBuffers { before: rows, roster, advanced, overlaps, flags, overlap_order, by_position, slot,
+-            before_order, before_slot, passing } = &mut *buffers;
++            before_order, before_slot, passing, track_passing } = &mut *buffers;
+         rows.clear();
+         roster.clear();
+         for cell in &self.solvers {
+@@ -206,9 +211,11 @@
+         let before_sorted = rows.iter().all(|row| row.0.is_finite());
+         if before_sorted { resort_by_position(before_order, before_slot, rows); }
+         let any_straight = rows.iter().any(|row| row.2);
++        let checkout = self.solvers[0].borrow().checkout;
++        let shared = checkout && before_sorted && indices.len() == self.n && self.n <= 128;
+         for &i in indices {
+-            let time = self.solvers[i].borrow().accumulatetime.get();
+-            let _trace = tracing.then(|| crate::decision_trace::runner(Some(i), time, "field-pass"));
++            let _trace = tracing.then(|| crate::decision_trace::runner(
++                Some(i), self.solvers[i].borrow().accumulatetime.get(), "field-pass"));
+             let mut s = self.solvers[i].borrow_mut();
+             s.collect_retail_duel_proximity(&rows, any_straight, dt);
+             let position = s.pos as f32;
+@@ -222,38 +229,43 @@
+                 before_sorted.then_some((&before_order[..], &before_slot[..])));
+         }
+         for &i in indices {
+-            let time = self.solvers[i].borrow().accumulatetime.get();
+-            let _trace = tracing.then(|| crate::decision_trace::runner(Some(i), time, "field-pass"));
++            let _trace = tracing.then(|| crate::decision_trace::runner(
++                Some(i), self.solvers[i].borrow().accumulatetime.get(), "field-pass"));
+             self.solvers[i]
+                 .borrow_mut()
+                 .prepare_retail_tick(dt, Some(self), false);
+         }
+         for priority in [1, 0] {
+             for &i in indices {
+-            let time = self.solvers[i].borrow().accumulatetime.get();
+-            let _trace = tracing.then(|| crate::decision_trace::runner(Some(i), time, "field-pass"));
+-                self.solvers[i]
+-                    .borrow_mut()
+-                    .process_skill_priority(Some(priority), Some(self));
++            let _trace = tracing.then(|| crate::decision_trace::runner(
++                Some(i), self.solvers[i].borrow().accumulatetime.get(), "field-pass"));
++                let mut s = self.solvers[i].borrow_mut();
++                if priority == 0 || s.has_first_pass() {
++                    s.process_skill_priority(Some(priority), Some(self));
++                }
+             }
+         }
+         self.flush_skill_effects();
+         // Skills have now finished their whole-field pass. Keep live rows
+         // current in movement order: later runners must see earlier moves.
+-        rows.clear();
+-        for (row, cell) in roster.iter_mut().zip(&self.solvers) {
++        let mut cached_blocks = shared;
++        for ((row, old), cell) in roster.iter_mut().zip(rows.iter_mut()).zip(&self.solvers) {
+             let s = cell.borrow();
+             *row = s.retail_live_horse();
+-            rows.push((s.pos as f32, s.lane as f32, s.pos >= s.course.distance));
++            let finished = s.pos >= s.course.distance;
++            cached_blocks &= !finished && old.0 == row.point.position && old.1 == row.point.lane;
++            *old = (row.point.position, row.point.lane, finished);
+         }
+         // Positions are finite during a race; otherwise keep the indexed scan.
+-        let sorted = rows.iter().all(|row| row.0.is_finite());
++        let sorted = !cached_blocks && rows.iter().all(|row| row.0.is_finite());
+         if sorted { resort_by_position(by_position, slot, rows); }
+         for &i in indices {
+-            let time = self.solvers[i].borrow().accumulatetime.get();
+-            let _trace = tracing.then(|| crate::decision_trace::runner(Some(i), time, "field-pass"));
++            let _trace = tracing.then(|| crate::decision_trace::runner(
++                Some(i), self.solvers[i].borrow().accumulatetime.get(), "field-pass"));
+             let block = self.retail_block.unwrap();
+-            let (front, side) = if sorted {
++            let (front, side) = if cached_blocks {
++                self.solvers[i].borrow().retail.as_ref().unwrap().lane.blocks
++            } else if sorted {
+                 blocking_sample_sorted(i, rows, by_position, slot, block)
+             } else {
+                 blocking_sample(i, rows, block)
+@@ -268,13 +280,21 @@
+             s.retail.as_mut().unwrap().front_blocker = front;
+             s.update_retail_blocking(dt as f64, side);
+         }
+-        let indexed_passing = self.n <= 128;
+-        if indexed_passing { passing.rebuild(self); }
++        let monitor = *track_passing.get_or_insert_with(|| {
++            self.solvers.iter().any(|s| s.borrow().track_passing)
++        });
++        let indexed_passing = monitor && self.n <= 128;
++        if indexed_passing {
++            // Only movement changes the target sets in checkout. Rebuild on
++            // the first tick and after callbacks, then carry membership forward.
++            if !checkout || passing.outgoing.len() != self.n { passing.rebuild(self); }
++            else { passing.refresh_order(self); }
++        }
+         advanced.clear();
+         advanced.reserve(indices.len());
+         for &i in indices {
+-            let time = self.solvers[i].borrow().accumulatetime.get();
+-            let _trace = tracing.then(|| crate::decision_trace::runner(Some(i), time, "field-pass"));
++            let _trace = tracing.then(|| crate::decision_trace::runner(
++                Some(i), self.solvers[i].borrow().accumulatetime.get(), "field-pass"));
+             let (elapsed, dirty) = {
+                 let mut s = self.solvers[i].borrow_mut();
+                 let elapsed = s.step_forward_retail_with_roster(dt, Some(self), Some(roster),
+@@ -290,6 +310,7 @@
+                 if indexed_passing { passing.rebuild(self); }
+             }
+             advanced.push((i, elapsed));
++            if !monitor { continue; }
+             let overtake_times = if indexed_passing {
+                 let s = self.solvers[i].borrow();
+                 let targeted = passing.incoming[i] & passing.behind[i] != 0;
+@@ -310,23 +331,12 @@
+         }
+         let rows = overlaps;
+         rows.clear();
+-        rows.extend(self
+-            .solvers
+-            .iter()
+-            .map(|s| {
+-                let s = s.borrow();
+-                Row {
+-                    position: s.pos as f32,
+-                    lane: s.lane as f32,
+-                }
+-            })
+-            );
+         flags.clear();
+-        flags.extend(self
+-            .solvers
+-            .iter()
+-            .map(|s| s.borrow().retail.as_ref().unwrap().lane.force_check)
+-            );
++        for cell in &self.solvers {
++            let s = cell.borrow();
++            rows.push(Row { position: s.pos as f32, lane: s.lane as f32 });
++            flags.push(s.retail.as_ref().unwrap().lane.force_check);
++        }
+         retail_lane::resolve_overlaps_with_order(rows, flags, overlap_order);
+         for (i, row) in rows.iter().enumerate() {
+             let mut s = self.solvers[i].borrow_mut();
+--- a/src/race_solver.rs
++++ b/src/race_solver.rs
+@@ -27,6 +27,8 @@
+ use crate::region::Region;
+ #[path = "race_solver_retail.rs"]
+ mod retail_impl;
++#[path = "advisor/export.rs"]
++pub(crate) mod checkout_export;
+ pub(crate) use retail_impl::{RetailRuntimeConfig, RetailRuntimeState};
+ 
+ // Extracted Global RaceParamDefine: LaneGap and solver.lane both use
+@@ -343,6 +345,12 @@
+ }
+ 
+ pub(crate) struct CooldownCache {
++    pub(crate) rules:[crate::activation_conditions::Rules;2],
++    pub(crate) never_normal: bool,
++    pub(crate) phase_mask: u8,
++    pub(crate) location_flags: u8,
++    pub(crate) from_meter: f64,
++    pub(crate) to_meter: f64,
+     generation: Cell<u64>,
+     /// Readiness is monotonic within a generation: cooldown timers and the
+     /// elapsed time only advance, and every reset bumps the generation.
+@@ -353,7 +361,8 @@
+ impl Default for CooldownCache {
+     fn default() -> Self {
+         // No solver reaches this generation, so the first use looks up.
+-        CooldownCache { generation: Cell::new(u64::MAX), ready: Cell::new(false),
++        CooldownCache { rules:Default::default(),never_normal: false, phase_mask: 0xff, location_flags: 0,
++            from_meter: f64::NEG_INFINITY, to_meter: f64::INFINITY, generation: Cell::new(u64::MAX), ready: Cell::new(false),
+             state: RefCell::new(CooldownState::Blocked) }
+     }
+ }
+@@ -410,6 +419,9 @@
+     windows: Vec<SkillScanWindow>,
+     inactive_zero: Vec<InactiveSkillRun>,
+     inactive_one: Vec<InactiveSkillRun>,
++    scan_generation: u64,
++    phase: usize,
++    location: u8,
+     interval_start: f64,
+     interval_end: f64,
+ }
+@@ -470,6 +482,10 @@
+ 
+     pub pending_skills: Vec<PendingSkill>,
+     skill_scan: SkillScanIndex,
++    pub(crate) checkout: bool,
++    pub(crate) track_bands: bool,
++    pub(crate) track_passing: bool,
++    pub(crate) track_near_lane: bool,
+     pub pending_removal: BTreeSet<String>,
+     random_any_request: f64,
+     random_gold_request: f64,
+@@ -791,6 +807,10 @@
+ 
+             pending_skills: skills,
+             skill_scan: SkillScanIndex::default(),
++            checkout: false,
++            track_bands: true,
++            track_passing: true,
++            track_near_lane: true,
+             pending_removal: BTreeSet::new(),
+             random_any_request: 0.0,
+             random_gold_request: 0.0,
+@@ -1233,7 +1253,7 @@
+     }
+ 
+     pub(crate) fn step_field_conditions(&mut self, dt: f64, field: Option<&RaceField>) {
+-        self.update_near_lane_timers(dt, field);
++        if self.track_near_lane { self.update_near_lane_timers(dt, field); }
+         self.update_competition_mechanics(dt, field);
+     }
+ 
+@@ -2001,6 +2021,11 @@
+         if self.retail.is_some() {
+             self.process_skill_history(field);
+         }
++    }
++
++    #[inline]
++    pub(crate) fn has_first_pass(&self) -> bool {
++        self.skill_scan.pending_len != self.pending_skills.len() || !self.skill_scan.priority_one.is_empty()
+     }
+ 
+     fn refresh_skill_scan(&mut self) {
+@@ -2052,7 +2077,14 @@
+             index.interval_end = 0.0;
+             return;
+         }
+-        if pos >= index.interval_start && pos < index.interval_end { return; }
++        let phase = self.retail.as_ref().map_or(0, |r| r.phase);
++        let location = self.retail.as_ref().map_or(0, |r|
++            (if r.corner == 0 { 1 } else { 2 }) | (if r.final_corner { 4 } else { 8 }));
++        if location == index.location && phase == index.phase && pos >= index.interval_start && pos < index.interval_end
++            && index.scan_generation == self.cooldown_generation { return; }
++        index.scan_generation = self.cooldown_generation;
++        index.phase = phase;
++        index.location = location;
+         let mut start = f64::NEG_INFINITY;
+         let mut end = f64::INFINITY;
+         for window in &index.windows {
+@@ -2070,8 +2102,48 @@
+             let mut numeric_floor = i64::MIN;
+             for &i in indices {
+                 let w = index.windows[i];
+-                if !(pos >= w.start && pos < w.end)
+-                    && (w.retained || !(pos >= w.end)) && !w.observed {
++                // Failed wisdom and blocked stateless skills cannot activate
++                // normally. Keep their turns, observers, expiry, random
++                // reservations, and the original stateful predicate visits.
++                let mut inactive = !(pos >= w.start && pos < w.end);
++                if !inactive && self.checkout && !w.observed {
++                    let sk = &self.pending_skills[i];
++                    if !w.single {
++                        inactive = true;
++                        for r in &sk.windows {
++                            if r.start > pos { index.interval_end = index.interval_end.min(r.start); }
++                            else if r.end > pos {
++                                index.interval_end = index.interval_end.min(r.end);
++                                inactive = false;
++                            }
++                        }
++                        index.interval_start = pos;
++                    }
++                    if !inactive && !sk.stateful_check {
++                        let key = &sk.cooldown_key;
++                        let rule = &sk.cooldown_cache;
++                        inactive = (sk.prerequisite.is_some() && !sk.prerequisite_satisfied)
++                            || rule.never_normal || rule.phase_mask & (1 << phase) == 0
++                            || rule.location_flags & location != 0;
++                        if !inactive {
++                            if pos < rule.from_meter {
++                                index.interval_end = index.interval_end.min(rule.from_meter);
++                                inactive = true;
++                            } else if pos >= rule.to_meter {
++                                index.interval_start = index.interval_start.max(rule.to_meter);
++                                inactive = true;
++                            } else {
++                                index.interval_start = index.interval_start.max(rule.from_meter);
++                                index.interval_end = index.interval_end.min(rule.to_meter);
++                            }
++                        }
++                        inactive = inactive || self.waiting_skill_cooldowns.contains_key(key)
++                            || self.skill_cooldowns.get(key) == Some(&f64::INFINITY)
++                            || self.retail.as_ref().and_then(|r|r.skill_cooldowns.get(key))
++                                .is_some_and(|timer|timer.get() < 0.);
++                    }
++                }
++                if inactive && (w.retained || !(pos >= w.end)) && !w.observed {
+                     count += 1;
+                     numeric_floor = numeric_floor.max(w.numeric_id);
+                 } else {
+@@ -2089,6 +2161,17 @@
+         // Priority zero must still publish additional activations/reservations
+         // with an empty list. Priority one has no such end-of-pass work.
+         if priority == Some(1) && self.skill_scan.priority_one.is_empty() { return; }
++        if self.checkout && priority == Some(0) && self.unapplied_running_skills == 0
++            && !self.retiring_additional_skills && self.pending_removal.is_empty()
++            && self.random_gold_reservations.is_empty() && self.skill_scan.prerequisites.is_empty()
++            && self.random_gold_request == 0. && self.random_any_request == 0. {
++            self.refresh_inactive_skill_runs(self.pos);
++            let len = self.skill_scan.priority_zero.len();
++            if len == 0 || self.skill_scan.inactive_zero.last().is_some_and(|r| r.count == len) {
++                self.additional_turn_floor = i64::MAX;
++                return;
++            }
++        }
+         // Watch prerequisites before their main trigger is armed. Skill records
+         // belong to this solver, so each runner/alternative has its own latch.
+         for at in 0..self.skill_scan.prerequisites.len() {
+@@ -2099,7 +2182,10 @@
+             let satisfied = !sk.prerequisite_satisfied
+                 && sk.prerequisite.as_ref().is_some_and(|check| check(self, field));
+             crate::decision_trace::gate("precondition-latched", satisfied);
+-            if satisfied { self.pending_skills[i].prerequisite_satisfied = true; }
++            if satisfied {
++                self.pending_skills[i].prerequisite_satisfied = true;
++                if self.checkout { self.skill_scan.interval_end = f64::NEG_INFINITY; }
++            }
+         }
+         let pending = &self.pending_skills;
+         self.skill_scan.prerequisites.retain(|&i| !pending[i].prerequisite_satisfied);
+@@ -2455,6 +2541,12 @@
+         self.cooldown_generation += 1;
+         if self.retail.is_some() {
+             let remaining=(duration as f32)*(self.course.distance as f32/1000.);
++            // At most 6,008 increments of 0.0666s before the worker cap.
++            // Even allowing for float32 rounding these cannot expire.
++            if self.checkout && remaining >= 410. {
++                self.skill_cooldowns.insert(key, f64::INFINITY);
++                return;
++            }
+             if let Some(timer)=self.retail.as_ref().unwrap().skill_cooldowns.get(&key) {timer.set(-remaining as f64);}
+             else {let timer=self.new_timer(-remaining as f64);self.retail.as_mut().unwrap().skill_cooldowns.insert(key,timer);}
+         } else {self.skill_cooldowns.insert(key,self.accumulatetime.get()+duration*self.course.distance/1000.);}
+@@ -2465,7 +2557,7 @@
+         let _skill = crate::decision_trace::skill(skill_id, detail_index, "activation");
+         crate::decision_trace::event("skill-activated", || crate::json::obj(vec![("position", crate::json::num((self.pos) as f64))]));
+         let targets = self.apply_activation(skill_id, perspective, rarity, effects, has_green_tag, field, false, None, false, detail_index);
+-        if perspective == Perspective::Self_ && skill_id.parse::<i64>().is_ok() {
++        if !self.checkout && perspective == Perspective::Self_ && skill_id.parse::<i64>().is_ok() {
+             self.skill_detail_events.push((skill_id.to_string(), detail_index, self.accumulatetime.get()));
+             self.skill_target_events.push((skill_id.to_string(), detail_index, self.accumulatetime.get(), targets));
+         }
+--- a/src/race_solver_builder.rs
++++ b/src/race_solver_builder.rs
+@@ -49,6 +49,7 @@
+ }
+ 
+ pub struct SkillDef {
++    pub(crate) facts: CatalogFacts,
+     pub is_general_skill: bool,
+     pub race_inactive: bool,
+     pub rarity: i32,
+@@ -58,7 +59,9 @@
+     pub alternatives: Vec<SkillAlternative>,
+ }
+ 
+-pub type SkillTable = BTreeMap<String, SkillDef>;
++// Definition access is by ID only. Activation order is determined by
++// the runner's wire inventory and the stable priority pass below.
++pub type SkillTable = std::collections::HashMap<String, SkillDef>;
+ 
+ static SKILLS: std::sync::OnceLock<std::sync::RwLock<SkillTable>> = std::sync::OnceLock::new();
+ 
+@@ -77,7 +80,7 @@
+     run()
+ }
+ 
+-enum SkillTableView {
++pub(crate) enum SkillTableView {
+     Scoped(std::rc::Rc<SkillTable>),
+     Global(std::sync::RwLockReadGuard<'static, SkillTable>),
+ }
+@@ -108,16 +111,58 @@
+ }
+ 
+ pub fn init_skills(table: SkillTable) {
+-    *SKILLS.get_or_init(|| std::sync::RwLock::new(BTreeMap::new())).write().unwrap() = table;
+-}
+-
+-fn skills_table() -> SkillTableView {
++    *SKILLS.get_or_init(|| std::sync::RwLock::new(SkillTable::new())).write().unwrap() = table;
++}
++
++pub(crate) fn skills_table() -> SkillTableView {
+     if let Some(table) = SCOPED_SKILLS.with(|slot| slot.borrow().clone()) {
+         SkillTableView::Scoped(table)
+     } else {
+         SkillTableView::Global(SKILLS.get().expect("init_skills must run before build_skill_data").read().unwrap())
+     }
+-}
++}
++
++// The retail phase comes from the previous movement, not current position.
++// Only eliminate a phase when an explicit conjunct proves it impossible.
++fn checkout_phase_mask(condition: &str) -> u8 {
++    let mut phases = 0xff;
++    for term in condition.split('&') {
++        phases &= match term {
++            "phase==0" => 1, "phase==1" => 2, "phase==2" => 4, "phase==3" => 8,
++            "phase>=1" => !1, "phase>=2" => !3, "phase>=3" => !7,
++            "phase<=1" => 3, "phase<=2" => 7, "phase<2" => 3, _ => 0xff
++        };
++    }
++    phases
++}
++
++// Mirror retail_remaining_distance_condition (floor) and
++// retail_distance_rate_condition (round in f32, truncate position).
++// Only whole positive thresholds on a conjunction are used. Keep each
++// original predicate in the solver to decide the actual activation.
++fn checkout_bounds(cache: &mut crate::race_solver::CooldownCache, expression: &str, distance: f64) {
++    if distance.fract() != 0. { return; }
++    for term in expression.split('&') {
++        cache.location_flags |= match term {
++            "corner!=0" => 1, "corner==0" => 2,
++            "is_finalcorner==0" => 4, "is_finalcorner==1" => 8,
++            _ => 0,
++        };
++        if let Some(t) = term.strip_prefix("remain_distance") {
++            let Some(arg) = t.get(2..).and_then(|n| n.parse::<u16>().ok()) else {continue};
++            let start = distance - f64::from(arg);
++            if t.starts_with("<=") || t.starts_with("==") { cache.from_meter = cache.from_meter.max(start); }
++            if t.starts_with(">=") || t.starts_with("==") { cache.to_meter = cache.to_meter.min(start + 1.); }
++        } else if let Some(t) = term.strip_prefix("distance_rate") {
++            let Some(arg) = t.get(2..).and_then(|n| n.parse::<u16>().ok()) else {continue};
++            let start = ((arg as f32 / 100. * distance as f32 + 0.5) as i32) as f64;
++            if start > 0. && t.starts_with(">=") { cache.from_meter = cache.from_meter.max(start); }
++            if t.starts_with("<=") { cache.to_meter = cache.to_meter.min(start + 1.); }
++        }
++    }
++}
++
++include!("advisor/catalog.rs");
+ 
+ pub(crate) fn random_activation_is_general(skill_id: &str) -> bool {
+     // Old/custom definitions omit this flag. Preserve their legacy behavior;
+@@ -436,6 +481,7 @@
+ 
+ #[derive(Clone)]
+ pub struct SkillData {
++    pub(crate) rules: [activation_conditions::Rules;2],
+     pub anyskill_nodes: Vec<usize>,
+     pub stateful_check: bool,
+     /// Precondition closures with mutable observation state cannot cross seeds.
+@@ -459,7 +505,7 @@
+ /// Keyed by skill, perspective, level and repeat count, plus the inputs that
+ /// select a build path: the trigger strategy and the retail flags.
+ pub(crate) type SkillDataCache = std::rc::Rc<std::cell::RefCell<
+-    std::collections::HashMap<(String, Perspective, i32, usize, u8, bool, bool), Vec<SkillData>>>>;
++    std::collections::HashMap<(String, Perspective, i32, usize, u8, bool, bool, bool), Vec<SkillData>>>>;
+ 
+ type SampledTriggerIndex<'a> = BTreeMap<(&'a str, usize, &'a str), Vec<&'a crate::retail_initialization::Trigger>>;
+ 
+@@ -470,12 +516,6 @@
+             .or_default().push(trigger);
+     }
+     index
+-}
+-
+-fn sampled_triggers_for(index: &SampledTriggerIndex<'_>, skill_id: &str, alternative: usize,
+-                        column: &str) -> Vec<crate::retail_initialization::Trigger> {
+-    index.get(&(skill_id, alternative, column)).into_iter().flatten()
+-        .map(|trigger| (**trigger).clone()).collect()
+ }
+ 
+ #[allow(clippy::too_many_arguments)]
+@@ -492,6 +532,7 @@
+     retail: Option<&crate::retail_initialization::HorseInitialization>,
+     sampled: Option<&SampledTriggerIndex<'_>>,
+     used_samples: &std::cell::Cell<bool>,
++    capture: bool,
+ ) -> CondResult<Vec<SkillData>> {
+     debug_assert_eq!(retail.is_some(), sampled.is_some());
+     let skills = skills_table();
+@@ -501,51 +542,46 @@
+         return Err(format!("skill {skill_id} has no installed activation alternatives"));
+     }
+     if retail.is_some() {
+-        // An ineligible branch must not hide an unsupported reference mechanic.
+-        for (index, alternative) in def.alternatives.iter().enumerate() {
+-            for (column, expression) in [("condition", alternative.condition.as_str()),
+-                ("precondition", alternative.precondition.as_deref().unwrap_or(""))] {
+-                if expression.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+-                    .any(|token| token == "is_exist_skill_id") {
+-                    return Err(format!("skill {skill_id} detail {index}: unsupported {column} token is_exist_skill_id"));
+-                }
+-            }
+-            for effect in &alternative.effects {
+-                if valid_skill_type(effect.effect_type_raw).is_none() {
+-                    return Err(format!("skill {skill_id} detail {index}: unsupported effect type {}", effect.effect_type_raw));
+-                }
+-            }
+-        }
++        if let Some(error) = &def.facts.invalid { return Err(error.clone()); }
+     }
+     let extra = RaceParametersWithSkillId { params: race_params, skill_id: skill_id.to_string() };
+ 
+-    let mut triggers: Vec<SkillData> = Vec::new();
++    let mut triggers = Vec::<SkillData>::with_capacity(def.alternatives.len());
+     for (alt_index,alt) in def.alternatives.iter().enumerate() {
+         let _trace = crate::decision_trace::skill(skill_id, alt_index, "build-condition");
+         crate::decision_trace::event("skill-definition", || crate::json::obj(vec![
+             ("condition", crate::json::Value::String(alt.condition.clone())),
+             ("precondition", crate::json::Value::String(alt.precondition.clone().unwrap_or_default()))]));
+-        let parse = |expression:&str,column:&str| condition_parser::parse_with_retail_runtime(
+-            conditions,expression,sampled.map(|index| {
+-                let triggers = sampled_triggers_for(index, skill_id, alt_index, column);
++        let parse = |expression:&str,column:&str| {
++            let runtime = retail.is_some_and(|row|row.runtime_phase);
++            if let Some(index)=sampled {
++                let triggers = index.get(&(skill_id, alt_index, column)).map_or(&[][..], Vec::as_slice);
+                 if !triggers.is_empty() { used_samples.set(true); }
+-                triggers
+-            }),
+-            retail.is_some_and(|row|row.runtime_phase));
+-        let mut full: Vec<Region> = whole_course.to_vec();
++                condition_parser::sampled_condition(conditions, expression, triggers, runtime)
++            } else {
++                condition_parser::parse_with_retail_runtime(conditions, expression, None, runtime)
++            }
++        };
++        let mut rules:[activation_conditions::Rules;2]=Default::default();
++        let mut full = std::borrow::Cow::Borrowed(whole_course);
+         let mut prerequisite: activation_conditions::OptCond = None;
+         let mut stateful_prerequisite = false;
+         if let Some(precondition) = alt.precondition.as_deref() {
+             if !precondition.is_empty() {
+                 let pre = parse(precondition,"precondition")?;
+                 crate::activation_conditions::take_stateful_check();
+-                let (pre_regions, pre_check) = pre.apply(whole_course, course, horse, &extra)?;
++                let (pre_regions, pre_check) = if capture {
++                    pre.checkout_apply(whole_course, course, horse, &extra, &mut rules[0])?
++                } else {
++                    pre.apply(whole_course, course, horse, &extra)?
++                };
++                if capture && rules[0].terms.first().is_none_or(|x|x.kind!=0){rules[0].limits(0,&pre_regions);}
+                 stateful_prerequisite = crate::activation_conditions::take_stateful_check();
+                 if pre_regions.is_empty() {
+                     continue;
+                 }
+                 let bounds = Region::new(pre_regions[0].start, whole_course.last().unwrap().end);
+-                full = rmap_one(&full, |r| r.intersect(&bounds));
++                full = std::borrow::Cow::Owned(rmap_one(&full, |r| r.intersect(&bounds)));
+                 prerequisite = Some(std::rc::Rc::new(move |s, field| {
+                     pre_regions.iter().any(|r| r.start <= s.pos && s.pos < r.end)
+                         && pre_check.as_ref().is_none_or(|check| check(s, field))
+@@ -556,7 +592,11 @@
+         let op = parse(&alt.condition,"condition")?;
+         crate::activation_conditions::take_anyskill_nodes();
+         crate::activation_conditions::take_stateful_check();
+-        let (mut regions, mut extra_condition) = op.apply(&full, course, horse, &extra)?;
++        let (mut regions, mut extra_condition) = if capture {
++            op.checkout_apply(&full, course, horse, &extra, &mut rules[1])?
++        } else {
++            op.apply(&full, course, horse, &extra)?
++        };
+         let anyskill_nodes = crate::activation_conditions::take_anyskill_nodes();
+         let stateful_check = crate::activation_conditions::take_stateful_check();
+         if regions.is_empty() {
+@@ -579,6 +619,7 @@
+             let rarity_raw = def.rarity;
+             let rarity = if (3..=5).contains(&rarity_raw) { 3 } else { rarity_raw };
+             triggers.push(SkillData {
++                rules,
+                 anyskill_nodes,
+                 stateful_check,
+                 stateful_prerequisite,
+@@ -592,7 +633,9 @@
+                 extra_condition,
+                 prerequisite,
+                 cooldown: alt.cooldown / 10000.0,
+-                cooldown_key: format!("{}{}", skill_id, if alt.condition.contains("is_activate_other_skill_detail") { "#followup" } else { "" }),
++                cooldown_key: if alt.condition.contains("is_activate_other_skill_detail") {
++                    format!("{skill_id}#followup")
++                } else { skill_id.to_owned() },
+                 effects,
+             });
+         }
+@@ -612,6 +655,7 @@
+     let rarity = if (3..=5).contains(&rarity_raw) { 3 } else { rarity_raw };
+     let after_end = vec![Region::new(9999.0, 9999.0)];
+     triggers.insert(0, SkillData {
++        rules:Default::default(),
+         anyskill_nodes: Vec::new(),
+         stateful_check: false,
+         stateful_prerequisite: false,
+@@ -665,6 +709,7 @@
+     skills: Vec<(String, Perspective, i32)>,
+     extra_skill_hooks: Vec<ExtraSkillHook>,
+     pub race_context: crate::race_solver::RaceContext,
++    pub(crate) checkout_program: bool,
+     pub retail_initialization: Option<crate::retail_initialization::HorseInitialization>,
+     pub on_skill_activate: Option<SkillHook>,
+     pub on_skill_deactivate: Option<SkillHook>,
+@@ -688,6 +733,7 @@
+             skills: Vec::new(),
+             extra_skill_hooks: Vec::new(),
+             race_context: Default::default(),
++            checkout_program: false,
+             retail_initialization: None,
+             on_skill_activate: None,
+             on_skill_deactivate: None,
+@@ -793,6 +839,7 @@
+         let hook: ExtraSkillHook = Box::new(move |skilldata, _horse, course| {
+                 let spurt_start = vec![Region::new(phase_start(course.distance, 2), course.distance)];
+                 skilldata.push(SkillData {
++                    rules:Default::default(),
+                     anyskill_nodes: Vec::new(),
+                     stateful_check: false,
+                     stateful_prerequisite: false,
+@@ -825,6 +872,7 @@
+             if course.distance > 2100.0 {
+                 let spurt_start = vec![Region::new(phase_start(course.distance, 2), course.distance)];
+                 skilldata.push(SkillData {
++                    rules:Default::default(),
+                     anyskill_nodes: Vec::new(),
+                     stateful_check: false,
+                     stateful_prerequisite: false,
+@@ -873,7 +921,7 @@
+         let _pacer_rng = Rule30CARng::new(self.rng.int32(), 0); // drawn for parity with Python's rng advancement even though no pacer is ever configured on this path
+ 
+         let course = self.course.expect("course() must be called before build()");
+-        let whole_course = vec![Region::new(0.0, course.distance)];
++        let whole_course = [Region::new(0.0, course.distance)];
+ 
+         let mut trigger_horse = horse.clone();
+         if self.retail_initialization.as_ref().is_some_and(|row|row.runtime_phase) {
+@@ -889,22 +937,25 @@
+         // These samples already belong to this seed and runner. Index their
+         // identity once, keeping each expression's original node order.
+         let sampled = self.retail_initialization.as_ref().map(index_sampled_triggers);
+-        let mut skilldata: Vec<SkillData> = Vec::new();
++        let mut skilldata: Vec<SkillData> = Vec::with_capacity(self.skills.len()+2);
+         let retail = self.retail_initialization.as_ref();
+         let mut repeats: std::collections::HashMap<(&str, Perspective, i32), usize> = Default::default();
+         for (skill_id, perspective, level) in &self.skills {
+-            let repeat = repeats.entry((skill_id.as_str(), *perspective, *level)).or_default();
+-            let key = (skill_id.clone(), *perspective, *level, *repeat, trigger_horse.strategy as u8,
+-                retail.is_some(), retail.is_some_and(|row| row.runtime_phase));
+-            *repeat += 1;
+-            if let Some(cached) = self.skill_cache.as_ref().filter(|_| !crate::decision_trace::enabled()).and_then(|cache| cache.borrow().get(&key).cloned()) {
+-                skilldata.extend(cached);
+-                continue;
+-            }
++            let cache_key = if let Some(cache) = self.skill_cache.as_ref().filter(|_| !crate::decision_trace::enabled()) {
++                let repeat = repeats.entry((skill_id.as_str(), *perspective, *level)).or_default();
++                let key = (skill_id.clone(), *perspective, *level, *repeat, trigger_horse.strategy as u8,
++                    retail.is_some(), retail.is_some_and(|row| row.runtime_phase), self.checkout_program);
++                *repeat += 1;
++                if let Some(cached) = cache.borrow().get(&key).cloned() {
++                    skilldata.extend(cached);
++                    continue;
++                }
++                Some((cache, key))
++            } else { None };
+             let used_samples = std::cell::Cell::new(false);
+-            let built = build_skill_data(&trigger_horse, &self.race_params, course, &whole_course, self.conditions, skill_id, *perspective, *level, false, retail, sampled.as_ref(), &used_samples)?;
++            let built = build_skill_data(&trigger_horse, &self.race_params, course, &whole_course, self.conditions, skill_id, *perspective, *level, false, retail, sampled.as_ref(), &used_samples, self.checkout_program)?;
+             // Seed-sampled windows and checks with their own state stay per seed.
+-            if let Some(cache) = &self.skill_cache {
++            if let Some((cache, key)) = cache_key {
+                 if !used_samples.get() && built.iter().all(|sd| !sd.stateful_check && !sd.stateful_prerequisite) {
+                     cache.borrow_mut().insert(key, built.clone());
+                 }
+@@ -953,11 +1004,11 @@
+ 
+         let mut triggers: Vec<Vec<Region>> = Vec::with_capacity(skilldata.len());
+         let mut sampled: BTreeMap<String, Vec<Region>> = BTreeMap::new();
+-        for sd in &skilldata {
++        for sd in &mut skilldata {
+             // Shared-stream initialization already sampled these exact windows.
+             // Only the conventional sampler needs duplicate-key RNG reuse.
+             if self.retail_initialization.is_some() {
+-                triggers.push(sd.regions.clone());
++                triggers.push(std::mem::take(&mut sd.regions));
+                 continue;
+             }
+             let key = format!("{}:{:?}:{:?}", sd.cooldown_key, sd.sample_policy, sd.regions);
+@@ -1046,21 +1097,41 @@
+                 effects: sd.effects,
+                 prerequisite: sd.prerequisite,
+                 prerequisite_satisfied: false,
+-                cooldown_cache: Default::default(),
++                cooldown_cache: {
++                    let mut cache = crate::race_solver::CooldownCache::default();
++                    cache.rules=sd.rules;
++                    cache.never_normal = !normal_enabled;
++                    if let Some(alt) = definition.and_then(|s|s.alternatives.get(sd.detail_index)) {
++                        if self.retail_initialization.as_ref().is_some_and(|r| r.runtime_phase)
++                            && !sd.stateful_check && !alt.condition.contains('@') {
++                            cache.phase_mask = checkout_phase_mask(&alt.condition);
++                            checkout_bounds(&mut cache, &alt.condition, course.distance);
++                        }
++                    }
++                    cache
++                },
+             });
+         }
+ 
+         // Backward runtime scan: reverse wire skill groups, retain the
+         // alternatives' existing order. Match the client's two priority passes.
+-        let mut first_index = BTreeMap::new();
+-        for (index, skill) in skills.iter_mut().enumerate() {
+-            first_index.entry(skill.skill_id.clone()).or_insert(index);
+-            skill.random_activation_order = Some(first_index[&skill.skill_id]);
+-        }
+-        // Stable, like sort_by_key; each key is looked up once.
+-        skills.sort_by_cached_key(|skill| (
+-            table.get(&skill.skill_id).is_some_and(|def| def.priority == 1),
+-            std::cmp::Reverse(first_index[&skill.skill_id])));
++        // Typical checkouts have fewer than 30 rows. Assign the first wire
++        // position before sorting. Repeated details share it, including
++        // non-adjacent duplicates. Stable sort preserves detail order.
++        if skills.len() <= 40 {
++            for i in 0..skills.len() {
++                let first = (0..i).find(|&j|
++                    skills[j].numeric_skill_id == skills[i].numeric_skill_id &&
++                    skills[j].skill_id == skills[i].skill_id).unwrap_or(i);
++                skills[i].random_activation_order = Some(first);
++            }
++        } else {
++            let mut first_index = BTreeMap::new();
++            for (i, skill) in skills.iter_mut().enumerate() {
++                skill.random_activation_order = Some(*first_index.entry(&skill.skill_id).or_insert(i));
++            }
++        }
++        skills.sort_by_key(|skill| (skill.priority == 1, std::cmp::Reverse(skill.random_activation_order)));
+         drop(table);
+         let mut solver_rng = solver_rng;
+         let hp = HpPolicy::Game(GameHpState::new(course, ground as i32, Rule30CARng::new(solver_rng.int32(), 0)));
+@@ -1108,10 +1179,10 @@
+             ] {
+                 let filtered: Vec<_> = row.triggers.iter().filter(|trigger|
+                     trigger.skill_id == skill && trigger.alternative == alternative && trigger.field == column).cloned().collect();
+-                let indexed = sampled_triggers_for(&index, skill, alternative, column);
++                let indexed = index.get(&(skill, alternative, column)).map_or(&[][..], Vec::as_slice);
+                 assert_eq!(format!("{indexed:?}"), format!("{filtered:?}"));
+                 let expected = condition_parser::parse_with_retail_runtime(table, expression, Some(filtered), true).err();
+-                let actual = condition_parser::parse_with_retail_runtime(table, expression, Some(indexed), true).err();
++                let actual = condition_parser::sampled_condition(table, expression, indexed, true).err();
+                 assert_eq!(actual, expected, "{skill}/{alternative}/{column}: {expression}");
+             }
+         }
+--- a/src/race_solver_retail.rs
++++ b/src/race_solver_retail.rs
+@@ -605,6 +605,12 @@
+         row: &HorseInitialization,
+         ground: i32,
+     ) -> Result<(), String> {
++        if self.checkout && !self.experimental_later_stamina_mechanics {
++            // Non-retail and later-version-only countdowns have no readers here.
++            self.timers.retain(|t| ![&self.compete_spurt_timer, &self.compete_spurt_cooldown,
++                &self.secure_lead_timer, &self.secure_lead_cooldown, &self.kakari_timer,
++                &self.downhill_timer].iter().any(|v| Rc::ptr_eq(t, v)));
++        }
+         if self.retail.is_some() {
+             return Err("Retail solver runtime is already configured".into());
+         }
+@@ -815,9 +821,16 @@
+         if retail.finished {
+             retail.after_goal_time += dt;
+         }
++        let mut expired = false;
+         for timer in &self.timers {
+-            timer.set((timer.get() as f32 + dt) as f64);
+-        }
++            let old = timer.get() as f32;
++            let next = old + dt;
++            expired |= old < 0. && next >= 0.;
++            timer.set(next as f64);
++        }
++        // A cooldown can leave the inactive index between two positional
++        // boundaries only when a timer crosses zero or the maps change.
++        if expired { self.skill_scan.interval_end = f64::NEG_INFINITY; }
+         if let Some(geometry) = &retail.config.event_geometry {
+             (retail.corner, retail.final_corner) = geometry.corner_state_at(
+                 self.pos as f32, retail.course_events_ready);
+@@ -933,6 +946,10 @@
+         if self.phase < 2 {
+             return;
+         }
++        let retained = &self.retail.as_ref().unwrap().spurt;
++        if self.checkout && retained.count != 0 && !retained.pending && self.is_last_spurt {
++            return;
++        }
+         let mut spurt = std::mem::take(&mut self.retail.as_mut().unwrap().spurt);
+         let active = spurt.update(self.pos as f32, || {
+             // Stats are sampled when the plan is recalculated. Computing this
+--- a/src/retail_geometry.rs
++++ b/src/retail_geometry.rs
+@@ -98,13 +98,13 @@
+ // Source samples are immutable. Compute their fixed subtraction and short-arc
+ // operands once; interpolation keeps the original float/double rounding order.
+ #[derive(Clone, Debug)]
+-struct AnimationSegment {
+-    x: f64,
+-    x_delta: f64,
+-    z: f64,
+-    z_delta: f64,
+-    rotation: Quaternion,
+-    rotation_delta: Quaternion,
++pub(crate) struct AnimationSegment {
++    pub(crate) x: f64,
++    pub(crate) x_delta: f64,
++    pub(crate) z: f64,
++    pub(crate) z_delta: f64,
++    pub(crate) rotation: Quaternion,
++    pub(crate) rotation_delta: Quaternion,
+ }
+ 
+ impl AnimationSegment {
+@@ -143,9 +143,9 @@
+ }
+ 
+ #[derive(Clone, Debug)]
+-struct OverrunAnimation {
+-    distance: f32,
+-    segments: Vec<AnimationSegment>,
++pub(crate) struct OverrunAnimation {
++    pub(crate) distance: f32,
++    pub(crate) segments: Vec<AnimationSegment>,
+ }
+ 
+ impl OverrunAnimation {
+@@ -165,14 +165,14 @@
+ pub struct CourseGeometry {
+     pub course_id: i32,
+     pub distance: f32,
+-    distance_to_world: f32,
+-    segments: Vec<AnimationSegment>,
+-    overrun: Option<OverrunAnimation>,
+-    rotation_fix: Quaternion,
+-    initial_lane_max: f32,
+-    lane_max_changes: Vec<(f32, f32)>,
++    pub(crate) distance_to_world: f32,
++    pub(crate) segments: Vec<AnimationSegment>,
++    pub(crate) overrun: Option<OverrunAnimation>,
++    pub(crate) rotation_fix: Quaternion,
++    pub(crate) initial_lane_max: f32,
++    pub(crate) lane_max_changes: Vec<(f32, f32)>,
+     // start, end, corner ID, persistent final-corner flag, explicit straight exit
+-    corner_events: Vec<(f32, f32, i32, bool, bool)>,
++    pub(crate) corner_events: Vec<(f32, f32, i32, bool, bool)>,
+     pub final_corner_half: Option<(f32, f32)>,
+     pub first_move_lane_point: f32,
+     pub empty_in_move: bool,
+--- a/src/retail_initialization.rs
++++ b/src/retail_initialization.rs
+@@ -412,12 +412,15 @@
+ /// in their original field-wide pass order for each call to initialize.
+ pub(crate) struct PreparedInitialization {
+     horses: Vec<PreparedHorse>,
+-    course: Value,
++    course: std::borrow::Cow<'static, Value>,
+     force_span: f32,
+     start_delay_max: f32,
+ }
+ 
++include!("advisor/init.rs");
++
+ impl PreparedInitialization {
++
+     pub(super) fn omit_delay(&mut self, index: usize, sid: &str) {
+         self.horses[index].delay_modifiers.retain(|(id, _)| id != sid);
+     }
+@@ -465,7 +468,7 @@
+                 } else { 0.0 },
+             });
+         }
+-        Ok(Self { horses: prepared, course: course.clone(),
++        Ok(Self { horses: prepared, course: std::borrow::Cow::Owned(course.clone()),
+             force_span: number(parameters, "forceInMoveTargetSpeedAddRandomRange")?,
+             start_delay_max: number(parameters, "startDelayMax")? })
+     }
+@@ -475,6 +478,7 @@
+         let mut rows: Vec<_> = self.horses.iter().map(|_| HorseInitialization::default()).collect();
+         for (i,(horse, row)) in self.horses.iter().zip(&mut rows).enumerate() {
+             let _trace = crate::decision_trace::runner(Some(i), 0., "initialization");
++            row.triggers.reserve_exact(horse.triggers.len());
+             for trigger in &horse.triggers {
+                 let _skill = crate::decision_trace::skill(&trigger.skill_id, 0, "initialization");
+                 let draw_start = rng.draw_count;
+--- a/src/retail_lane.rs
++++ b/src/retail_lane.rs
+@@ -99,6 +99,7 @@
+     front_cache: Option<(Row, f32, f32, Option<usize>)>,
+     /// Owner index when `cached` is exactly the position-sorted roster's rows.
+     sorted_owner: Option<usize>,
++    pub(crate) blocks: (Option<(usize, f32)>, bool),
+ }
+ 
+ impl TargetState {
+@@ -155,6 +156,7 @@
+         let mut front: Option<usize> = None;
+         let mut nearest = f32::INFINITY;
+         let mut inner_nearby = false;
++        let mut outer_nearby = false;
+         let mut visible = 0_u128;
+         let mut visit = |j: usize, position_gap: f32| {
+             let i = j - usize::from(j > owner_index);
+@@ -179,7 +181,7 @@
+                     }
+                 } else if lane_gap > 0. {
+                     side.out_space = side.out_space.min(lane_gap);
+-                    if lane_gap < p.block.side_lane { side.can_out = false; }
++                    if lane_gap < p.block.side_lane { side.can_out = false; outer_nearby = true; }
+                 }
+             }
+             let inward_gap = owner.lane - row.lane;
+@@ -199,6 +201,10 @@
+             if gap < 0. && !(gap > -p.block.side_distance) { break; }
+             visit(j, gap);
+         }
++        // Same pre-movement comparisons as the field pass. The caller verifies
++        // the positions, course finish, block parameters and owner before reuse.
++        self.blocks = (front.map(|i| (i + usize::from(i >= owner_index), nearest)),
++                       inner_nearby || outer_nearby);
+         self.visible.clear();
+         while visible != 0 {
+             self.visible.push(visible.trailing_zeros() as usize);
+@@ -914,9 +920,12 @@
+     assert_eq!(rows.len(), force_checks.len());
+     order.clear();
+     order.extend(0..rows.len());
+-    comparison_sort(order, |&a, &b| {
+-        (rows[a].lane as i32).cmp(&(rows[b].lane as i32))
+-    });
++    // The small-field framework sort is stable through 16 entries.
++    if rows.len() > 16 || rows.windows(2).any(|w| w[0].lane as i32 > w[1].lane as i32) {
++        comparison_sort(order, |&a, &b| {
++            (rows[a].lane as i32).cmp(&(rows[b].lane as i32))
++        });
++    }
+     if let Some(&first) = order.first() {
+         force_checks[first] = false;
+     }
+--- a/src/retail_physics.rs
++++ b/src/retail_physics.rs
+@@ -136,15 +136,15 @@
+     end_speed_sqrt: f32,
+     add_speed: f32,
+     minimum: [f32; 3],
+-    blocking: [f32; 3],
++    pub(crate) blocking: [f32; 3],
+     spurt: [f32; 6],
+-    slope: [f32; 3],
++    pub(crate) slope: [f32; 3],
+     target_min: f32,
+     accel: [f32; 4],
+     hp_initial: f32,
+     hp_style: [f32; 5],
+-    hp_rates: [f32; 8],
+-    hp_drain: [f32; 5],
++    pub(crate) hp_rates: [f32; 8],
++    pub(crate) hp_drain: [f32; 5],
+ }
+ 
+ fn group<'a>(value: &'a Value, key: &str) -> Result<&'a Value, String> {
+--- a/src/retail_position_keep.rs
++++ b/src/retail_position_keep.rs
+@@ -5,7 +5,7 @@
+ use crate::retail_random::RandomSource;
+ 
+ #[inline]
+-fn wisdom_logarithm(wisdom: f32) -> f32 {
++pub(crate) fn wisdom_logarithm(wisdom: f32) -> f32 {
+     let argument = bounded_stat(wisdom) * 0.1;
+     #[cfg(not(feature = "experimental-pacing-log"))]
+     { (argument as f64).log10() as f32 }
+@@ -44,17 +44,17 @@
+     pub pacemaker_not_forward_count: usize,
+     start_section: f32,
+     end_section: f32,
+-    cooldown: f32,
+-    interval: f32,
+-    continue_sections: [f32; 2],
++    pub(crate) cooldown: f32,
++    pub(crate) interval: f32,
++    pub(crate) continue_sections: [f32; 2],
+     base_distance: f32,
+     distance_coefficient: f32,
+     gaps: [[f32; 2]; 3],
+-    middle_gap_coefficient: f32,
+-    speed_end: [f32; 3],
+-    overtake_end: [f32; 2],
+-    wisdom: [[f32; 2]; 3],
+-    coefficients: [[f32; 2]; 5],
++    pub(crate) middle_gap_coefficient: f32,
++    pub(crate) speed_end: [f32; 3],
++    pub(crate) overtake_end: [f32; 2],
++    pub(crate) wisdom: [[f32; 2]; 3],
++    pub(crate) coefficients: [[f32; 2]; 5],
+ }
+ 
+ impl Parameters {
+--- a/src/retail_states.rs
++++ b/src/retail_states.rs
+@@ -78,7 +78,7 @@
+     parameters: RushingParameters,
+     style: usize,
+     start_distance: f32,
+-    start_section: Option<(f32, i32)>,
++    pub(crate) start_section: Option<(f32, i32)>,
+     pub active: bool,
+     pub used: bool,
+     pub mode: i32,
+--- a/src/seed_sampling.rs
++++ b/src/seed_sampling.rs
+@@ -70,6 +70,7 @@
+ /// The most recent setup, prepared once it is needed more than once.
+ #[derive(Default)]
+ pub(crate) struct SetupCache {
++    facts:retail_initialization::SkillFactsCache,
+     skills: Option<(Value, Rc<SkillTable>)>,
+     setup: Option<(Value, Slot)>,
+ }
+@@ -94,6 +95,9 @@
+     }
+ 
+     pub(super) fn prepare(&mut self, request: &Value) -> Option<PreparedRace> {
++        self.prepare_inner(request.clone(), false)
++    }
++    pub(super) fn prepare_inner(&mut self, request: Value, checkout:bool) -> Option<PreparedRace> {
+         let raw = match request.get("skillData") {
+             Some(data) => data,
+             None => bundled_skills().ok()?,
+@@ -101,12 +105,13 @@
+         let skills = match &self.skills {
+             Some((data, table)) if data.bitwise_eq(raw) => table.clone(),
+             _ => {
++                self.facts.clear();
+                 let table = Rc::new(load_skill_value(raw).ok()?);
+                 self.skills = Some((raw.clone(), table.clone()));
+                 table
+             }
+         };
+-        PreparedRace::prepare(request.clone(), Some(skills)).ok()
++        PreparedRace::prepare_inner(request,Some(skills),checkout.then_some(&mut self.facts)).ok()
+     }
+ 
+     /// The prepared reply for `request`, or `None` for the per-request path.

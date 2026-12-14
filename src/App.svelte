@@ -52,7 +52,7 @@
       workspaceMode=route.kind;
       if(route.kind==='simulation'){
         if(race?.sandbox?.jobId===route.jobId&&race.sandbox.runIndex===route.index)return;
-        race=null;recordedRace=null;analysis=null;activeId='';simulationLoading=true;
+        clearRace();simulationLoading=true;
         const {value,refs}=await loadSimulationDashboard(route.jobId,route.index);
         if(request===navigationRequest)openSimulated(value,refs,false);
       }else if(route.kind==='simulator'){
@@ -64,9 +64,9 @@
       }
     }catch(e){if(request===navigationRequest)error=String(e);}finally{if(request===navigationRequest){restoringRoute=false;simulationLoading=false;}}
   }
-  function switchWorkspace(mode:'races'|'simulator'|'umas'){void navigate(mode==='simulator'?{kind:mode,...simulatorLocation}:mode==='races'?{kind:mode,...(lastCapturedId?{id:lastCapturedId}:{})}:{kind:mode});}
+  function switchWorkspace(mode:'races'|'simulator'|'umas'|'advisor'){void navigate(mode==='simulator'?{kind:mode,...simulatorLocation}:mode==='races'?{kind:mode,...(lastCapturedId?{id:lastCapturedId}:{})}:{kind:mode});}
   async function loadSimulator(){if(!reference||!race)return;const draft=fromRace(recordedRace??race,reference),id=library.find(entry=>entry.id===activeId)?.remoteId??activeId;try{simulatorInput=race.sandbox?draft:await api<typeof draft>('simulator/from-race',{raceId:id,draft:draft.setup,warnings:draft.warnings},health?.csrfToken);simulatorLocation={view:'setup'};switchWorkspace('simulator');}catch(e){error=String(e);}}
-  function openSimulated(value:PreparedRace,refs:ReferenceData,record=true){++selectionRequest;activeId=value.race.id;race=value.race;recordedRace=null;reference=refs;analysis=value.analysis;historical=null;analysisGate=null;runnerSelectionTouched=false;time=0;selectDefaultRunner(race);playing=false;skillDetail=null;analysisState={...analysisState,busy:false};workspaceMode='simulation';if(record&&race.sandbox)writeRoute({kind:'simulation',jobId:race.sandbox.jobId,index:race.sandbox.runIndex});}
+  function openSimulated(value:PreparedRace,refs:ReferenceData,record=true){++selectionRequest;openingId='';activeId=value.race.id;race=value.race;recordedRace=null;reference=refs;analysis=value.analysis;historical=null;analysisGate=null;runnerSelectionTouched=false;time=0;selectDefaultRunner(race);playing=false;skillDetail=null;analysisState={...analysisState,busy:false};workspaceMode='simulation';if(record&&race.sandbox)writeRoute({kind:'simulation',jobId:race.sandbox.jobId,index:race.sandbox.runIndex});}
   import { onMount } from 'svelte';
   import {collectorStatus} from './collector-status';
   import {formatRaceTime} from './data/race-time';
@@ -88,6 +88,8 @@
   import ReplaySeek from './components/ReplaySeek.svelte';
   import RunnerPanel from './components/RunnerPanel.svelte';
   import FieldStats from './components/FieldStats.svelte';
+  import CareerSplits from './components/CareerSplits.svelte';
+  import {installedCareer} from './data/installed-master';
   import RaceTeams from './components/RaceTeams.svelte';
   import SkillMatrix from './components/SkillMatrix.svelte';
   import SkillDetails from './components/SkillDetails.svelte';
@@ -99,6 +101,8 @@
   import { preparedFor } from './analysis/prepared';
   import {watchServiceEvents} from './analysis/service-events';
   import { AnalysisStore, defaultCachePolicy, type CacheStatus } from './analysis/store';
+  import CareerAdvisor from './components/CareerAdvisor.svelte';
+  import ResponseArchive from './components/ResponseArchive.svelte';
   import CacheSettings from './components/CacheSettings.svelte';
   import DeferredPanel from './components/DeferredPanel.svelte';
   import AnalysisSkeleton from './components/AnalysisSkeleton.svelte';
@@ -128,7 +132,7 @@
   let library: LibraryEntry[] = [];
   let race: Race|null = null;
   let recordedRace:Race|null=null;
-  let activeId = '';
+  let activeId = '',openingId='';
   let pendingRemoval = '';
   let pendingCertRemoval = false;
   let deleteDataConfirm=false,dataDeleted=false;
@@ -142,7 +146,7 @@
   function selectDefaultRunner(value:Race){
     const saved=restoredWorkspace.race;
     if(!restoredRunner&&saved?.id===activeId&&value.runners.some(r=>r.id===saved.selected)){selected=saved.selected;runnerSelectionTouched=true;time=Math.min(saved.time,value.duration);playbackSpeed=saved.speed;restoredRunner=true;}
-    if(!runnerSelectionTouched||!value.runners.some(r=>r.id===selected))selected=(value.runners.find(r=>r.finishOrder===1)??value.runners[0])?.id??'';
+    if(!runnerSelectionTouched||!value.runners.some(r=>r.id===selected))selected=((value.category==='career'?value.runners.find(r=>r.isNpc===false):null)??value.runners.find(r=>r.finishOrder===1)??value.runners[0])?.id??'';
   }
   let time = 0;
   let playing = false;
@@ -190,6 +194,14 @@
   let selectionRequest = 0;
   let analysis:RaceAnalysis|null=null;
   let analysisGate:AnalysisGateReportSummary|null=null;
+  function analysisReason(gate:AnalysisGateReportSummary|null){
+    const simulation=gate?.simulation;
+    const first=(simulation?.comparison?.frames as {firstDivergence?:{field:string;t:number;frameOrder:number}})?.firstDivergence;
+    if(first)return 'First difference · '+first.field+' at '+first.t.toFixed(2)+' s, gate '+first.frameOrder;
+    const cause=simulation?.error?.message??gate?.error?.message;
+    if(cause)return cause.slice(0,175);
+    return 'Estimates may differ from the recorded race.';
+  }
   let historical:PreparedRace|null=null;
   let analysisState:AnalysisState={busy:false,background:false,done:0,total:0,message:'Ready'};
   let cacheStatus:CacheStatus={policy:defaultCachePolicy(),entries:[],bytes:0};
@@ -251,13 +263,13 @@
   function merge(entries:LibraryEntry[]) {const byId=new Map(library.map(e=>[e.id,e]));for(const e of entries)byId.set(e.id,e);library=[...byId.values()];}
   function setRace(value:Race,id:string) {const entry=library.find(e=>e.id===id)??{id,title:value.title,receivedAt:value.capturedAt??new Date().toISOString(),race:value};if(!library.some(e=>e.id===id)&&id==='demo')merge([entry]);void selectEntry(entry);}
   function clearRace() {
-    ++selectionRequest;activeId='';race=null;recordedRace=null;analysis=null;analysisGate=null;historical=null;selected='';
+    ++selectionRequest;openingId='';activeId='';race=null;recordedRace=null;analysis=null;analysisGate=null;historical=null;selected='';
     time=0;playing=false;skillDetail=null;runnerSelectionTouched=false;analysisClient.clearSelection();
   }
   async function removeRace(entry:LibraryEntry) {
     if(importing||removingId)return;
     pendingRemoval='';removingId=entry.id;++libraryRevision;
-    const wasSelected=activeId===entry.id||activeId.startsWith(`${entry.id}:`);
+    const wasSelected=openingId===entry.id||activeId===entry.id||activeId.startsWith(`${entry.id}:`);
     if(wasSelected)clearRace();
     try {
       if(entry.remoteId){if(!health?.csrfToken)throw new Error('Open the desktop app to delete a collected race.');await api('races/delete',{id:entry.remoteId},health.csrfToken);}
@@ -269,14 +281,43 @@
   }
   async function selectEntry(entry:LibraryEntry,force=false,record=true) {
     workspaceMode='races';
-    if(removingId===entry.id||(!force&&entry.id===activeId))return;
-    lastCapturedId=entry.id;checkpointWorkspace({lastCapturedId});if(record&&!restoringRoute)writeRoute({kind:'races',id:entry.id},!location.hash);
-    const request=++selectionRequest;error='';activeId=entry.id;race=entry.race??null;recordedRace=race;analysis=null;analysisGate=null;historical=null;selected='';runnerSelectionTouched=false;time=0;playing=false;skillDetail=null;analysisState={busy:true,background:false,done:0,total:0,message:'Opening race…'};
-    try {if(referenceReady){if(bundledRaceLookup)raceLookup=await loadInstalledRaceLookup(bundledRaceLookup);if(request!==selectionRequest)return;if(bundledRaceLookup)reference=withRaceLookup(bundledRaceLookup,raceLookup);if(raceLookup)await analysisClient.configure(raceLookup);await analysisClient.open(entry);}}catch(e){if(request===selectionRequest){analysisState={...analysisState,busy:false,background:false};error=String(e);}}
+    if(removingId===entry.id||(!force&&entry.id===(openingId||activeId)))return;
+    lastCapturedId=entry.id;
+    checkpointWorkspace({lastCapturedId});
+    if(record&&!restoringRoute)writeRoute({kind:'races',id:entry.id},!location.hash);
+    const request=++selectionRequest;
+    error='';playing=false;skillDetail=null;openingId=entry.id;
+    const activate=()=>{
+      if(request!==selectionRequest)return;
+      activeId=entry.id;race=entry.race??null;recordedRace=race;
+      analysis=null;analysisGate=null;historical=null;selected='';runnerSelectionTouched=false;time=0;
+      if(bundledRaceLookup)reference=withRaceLookup(bundledRaceLookup,raceLookup);
+      analysisState={busy:true,background:false,done:0,total:0,message:'Opening race…'};
+    };
+    if(!referenceReady){activate();return;}
+    try {
+      if(bundledRaceLookup&&(!raceLookup||health?.installedRaceRevision!==raceLookup.metadata.installedGameRaceSource?.sha256)){
+        const lookup=await loadInstalledRaceLookup(bundledRaceLookup);
+        if(request!==selectionRequest)return;
+        raceLookup=lookup;
+        await analysisClient.configure(lookup);
+      }
+      if(request!==selectionRequest)return;
+      await analysisClient.open(entry,undefined,activate);
+    }catch(e){
+      if(request===selectionRequest){analysisState={...analysisState,busy:false,background:false};error=String(e);}
+    }finally{
+      if(request===selectionRequest)openingId='';
+    }
   }
   async function saveTags(){
     const tags=normalizeTags(tagDraft),next={...raceTags};if(tags.length)next[activeId]=tags;else delete next[activeId];
     try{if(desktopSession){if(!health?.csrfToken)throw new Error('Desktop settings are unavailable.');await api('preferences',{raceTags:next},health.csrfToken);}else localStorage.setItem('umalytics-race-tags',JSON.stringify(next));raceTags=next;tagDraft=tags.join(', ');}catch(e){error=String(e);}
+  }
+  function careerLabel(instance:number|undefined,refs:ReferenceData|null){
+    if(!instance)return '';
+    const key=Object.keys(refs?.metadata.racePrograms??{}).find(k=>refs?.metadata.racePrograms?.[k]===instance);
+    return key?(installedCareer.programs as Record<string,{name:string}>)[key]?.name??'':'';
   }
   function sidebarCourse(entry:LibraryEntry){const caption=courseCaption(entry.race??entry,reference);return caption.replace(/\s*[·]?\s*\d[\d,]*\s*m\b/i,'').replace(/^[\s·]+|[\s·]+$/g,'');}
   function sidebarDistance(entry:LibraryEntry){const id=entry.race?.courseId??entry.courseId;return (id?reference?.courses[id]?.distance:null)??entry.race?.distance??entry.distance;}
@@ -389,7 +430,22 @@
     }
     void importLegacyBrowserData();
   }
-  async function pollHealth(){if(dataDeleted)return;debugNow=Date.now();if(!['localhost','127.0.0.1'].includes(location.hostname)||healthPolling)return;healthPolling=true;try{health=await api<Health>('health');healthReconnecting=false;certificate=health.certificate??null;if(health.mode==='desktop'){if(!desktopSession)storageReady=false;desktopSession=true;await prepareDesktopStorage();}}catch{healthReconnecting=true;}finally{healthPolling=false;}}
+  let advisorRevision='',advisorOpened='',splitsFor='';
+  function openFinalShop(signal:Health['advisorOpen']){
+    if(settingsOpen||downloadPromptOpen||restoringRoute)return;
+    if(!signal){
+      if(advisorRevision&&workspaceMode==='advisor')advisorRevision='';
+      return;
+    }
+    if(signal.career===advisorOpened){
+      if(workspaceMode==='advisor')advisorRevision=signal.revision;
+      return;
+    }
+    advisorOpened=signal.career;
+    advisorRevision=signal.revision;
+    if(workspaceMode!=='advisor')switchWorkspace('advisor');
+  }
+  async function pollHealth(){if(dataDeleted)return;debugNow=Date.now();if(!['localhost','127.0.0.1'].includes(location.hostname)||healthPolling)return;healthPolling=true;try{health=await api<Health>('health');healthReconnecting=false;certificate=health.certificate??null;if(health.mode==='desktop'){if(!desktopSession)storageReady=false;desktopSession=true;await prepareDesktopStorage();if(storageReady)openFinalShop(health.advisorOpen);}}catch{healthReconnecting=true;}finally{healthPolling=false;}}
   async function poll() {
     if(dataDeleted)return;
     if(!['localhost','127.0.0.1'].includes(location.hostname))return;
@@ -412,7 +468,10 @@
       if(event.analysis)analysisClient.notifyService();
       if(event.library&&storageReady&&!importing&&!removingId)void loadPage();
     }):()=>{};
-    loadReferenceData().then(async data=>{if(!cancelled){bundledRaceLookup=data;raceLookup=await loadInstalledRaceLookup(data);if(cancelled)return;reference=raceLookup;await analysisClient.configure(raceLookup);if(cancelled)return;referenceReady=true;void refreshCatalog();void api<{available:boolean;skillIds:string[]}>('simulator/capabilities').then(v=>{if(v.available)engineSkillIds=new Set(v.skillIds);}).catch(()=>{});if(initialRoute.kind!=='races'||initialRoute.id)await navigate(initialRoute,false);void hydrateCaptions(library,reference);const entry=library.find(e=>e.id===activeId);if(entry)await selectEntry(entry,true);}}).catch(e=>error=String(e));
+    loadReferenceData().then(async data=>{if(!cancelled){bundledRaceLookup=data;raceLookup=await loadInstalledRaceLookup(data);if(cancelled)return;reference=raceLookup;await analysisClient.configure(raceLookup);if(cancelled)return;referenceReady=true;void refreshCatalog();void api<{available:boolean;skillIds:string[]}>('simulator/capabilities').then(v=>{if(v.available)engineSkillIds=new Set(v.skillIds);}).catch(()=>{});const pending=library.find(e=>e.id===openingId);
+      if(pending)await selectEntry(pending,true,false);
+      else if(initialRoute.kind!=='races'||initialRoute.id)await navigate(initialRoute,false);
+      void hydrateCaptions(library,reference);}}).catch(e=>error=String(e));
     if(!desktopSession)savedRaces().then(entries=>{if(cancelled||desktopSession)return;entries=entries.map(entry=>{if(!entry.race||entry.race.distance)return entry;try{return {...entry,race:parseRaceJson(entry.race)[0]}}catch{return entry}});merge(entries);if(!race&&entries.length)selectEntry(entries.sort((a,b)=>b.receivedAt.localeCompare(a.receivedAt))[0]);}).catch(e=>error=`Local library unavailable: ${e}`);
     poll();const catalogTimer=setInterval(refreshCatalog,60000);const healthTimer=setInterval(pollHealth,1000);const timer=setInterval(poll,5000);let previous=performance.now(),animation=0;
     const step=(now:number)=>{if(playing&&race){time=Math.min(race.duration,time+Math.min(.15,(now-previous)/1000)*playbackSpeed);if(time>=race.duration)playing=false;}previous=now;animation=requestAnimationFrame(step)};animation=requestAnimationFrame(step);
@@ -428,7 +487,7 @@
   {#if dropActive}<div class="drop-overlay" aria-hidden="true"><strong>Drop race JSON</strong><span>It will be imported into this library</span></div>{/if}
   <aside class="sidebar">
     <div class="sidebar-brand"><div class="brand"><span class="brand-mark">u<span>↗</span></span>{#if !sidebarCollapsed}<div>Umalytics<small>RACE WORKSPACE</small></div>{/if}</div><button class="library-collapse" aria-label={sidebarCollapsed?'Expand race library':'Collapse race library'} title={sidebarCollapsed?'Expand race library':'Collapse race library'} aria-expanded={!sidebarCollapsed} onclick={toggleLibrary}>{sidebarCollapsed?'›':'‹'}</button></div>
-    <nav class="workspace-nav" aria-label="Workspace">{#each [['races','Races','▤'],['simulator','Simulator','▷'],['umas','Umas','♙']] as [id,label,icon]}<button class:active={workspaceMode===id||(workspaceMode==='simulation'&&id==='simulator')} title={label} aria-label={label} onclick={()=>switchWorkspace(id as 'races'|'simulator'|'umas')}><span>{icon}</span>{#if !sidebarCollapsed}{label}{/if}</button>{/each}</nav>
+    <nav class="workspace-nav" aria-label="Workspace">{#each [['races','Races','▤'],['simulator','Simulator','▷'],['umas','Umas','♙'],['advisor','Advisor','✧']] as [id,label,icon]}<button class:active={workspaceMode===id||(workspaceMode==='simulation'&&id==='simulator')} title={label} aria-label={label} onclick={()=>switchWorkspace(id as 'races'|'simulator'|'umas'|'advisor')}><span>{icon}</span>{#if !sidebarCollapsed}{label}{/if}</button>{/each}</nav>
     {#if workspaceMode==='races'}
     <button class="primary import-button" onclick={()=>input.click()} disabled={importing||!!removingId} aria-label="Import race JSON" title="Import race JSON">＋{#if !sidebarCollapsed} Import race JSON{/if}</button>
     {#if !sidebarCollapsed}
@@ -444,9 +503,9 @@
         {@const inference=captionInference(entry.race??entry,reference)}
         {@const manuallySelected=(entry.race?.courseIdentity??entry.courseIdentity)?.source==='manual'}
         {@const entryInferred=!manuallySelected&&((entry.race?.courseIdentity??entry.courseIdentity)?.source==='skill-conditions'||!!inference?.trackId||!!inference?.courseId)}
-        {#if sidebarCollapsed}<button class="race-mini" class:chosen={activeId===entry.id} aria-current={activeId===entry.id?'true':undefined} aria-label={`${courseCaption(entry.race??entry,reference)} · ${date(entry.race?.racedAt??entry.racedAt??entry.receivedAt)}`} title={`${courseCaption(entry.race??entry,reference)}
-${date(entry.race?.racedAt??entry.racedAt??entry.receivedAt)}`} style={`--category:${category.color};--race-color:${raceIdentityColor(entry.id)}`} onclick={()=>selectEntry(entry)}><svg viewBox="0 0 32 20" aria-hidden="true"><rect x="2" y="3" width="28" height="14" rx="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M22 2v16" stroke="currentColor" stroke-dasharray="2 2"/></svg><small>{entry.synthetic?'Demo':category.id==='room'?'Room':category.short}</small></button>{:else}
-        <div class="race-row"><button class="race-card" class:chosen={activeId===entry.id} aria-current={activeId===entry.id?'true':undefined} style={`--category:${category.color};--race-color:${raceIdentityColor(entry.id)}`} onclick={()=>selectEntry(entry)}><span class="race-card-top"><span class="category-label">{entry.synthetic?'Demo':category.short}</span><span title="Race time in your local timezone">{date(entry.race?.racedAt??entry.racedAt??entry.receivedAt)}</span></span><strong>{sidebarCourse(entry)}</strong><span class="race-distance">{sidebarDistance(entry)?.toLocaleString()??'Unknown'} m</span>{#if raceTags[entry.id]?.length}<span class="race-tags">{#each raceTags[entry.id] as tag}<span>{tag}</span>{/each}</span>{/if}<small>{conditionsCaption(entry.race??entry)||'Conditions unknown'}</small>{#if entryInferred}<small title="Course identified from equipped skills.">Inferred from skills</small>{:else if manuallySelected}<small>Course selected</small>{/if}{#if entry.race}<small class="race-card-count">{entry.race.runners.length} runners</small>{/if}</button>{#if pendingRemoval===entry.id}<button class="race-delete confirm" disabled={importing||!!removingId} onclick={()=>removeRace(entry)}>Remove</button>{:else}<button class="race-delete" disabled={importing||!!removingId} aria-label={`Remove ${courseCaption(entry.race??entry,reference)}`} onclick={()=>pendingRemoval=entry.id}>×</button>{/if}</div>{/if}
+        {#if sidebarCollapsed}<button class="race-mini" class:chosen={(openingId||activeId)===entry.id} aria-current={activeId===entry.id?'true':undefined} aria-label={`${courseCaption(entry.race??entry,reference)} · ${date(entry.race?.racedAt??entry.racedAt??entry.receivedAt)}`} title={`${courseCaption(entry.race??entry,reference)}
+${date(entry.race?.racedAt??entry.racedAt??entry.receivedAt)}`} style={`--category:${category.color};--race-color:${raceIdentityColor(entry.id)}`} onpointerenter={()=>analysisClient.preview(entry)} onpointerleave={()=>analysisClient.cancelPreview()} onfocus={()=>analysisClient.preview(entry)} onblur={()=>analysisClient.cancelPreview()} onclick={()=>selectEntry(entry)}><svg viewBox="0 0 32 20" aria-hidden="true"><rect x="2" y="3" width="28" height="14" rx="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M22 2v16" stroke="currentColor" stroke-dasharray="2 2"/></svg><small>{entry.synthetic?'Demo':category.id==='room'?'Room':category.short}</small></button>{:else}
+        <div class="race-row"><button class="race-card" class:chosen={(openingId||activeId)===entry.id} aria-current={activeId===entry.id?'true':undefined} style={`--category:${category.color};--race-color:${raceIdentityColor(entry.id)}`} onpointerenter={()=>analysisClient.preview(entry)} onpointerleave={()=>analysisClient.cancelPreview()} onfocus={()=>analysisClient.preview(entry)} onblur={()=>analysisClient.cancelPreview()} onclick={()=>selectEntry(entry)}><span class="race-card-top"><span class="category-label">{entry.synthetic?'Demo':category.short}</span><span title="Race time in your local timezone">{date(entry.race?.racedAt??entry.racedAt??entry.receivedAt)}</span></span><strong>{sidebarCourse(entry)}</strong>{#if entry.category==='career'}<small>{careerLabel(entry.raceInstanceId??entry.race?.courseIdentity?.raceInstanceId,reference)}</small>{/if}<span class="race-distance">{sidebarDistance(entry)?.toLocaleString()??'Unknown'} m</span>{#if raceTags[entry.id]?.length}<span class="race-tags">{#each raceTags[entry.id] as tag}<span>{tag}</span>{/each}</span>{/if}<small>{conditionsCaption(entry.race??entry)||'Conditions unknown'}</small>{#if entryInferred}<small title="Course identified from equipped skills.">Inferred from skills</small>{:else if manuallySelected}<small>Course selected</small>{/if}{#if entry.race}<small class="race-card-count">{entry.race.runners.length} runners</small>{/if}</button>{#if pendingRemoval===entry.id}<button class="race-delete confirm" disabled={importing||!!removingId} onclick={()=>removeRace(entry)}>Remove</button>{:else}<button class="race-delete" disabled={importing||!!removingId} aria-label={`Remove ${courseCaption(entry.race??entry,reference)}`} onclick={()=>pendingRemoval=entry.id}>×</button>{/if}</div>{/if}
       {/each}
       {#if !(sidebarCollapsed ? orderedLibrary : visible).length}<div class="library-empty">Your races will appear here.<br/>Import JSON, drop a file, or enable collection.</div>{/if}
       {#if historyLoading}<small role="status">Loading history…</small>{:else if nextOffset!==null}<button class="load-more" onclick={loadHistory}>Load older races</button>{/if}
@@ -458,7 +517,7 @@ ${date(entry.race?.racedAt??entry.racedAt??entry.receivedAt)}`} style={`--catego
     </div>
   </aside>
   <main>
-    <header class="topbar"><div><span class="breadcrumb">Workspace</span><span class="slash">/</span><strong>{workspaceMode==='simulator'?'Race simulator':workspaceMode==='umas'?'Uma library':workspaceMode==='simulation'?'Simulation analysis':'Race analysis'}</strong>{#if workspaceMode==='simulation'&&race?.sandbox}<small class="analysis-source">Simulated race · Seed {race.sandbox.seed}</small>{:else if workspaceMode==='races'&&analysisGate?.mode==='verified_simulation'}<small class="analysis-source" title={analysis?.source==='simulation'?'All supported recorded fields match.':'Analysis estimated from the recorded race.'}>Simulation matched</small>{:else if workspaceMode==='races'&&analysisGate?.mode==='inference_plan'}<small class="analysis-source" title={analysis?.source==='simulation'?'All supported recorded fields match.':'Analysis estimated from the recorded race.'}>Inferred analysis</small>{/if}{#if (workspaceMode==='races'||workspaceMode==='simulation')&&race&&reference}<button class="load-simulator" onclick={loadSimulator}>Load race into simulator</button>{/if}</div><div class="toolbar"><button onclick={()=>faqOpen=true}>FAQ</button><span class="connection"><i class="status-dot" class:live={gameConnected} class:ready={collecting&&!gameConnected}></i>{collectorLabel}</span><button class="icon-button" aria-label={`Switch to ${theme==='dark'?'light':'dark'} mode`} title="Toggle theme" onclick={()=>setTheme(theme==='dark'?'light':'dark')}>{theme==='dark'?'☀':'☾'}</button></div></header>
+    <header class="topbar"><div><span class="breadcrumb">Workspace</span><span class="slash">/</span><strong>{workspaceMode==='advisor'?'Career advisor':workspaceMode==='simulator'?'Race simulator':workspaceMode==='umas'?'Uma library':workspaceMode==='simulation'?'Simulation analysis':'Race analysis'}</strong>{#if workspaceMode==='simulation'&&race?.sandbox}<small class="analysis-source">Simulated race · Seed {race.sandbox.seed}</small>{:else if workspaceMode==='races'&&analysisGate?.mode==='verified_simulation'}<small class="analysis-source" title={analysis?.source==='simulation'?'All supported recorded fields match.':'Analysis estimated from the recorded race.'}>Simulation matched</small>{/if}{#if (workspaceMode==='races'||workspaceMode==='simulation')&&race&&reference}<button class="load-simulator" onclick={loadSimulator}>Load race into simulator</button>{/if}</div><div class="toolbar"><button onclick={()=>faqOpen=true}>FAQ</button><span class="connection"><i class="status-dot" class:live={gameConnected} class:ready={collecting&&!gameConnected}></i>{collectorLabel}</span><button class="icon-button" aria-label={`Switch to ${theme==='dark'?'light':'dark'} mode`} title="Toggle theme" onclick={()=>setTheme(theme==='dark'?'light':'dark')}>{theme==='dark'?'☀':'☾'}</button></div></header>
     {#if migrationError}<div class="notice" role="status">{migrationError}</div>{/if}
     {#if error||message}<div class="notice" class:error={!!error} role="status"><span>{error||message}</span><button aria-label="Dismiss message" onclick={()=>{message='';error=''}}>×</button></div>{/if}
     {#if workspaceMode==='races'&&race&&analysis&&(!analysisState.busy||analysisState.background)&&analysis.source!=='simulation'}
@@ -468,10 +527,16 @@ ${date(entry.race?.racedAt??entry.racedAt??entry.receivedAt)}`} style={`--catego
           {:else if analysisGate?.simulation?.status==='mismatch'}Inferred analysis · simulation did not match
           {:else}Inferred analysis · simulation unavailable{/if}
         </strong>
-        <span>{analysis.source==='recorded'?'Unsupported analysis fields are left blank.':'Modeled values are estimates and may be inaccurate.'}</span>
+        <span>{analysisReason(analysisGate)}</span>
       </div><a class="button" href="https://github.com/exKitsune/Umalytics/issues" target="_blank" rel="noreferrer">Report issue ↗</a></div>
     {/if}
-    {#if simulatorReference}<SimulatorWorkspace bind:this={simulatorWorkspace} mode={workspaceMode==='simulation'?'races':workspaceMode} reference={simulatorReference} token={health?.csrfToken} incoming={simulatorInput} onOpen={openSimulated} onMode={switchWorkspace} onNavigate={simulatorNavigated}/>{/if}
+    {#if workspaceMode==='advisor'}
+      {#if simulatorReference&&health?.csrfToken}<CareerAdvisor reference={simulatorReference} token={health.csrfToken} revision={advisorRevision}
+        captureEnabled={settings.collectionEnabled&&settings.responseArchive!=='off'} autoOpen={settings.autoAdvisor!==false}
+        openStorage={()=>{openSettings();settingsCategory=settings.collectionEnabled?'storage':'collection'}}/>
+      {:else}<div class="workspace">{health?.csrfToken?'Loading race data…':'Open the desktop collector to compare career purchases.'}</div>{/if}
+    {/if}
+    {#if simulatorReference}<SimulatorWorkspace bind:this={simulatorWorkspace} mode={workspaceMode==='simulation'||workspaceMode==='advisor'?'races':workspaceMode} reference={simulatorReference} token={health?.csrfToken} incoming={simulatorInput} onOpen={openSimulated} onMode={switchWorkspace} onNavigate={simulatorNavigated}/>{/if}
     {#if workspaceMode==='races'||workspaceMode==='simulation'}
     {#if simulationLoading}<div class="workspace"><AnalysisSkeleton message="Opening simulation…"/></div>
     {:else if activeId && analysisState.busy && !analysisState.background && !analysis}
@@ -480,7 +545,7 @@ ${date(entry.race?.racedAt??entry.racedAt??entry.receivedAt)}`} style={`--catego
       <div class="workspace">
         {#if analysis?.source==='recorded'}<p class="muted">Recorded data · unavailable analysis fields are left blank.</p>{/if}
         {#if analysis}<div class="analysis-layout"><div class="analysis-main">
-        <div class="race-heading"><div class="race-heading-meta"><div class="eyebrow"><i style={`background:${facetInfo(captureFacet(race)).color}`}></i>{race.sandbox?'SIMULATED RACE':race.synthetic?'SAMPLE RACE':facetInfo(captureFacet(race)).label.toUpperCase()}<span>·</span>{race.runners.length} RUNNERS<span>·</span>{race.duration.toFixed(2)} S</div><h1>{courseCaption(analysisRace,reference)}</h1><RaceConditions conditions={race.conditions}/><div class="race-datetimes">{#if analysisRace.racedAt??analysisRace.capturedAt}<span>Recorded at <time>{date(analysisRace.racedAt??analysisRace.capturedAt??'')}</time></span>{/if}{#if library.find(e=>e.id===activeId)?.receivedAt}<span>Saved at <time>{date(library.find(e=>e.id===activeId)?.receivedAt??'')}</time></span>{/if}</div></div><RaceTeams race={analysisRace} {reference} {selected} onSelect={selectRunner} onRunnerMenu={openRunnerMenu}/></div>{#if !race.sandbox}<form class="race-tag-editor" onsubmit={e=>{e.preventDefault();void saveTags();}}><label for="race-tags">Tags</label><input id="race-tags" aria-label="Race tags" placeholder="Add tags, separated by commas" bind:value={tagDraft}/><button type="submit">Save tags</button><button type="button" class="export-race" onclick={exportRace}>Export race JSON</button></form>{/if}
+        <div class="race-heading"><div class="race-heading-meta"><div class="eyebrow"><i style={`background:${facetInfo(captureFacet(race)).color}`}></i>{race.sandbox?'SIMULATED RACE':race.synthetic?'SAMPLE RACE':facetInfo(captureFacet(race)).label.toUpperCase()}<span>·</span>{race.runners.length} RUNNERS<span>·</span>{race.duration.toFixed(2)} S</div><h1>{courseCaption(analysisRace,reference)}</h1><RaceConditions conditions={race.conditions}/><div class="race-datetimes">{#if analysisRace.racedAt??analysisRace.capturedAt}<span>Recorded at <time>{date(analysisRace.racedAt??analysisRace.capturedAt??'')}</time></span>{/if}{#if library.find(e=>e.id===activeId)?.receivedAt&&date(library.find(e=>e.id===activeId)?.receivedAt??'')!==date(analysisRace.racedAt??analysisRace.capturedAt??'')}<span>Saved at <time>{date(library.find(e=>e.id===activeId)?.receivedAt??'')}</time></span>{/if}</div></div><RaceTeams race={analysisRace} {reference} {selected} onSelect={selectRunner} onRunnerMenu={openRunnerMenu}/></div>{#if !race.sandbox}<form class="race-tag-editor" onsubmit={e=>{e.preventDefault();void saveTags();}}>{#if race.category==='career'}<button type="button" aria-expanded={splitsFor===race.id} onclick={()=>splitsFor=splitsFor===race?.id?'':race?.id??''}>{splitsFor===race.id?'Hide splits':'Position splits'}</button>{/if}<label for="race-tags">Tags</label><input id="race-tags" aria-label="Race tags" placeholder="Add tags, separated by commas" bind:value={tagDraft}/><button type="submit">Save tags</button><button type="button" class="export-race" onclick={exportRace}>Export race JSON</button></form>{#if race.category==='career'&&splitsFor===race.id}<CareerSplits race={recordedRace??race} {reference} {selected} {time} {seek} title={careerLabel(race.courseIdentity?.raceInstanceId??library.find(e=>e.id===activeId)?.raceInstanceId,reference)}/>{/if}{/if}
         <FieldStats race={analysisRace} {reference} {analysis} {selected} compact onSelect={selectRunner} onSave={saveDashboardRunner} onRunnerMenu={openRunnerMenu}/>
         <div class="primary-replay">
           <CurveReplay race={analysisRace} {course} {reference} {selected} {time} {analysis} {fontScale} onSelect={selectRunner} onSeek={seek}>
@@ -549,7 +614,7 @@ ${date(entry.race?.racedAt??entry.racedAt??entry.receivedAt)}`} style={`--catego
           <p>Closing the window keeps collecting. Use Exit in the tray menu to stop Umalytics.</p>
           <div class="setting-row"><div><strong>Collect races</strong><small>Only game API traffic is inspected.</small></div><input aria-label="Enable background collection" type="checkbox" checked={settings.collectionEnabled} disabled={!health?.csrfToken||busy} onchange={e=>updateSettings({collectionEnabled:e.currentTarget.checked})}/></div>
           {#each categories as c}<label class="setting-row"><span><i style={`background:${c.color}`}></i>{c.label}</span><input type="checkbox" checked={settings.categories[c.id]} disabled={!health?.csrfToken||busy} onchange={e=>updateSettings({categories:{...settings.categories,[c.id]:e.currentTarget.checked}})}/></label>{/each}
-          <small>All types are on by default. Changes affect new captures. Saved races stay in the library.</small>
+          <small>Changes apply to new captures.</small>
         </section>{@render certSection()}{@render steamSection()}{:else}<section><h3>Collection</h3><p>Open the desktop app to collect races.</p></section>{/if}
 </div>
 <div class="settings-page" hidden={settingsCategory!=='appearance'}><section>
@@ -568,7 +633,7 @@ ${date(entry.race?.racedAt??entry.racedAt??entry.receivedAt)}`} style={`--catego
           <label class="export-folder"><span class="muted">Folder</span><input aria-label="JSON download folder" bind:value={exportDraft} disabled={!health?.csrfToken||busy}/></label>
           <div class="toolbar"><button onclick={()=>saveExportFolder(exportDraft)} disabled={!health?.csrfToken||busy||!exportDraft.trim()}>Save folder</button><button onclick={()=>saveExportFolder(null)} disabled={!health?.csrfToken||busy}>Use Downloads folder</button><button onclick={()=>revealFolder('exports')} disabled={!health?.csrfToken}>Open folder</button></div>
           <small>{settings.downloadsDirectory?`Downloads folder: ${settings.downloadsDirectory}`:'Uses your Windows Downloads folder unless you choose another path.'}</small>
-        </section>{#if health?.dataDirectory}<section><h3>Saved data</h3><button class="saved-data-path" onclick={()=>revealFolder('data')} disabled={!health?.csrfToken}><code class="launch-option">{health.dataDirectory}</code></button><small>Click to open this folder in Explorer. Race imports, preferences, certificates and collection history are saved here.</small></section>{/if}<CacheSettings serviceStatus={health?.analysisBackground} storageStatus={health?.storageOptimization} client={analysisClient} status={cacheStatus} state={analysisState} onError={value=>error=value}/>{:else}<section><h3>Storage</h3><p>Imported files are stored in your browser.</p></section>{/if}</div>
+        </section>{#if health?.dataDirectory}<section><h3>Saved data</h3><button class="saved-data-path" onclick={()=>revealFolder('data')} disabled={!health?.csrfToken}><code class="launch-option">{health.dataDirectory}</code></button><small>Click to open this folder in Explorer. Race imports, preferences, certificates and collection history are saved here.</small></section>{/if}{#if health?.csrfToken}<ResponseArchive {settings} token={health.csrfToken} update={updateSettings}/>{/if}<CacheSettings serviceStatus={health?.analysisBackground} storageStatus={health?.storageOptimization} client={analysisClient} status={cacheStatus} state={analysisState} onError={value=>error=value}/>{:else}<section><h3>Storage</h3><p>Imported files are stored in your browser.</p></section>{/if}</div>
 <div class="settings-page" hidden={settingsCategory!=='diagnostics'}>{#if desktopSession}<section><h3>Diagnostics</h3>
           <div class="setting-row" style={health?.debugCapture?.enabled?'color:#ff6868;background:#8b202033;border:1px solid #d44;padding:10px;border-radius:6px':''}><span>Raw API debug capture</span><button type="button" class="debug-switch" class:debug-active={health?.debugCapture?.enabled??false} role="switch" aria-label="Raw API debug capture" aria-checked={health?.debugCapture?.enabled??false} title={health?.debugCapture?.mode==='permanent'?'On until you turn it off':health?.debugCapture?.enabled?'Timed capture':'Configure raw API capture'} disabled={!health?.csrfToken||busy} onclick={()=>requestDebug(!(health?.debugCapture?.enabled??false)).catch(e=>error=String(e))}><span aria-hidden="true"></span></button></div>
         </section>{:else}<section><h3>Diagnostics</h3><p>Diagnostics are available in the desktop app.</p></section>{/if}</div>

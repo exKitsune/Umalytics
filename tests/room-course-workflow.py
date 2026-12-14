@@ -18,6 +18,12 @@ assert career['race_program_id']==2224
 assert 'race_instance_id' not in career, 'Program IDs are not race-instance IDs'
 assert extract_races(career_payload,career_endpoint,settings={'categories':{'career':False}})==[]
 
+for suffix, body in [('race_start', career_payload['data']), ('venus_race_start', {'venus_data_set': career_payload['data']})]:
+    route = '/\x75mamusume/single_mode_venus/' + suffix
+    captured = extract_races({'data':body}, route)[0]
+    assert (captured['race_category'], captured['race_program_id']) == ('career', 2224)
+    assert not extract_races({'data':body}, route, settings={'categories':{'career':False}})
+
 endpoint = '/\x75mamusume/room_match/result'
 room = {'data': {'room_info': {'race_instance_id': 800018, 'random_seed': 1700647490, 'weather': 1, 'season': 4, 'ground_condition': 1},
     'auth': {'token': 'PRIVATE_ROOM_TOKEN'}}}

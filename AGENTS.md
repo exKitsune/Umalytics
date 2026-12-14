@@ -15,3 +15,7 @@ This preference was explicitly requested by the user on 2026-10-18.
 - Keep those explanations compact and use a tooltip or an existing row when practical, rather than adding a separate block that consumes space.
 
 This preference was explicitly requested by the user on 2026-10-26.
+
+# Advisor retraining
+
+When a new Champions Meeting has &#72;akuraku data and the user requests an update, start with [the retraining guide](docs/advisor-retraining.md) and [the active model ledger](docs/advisor-training.json). Preserve the event splits, compare staged weights against the current model at 40,000 races and record the results before recommending a release. Keep the private archive out of Git.

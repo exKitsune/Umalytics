@@ -8,10 +8,30 @@ pub fn exit_label(blocked: bool) -> &'static str {
     else { "Exit Umalytics and stop collection" }
 }
 
+/// Show once per career. A subsequent purchase only updates the open shop.
+pub fn new_shop(status: &serde_json::Value, previous: &mut String) -> bool {
+    let Some(id) = status["advisorOpen"]["career"].as_str() else { return false };
+    if id == previous.as_str() || id.len() != 24 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    *previous = id.to_owned();
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn opens_each_career_once_even_across_health_interruptions() {
+        let mut previous = String::new();
+        let a = json!({"advisorOpen":{"career":"123456789abcdef123456789"}});
+        assert!(new_shop(&a, &mut previous));
+        assert!(!new_shop(&json!({}), &mut previous));
+        assert!(!new_shop(&a, &mut previous));
+        assert!(new_shop(&json!({"advisorOpen":{"career":"123456789abcdef123456788"}}), &mut previous));
+    }
 
     #[test]
     fn live_game_blocks_exit_even_between_network_requests() {

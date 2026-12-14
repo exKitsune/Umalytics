@@ -1,3 +1,4 @@
+import {fitsOutfit,evolutionFor} from '../data/installed-master';
 import type {ReferenceData} from '../data/reference';
 import {outfitUniques,nativeUnique} from '../sandbox/editor';
 import {fuzzyScore} from '../sandbox/search';
@@ -6,7 +7,7 @@ export type Stat=typeof statKeys[number];
 export interface OcrWord {text:string;confidence:number;bbox:{x0:number;y0:number;x1:number;y1:number}}
 export interface OcrLine extends OcrWord {words:OcrWord[]}
 export interface SkillReading {text:string;confidence:number;image:number;iconId?:number;nativeUnique?:boolean}
-export interface ScreenshotReading {image:number;lines:OcrLine[];skills:SkillReading[];stats:Partial<Record<Stat,number>>;aptitudes:Record<string,string>}
+export interface ScreenshotReading {image:number;selection?:import('./selection').SelectionReading;lines:OcrLine[];skills:SkillReading[];stats:Partial<Record<Stat,number>>;aptitudes:Record<string,string>}
 export interface SkillChoice {id:number;name:string;score:number}
 export interface RecognizedSkill {id:number;name:string;level:number;sources:number[];confidence:number}
 export interface ImportResult {cardId:number|null;cardChoices:number[];stats:Record<Stat,number|null>;statChoices:Record<Stat,number[]>;aptitudes:Record<string,string>;skills:RecognizedSkill[];unresolved:{text:string;image:number;choices:SkillChoice[];nativeUnique?:boolean}[];warnings:string[]}
@@ -23,7 +24,7 @@ export function skillCandidates(text:string,reference:ReferenceData,cardId:numbe
   if(query.length<4)return [];
   const choices:SkillChoice[]=[];
   for(const [key,skill] of Object.entries(reference.metadata.skills)){
-    const id=Number(key);if(skill.rarity>=3&&!own.has(id))continue;
+    const id=Number(key);if((skill.rarity===6?(!evolutionFor(id)||!fitsOutfit(id,cardId)):skill.rarity>=3&&!own.has(id)))continue;
     if(iconId!==undefined&&skill.iconId!==iconId)continue;
     if(id>=900000&&own.has(id-800000))continue;
     const name=skill.name||reference.metadata.skillNames[key];if(!name)continue;
@@ -41,7 +42,7 @@ export function reviewSkillCandidates(text:string,reference:ReferenceData,cardId
   return Object.entries(reference.metadata.skills).flatMap(([key,skill])=>{
     const id=Number(key),name=skill.name||reference.metadata.skillNames[key];
     if(!name)return [];
-    if(nativeEvidence?(!nativeUnique(skill)||cardId!==null&&!own.has(id)):(skill.rarity>=3&&!own.has(id)||id>=900000&&own.has(id-800000)))return [];
+    if(nativeEvidence?(!nativeUnique(skill)||cardId!==null&&!own.has(id)):((skill.rarity===6?(!evolutionFor(id)||!fitsOutfit(id,cardId)):skill.rarity>=3&&!own.has(id))||id>=900000&&own.has(id-800000)))return [];
     const normalized=skillText(name),fuzzy=fuzzyScore(query,normalized),distance=similarity(query,normalized);
     const score=normalized===query?3:normalized.includes(query)?2+query.length/normalized.length:distance+(fuzzy>0?.25:0);
     return score>=.45?[{id,name,score}]:[];

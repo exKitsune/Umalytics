@@ -16,7 +16,10 @@ import service
 import certificate_trust
 from capture_identity import LEAF_KEY, ROOT_CERT
 
-with tempfile.TemporaryDirectory(prefix='saved-data-', dir=ROOT / '.cache') as temporary:
+# The active-game case below is explicit. A real game on the developer's
+# machine must not prevent the remaining checks against disposable data.
+with (tempfile.TemporaryDirectory(prefix='saved-data-', dir=ROOT / '.cache') as temporary,
+      patch('processes.process_names', return_value=[])):
     root = Path(temporary)
     data = root / 'app'
     data.mkdir()

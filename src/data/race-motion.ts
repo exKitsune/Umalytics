@@ -1,3 +1,4 @@
+import {positionAt} from './skill-timing';
 import type { Race, Runner, RunnerSample } from './types';
 import type { ReferenceData, SkillReference } from './reference';
 import type { RaceAnalysis, SkillActivation, StatusInterval } from './analytics';
@@ -104,7 +105,8 @@ export function createRaceMotionEngine(race: Race, reference: ReferenceData | nu
   const compiled = new Map<string,Effect[]>(), statCache = new Map<string,StatBands>(), calibration = new Map<string,SectionCalibration[]>();
   const runnerBuildCache=new Map<string,RunnerMotion>();
   const laneHistory=new Map<string,ReturnType<typeof trace>>();
-  const copyStats=(source:StatBands):StatBands=>Object.fromEntries(keys.map(key=>[key,source[key]?{...source[key]}:null])) as unknown as StatBands;
+  const copyBand=(b:MotionBand|null)=>b&&{min:b.min,mid:b.mid,max:b.max};
+  const copyStats=(s:StatBands):StatBands=>({speed:copyBand(s.speed),stamina:copyBand(s.stamina),power:copyBand(s.power),guts:copyBand(s.guts),wisdom:copyBand(s.wisdom)});
   const spurtDecisions=new Map(race.runners.map(r=>[r.id,createLastSpurtCondition(race,r,course,reference,conditionStaticValues(race,r,course))]));
   const spurtFloorCache=new Map<string,{time:number;decisionTime:number|null;floor:MotionBand}[]>();
   const spurtPlateauCache=new Map<string,number|null>();
@@ -120,8 +122,13 @@ export function createRaceMotionEngine(race: Race, reference: ReferenceData | nu
         if (foreign && source.teamGroup!=null && target.teamGroup!=null && source.teamGroup===target.teamGroup && (effect.rawValue<0||[13,14,15,16].includes(effect.type))) continue;
         const knownMask=Number.isInteger(event?.params[4])&&target.index<32;
         if (foreign && knownMask && !activation.targetRunnerIds.includes(target.id)) continue;
+        let leaderGap:number|null=null;
+        if(effect.valueUsage===19){
+          const distances=race.runners.map(r=>positionAt(race,r.id,activation.start));
+          if(distances.every(n=>n!==null))leaderGap=Math.max(...distances)-distances[race.runners.indexOf(source)];
+        }
         effects.push({key:activationMotionKey(source.id,activation),sourceId:source.id,skillId:activation.skillId,type:effect.type,start:activation.start,end:activation.timingKind==='passive'?Infinity:activation.effectiveEnd,
-          value:effectValue(source,activation.referenceSkillId??activation.skillId,effect),initial:!foreign&&source.id===target.id&&activation.start===0&&activation.timingKind==='passive',unknownRecipient:foreign&&!knownMask,
+          value:effectValue(source,activation.referenceSkillId??activation.skillId,effect,{leaderGap}),initial:!foreign&&source.id===target.id&&activation.start===0&&activation.timingKind==='passive',unknownRecipient:foreign&&!knownMask,
           unknownTeam:foreign&&effect.rawValue<0&&(source.teamGroup==null||target.teamGroup==null),
           source,referenceId:activation.referenceSkillId??activation.skillId,raw:effect});
       }
@@ -136,8 +143,8 @@ export function createRaceMotionEngine(race: Race, reference: ReferenceData | nu
       if(components.some(n=>n===null)){result[key]=null;continue;}
       let low=components.reduce<number>((n,v)=>n+v!,0),high=low,unknown=false;
       for(const row of detail.skillRows){const def=reference?.metadata.skills[row.skillId];if(!def){if(row.equipped)unknown=true;continue;}
-        const candidates=def.branches.filter(b=>b.rawDuration<0&&b.effects.some(e=>e.type===index+1));if(!candidates.length||row.activationStatus==='conditions-unmet')continue;
-        const deltas=candidates.map(b=>b.effects.filter(e=>e.type===index+1).map(e=>(e.targetType??1)===1?effectValue(runner,row.skillId,e):null));
+        const candidates=def.branches.filter(b=>b.rawDuration<0&&b.effects.some(e=>e.type===index+1||e.type===32));if(!candidates.length||row.activationStatus==='conditions-unmet')continue;
+        const deltas=candidates.map(b=>b.effects.filter(e=>e.type===index+1||e.type===32).map(e=>(e.targetType??1)===1?effectValue(runner,row.skillId,e):null));
         if(deltas.some(a=>a.some(n=>n===null))){unknown=true;break;}
         const values=deltas.map(a=>a.reduce<number>((n,v)=>n+v!,0));const applied=row.effectiveActive&&candidates.length===1;
         low+=Math.min(...values,...(applied?[]:[0]));high+=Math.max(...values,...(applied?[]:[0]));
@@ -180,12 +187,19 @@ export function createRaceMotionEngine(race: Race, reference: ReferenceData | nu
     let current=0;const currentRange=zero(),targetSkill=zero(),accelSkill=zero();let laneEffect=false;
     const positiveTargets:{key:string;start:number;amount:MotionBand}[]=[];
     for(const effect of compiled.get(runner.id)??[]) {
-      if(isExcluded(excluded,effect.key,effect.type)){if(effect.initial&&effect.type>=1&&effect.type<=5&&effect.value!==null){const key=keys[effect.type-1],original=detail.statBreakdown.stats[key];
-        if(stats[key])for(const c of channels)stats[key]![c]=clamp(stats[key]![c]-(original.capGain??0)-effect.value,1,2000);}continue;}
+      if(isExcluded(excluded,effect.key,effect.type)){
+        if(effect.initial&&effect.value!==null&&(effect.type===32||effect.type>=1&&effect.type<=5)){
+          for(const key of effect.type===32?keys:[keys[effect.type-1]]){
+            const original=detail.statBreakdown.stats[key];
+            if(stats[key])for(const c of channels)stats[key]![c]=clamp(stats[key]![c]-(original.capGain??0)-effect.value,1,2000);
+          }
+        }
+        continue;
+      }
       if(time<effect.start||effect.end!==null&&time>=effect.end)continue;
-      if(effect.initial&&effect.type>=1&&effect.type<=5)continue;
+      if(effect.initial&&(effect.type===32||effect.type>=1&&effect.type<=5))continue;
       if(!skillEffectDefinitions[effect.type]){reasons.push(`Skill ${effect.skillId}: effect ${effect.type} is not modeled.`);continue;}
-      if(![1,2,3,4,5,21,22,27,28,31,35].includes(effect.type))continue;
+      if(![1,2,3,4,5,21,22,27,28,31,32,35].includes(effect.type))continue;
       let value=effect.value;
       if(value===null&&effect.raw.valueUsage===11&&[110341,910341].includes(effect.referenceId)){
         value=effectValue(effect.source,effect.referenceId,{...effect.raw,valueUsage:1});
@@ -203,7 +217,9 @@ export function createRaceMotionEngine(race: Race, reference: ReferenceData | nu
       const amount=effectBand(effect,value);
       if(effect.type===27&&value>0)positiveTargets.push({key:effect.key,start:effect.start,amount});
       if(effect.unknownTeam)assumptions.push(`Skill ${effect.skillId}: team immunity unknown; midpoint assumes selected enemy, endpoints include immunity.`);
-      if(effect.type>=1&&effect.type<=5){const key=keys[effect.type-1];if(stats[key])for(const c of channels)stats[key]![c]=clamp(stats[key]![c]+amount[c],1,2000);}
+      if(effect.type===32||effect.type>=1&&effect.type<=5){
+        for(const key of effect.type===32?keys:[keys[effect.type-1]])if(stats[key])for(const c of channels)stats[key]![c]=clamp(stats[key]![c]+amount[c],1,2000);
+      }
       else if(effect.type===21||effect.type===22)for(const c of channels)currentRange[c]+=amount[c];
       else if(effect.type===27)for(const c of channels)targetSkill[c]+=amount[c];else if(effect.type===31)for(const c of channels)accelSkill[c]+=amount[c];
     }
@@ -211,7 +227,7 @@ export function createRaceMotionEngine(race: Race, reference: ReferenceData | nu
     const surface=aptitudeRank(runner.aptitudes?.[course.surface===1?'turf':'dirt']),distanceKey=total<=1400?'short':total<=1800?'mile':total<=2400?'middle':'long',aptitude=aptitudeRank(runner.aptitudes?.[distanceKey]);
     if(!stats.guts||!stats.power||!stats.wisdom||phase===2&&(!stats.speed||aptitude===null)||surface===null||aptitude===null){reasons.push('Relevant stat or aptitude inputs unavailable.');return {...empty,current,currentRange};}
     const slope=course.slopes.find(s=>distance>=s.start&&distance<s.start+s.length)?.slopePercent??0;
-    const allIntervals=detail.intervals.filter(i=>active(i,time)),omitted=allIntervals.find(i=>excludesStatus(runner.id,i,excludedStatus)),intervals=allIntervals.filter(i=>!excludesStatus(runner.id,i,excludedStatus)),paceIntervals=intervals.filter(i=>i.kind.endsWith('-model')&&['pace-up','pace-down','speed-up','overtake'].includes(modelKind(i)));
+    const allIntervals=detail.intervals.filter(i=>active(i,time)),omitted=excludedStatus===null?undefined:allIntervals.find(i=>excludesStatus(runner.id,i,excludedStatus)),intervals=!omitted?allIntervals:allIntervals.filter(i=>!excludesStatus(runner.id,i,excludedStatus)),paceIntervals=intervals.filter(i=>i.kind.endsWith('-model')&&['pace-up','pace-down','speed-up','overtake'].includes(modelKind(i)));
     const paceKinds=new Set(paceIntervals.map(modelKind)),paceMultiplier=paceIntervals[0]?.model?.speedMultiplier;
     // Inferred pace and downhill modes explain why recorded speed left the
     // ordinary target. They are not written back into that target, or the line
@@ -239,7 +255,8 @@ export function createRaceMotionEngine(race: Race, reference: ReferenceData | nu
     // These starts have no reported duration. Use the supplied pre-fifth
     // anniversary reference rules and explicit unknown-credit/random bounds,
     // never an invented exact release duration or modern JP coefficient.
-    for(const interval of detail.intervals.filter(i=>!excludesStatus(runner.id,i,excludedStatus))){
+    for(const interval of detail.intervals){
+      if(excludedStatus!==null&&excludesStatus(runner.id,interval,excludedStatus))continue;
       if(time<interval.start)continue;
       const age=time-interval.start;
       if(interval.kind==='release-conserve-power'){
@@ -410,39 +427,59 @@ export function createRaceMotionEngine(race: Race, reference: ReferenceData | nu
     calibration.set(runner.id,sections);return sections;
   }
 
+  // Skill removals and alternative pace assumptions share recorded evidence.
+  // Keep only race-derived inputs here. Every model state still runs separately.
+  function scheduleFor(runner:Runner){
+    const stop=stopTime(race,runner.id),rows=trace(race,runner.id),tick=1/15;
+    const times=new Set<number>([0,stop]);for(let t=0;t<stop;t+=tick)times.add(Number(t.toFixed(7)));
+    for(const row of rows)if(row.time<=stop)times.add(row.time);
+    for(const effect of compiled.get(runner.id)??[]){if(effect.start>=0&&effect.start<=stop)times.add(effect.start);if(effect.end!==null&&effect.end>=0&&effect.end<=stop)times.add(effect.end);}
+    for(const interval of analysis.runners[runner.id].intervals){if(interval.start>=0&&interval.start<=stop)times.add(interval.start);const end=interval.end??interval.estimatedEnd;if(end!=null&&end<=stop)times.add(end);}
+    if((compiled.get(runner.id)??[]).some(e=>e.raw.additionalActivateType===1))for(const time of passesFor(runner.id))if(time>=0&&time<=stop)times.add(time);
+    const ordered=[...times].sort((a,b)=>a-b);
+    let bracket=0;
+    const steps=ordered.map((time,i)=>{
+      const previous=i?ordered[i-1]:time,dt=time-previous,mid=(time+previous)/2;
+      const raw=atTime(race,runner.id,time),recordedDash=startDashStateAt(race,analysis,runner.id,time);
+      let constraint=neighborhoodConstraintAt(race,runner,time);
+      if(raw?.blockFrontRunnerIndex!=null&&raw.blockFrontRunnerIndex>=0){const block=frontBlockCapAt(race,runner,time);constraint={kind:'recorded-block',cap:block.cap,runnerId:race.runners.find(r=>r.index===raw.blockFrontRunnerIndex)?.id??null,detail:block.detail};}
+      while(bracket<rows.length&&rows[bracket].time<time)bracket++;
+      const gap=bracket>0&&bracket<rows.length?rows[bracket].time-rows[bracket-1].time:0;
+      return {time,previous,dt,mid,raw,recordedDash,constraint,gap,anchorAfterGap:gap>2&&rows[bracket]?.time===time};
+    });
+    return {stop,steps,tick};
+  }
+  const schedules=new Map<string,ReturnType<typeof scheduleFor>>();
+
   function build(options:RaceMotionOptions={}):RaceMotion {
     const runners:Record<string,RunnerMotion>={};
     const excludedKeys=[...new Set([...(options.excludeActivationKeys??[]),...(options.excludeActivationKey?[options.excludeActivationKey]:[])])].sort();
     const excludedTypes=options.excludeEffectTypes?[...new Set(options.excludeEffectTypes)].sort((a,b)=>a-b):null;
     const excluded:EffectExclusion=excludedKeys.length?excludedTypes?{activationKeys:new Set(excludedKeys),types:new Set(excludedTypes)}:new Set(excludedKeys):null;
     for(const runner of race.runners.filter(r=>!options.runnerId||r.id===options.runnerId)) {
-      const applyInferredModes=options.applyInferredModes===true,buildKey=JSON.stringify([runner.id,excludedKeys,excludedTypes,options.excludeStatusKey??null,applyInferredModes]),cached=runnerBuildCache.get(buildKey);if(cached){runners[runner.id]=cached;continue;}
-      const sections=sectionsFor(runner),stop=stopTime(race,runner.id),rows=trace(race,runner.id),tick=1/15;
-      const times=new Set<number>([0,stop]);for(let t=0;t<stop;t+=tick)times.add(Number(t.toFixed(7)));
-      for(const row of rows)if(row.time<=stop)times.add(row.time);
-      for(const effect of compiled.get(runner.id)??[]){if(effect.start>=0&&effect.start<=stop)times.add(effect.start);if(effect.end!==null&&effect.end>=0&&effect.end<=stop)times.add(effect.end);}
-      for(const interval of analysis.runners[runner.id].intervals){if(interval.start>=0&&interval.start<=stop)times.add(interval.start);const end=interval.end??interval.estimatedEnd;if(end!=null&&end<=stop)times.add(end);}
-      if((compiled.get(runner.id)??[]).some(e=>e.raw.additionalActivateType===1))for(const time of passesFor(runner.id))if(time>=0&&time<=stop)times.add(time);
-      const ordered=[...times].sort((a,b)=>a-b),samples:MotionSample[]=[],distanceDeficit=zero(),timeDeficit=zero(),observedTrafficDeficit=zero(),observedTrafficTime=zero();
+      const applyInferredModes=options.applyInferredModes===true&&analysis.runners[runner.id].intervals.some(i=>
+        i.kind==='downhill-mode-model'||i.kind.endsWith('-model')&&['pace-up','pace-down','speed-up','overtake'].includes(modelKind(i)));
+      const buildKey=JSON.stringify([runner.id,excludedKeys,excludedTypes,options.excludeStatusKey??null,applyInferredModes]),cached=runnerBuildCache.get(buildKey);if(cached){runners[runner.id]=cached;continue;}
+      const sections=sectionsFor(runner);
+      let schedule=schedules.get(runner.id);
+      if(!schedule){schedule=scheduleFor(runner);schedules.set(runner.id,schedule);}
+      const {stop,steps,tick}=schedule;
+      const samples:MotionSample[]=[],distanceDeficit=zero(),timeDeficit=zero(),observedTrafficDeficit=zero(),observedTrafficTime=zero();
       let freeSelf:MotionBand|null=null,constrainedSelf:MotionBand|null=null,freeDash:[boolean,boolean,boolean]=[true,true,true],constrainedDash:[boolean,boolean,boolean]=[true,true,true];
       let targetDuration=0,freeDuration=0,constrainedDuration=0,calibratedDuration=0,firstAnchor=true;
       let trafficDuration=0,trafficAssessed=0;
-      for(let i=0;i<ordered.length;i++) {
-        const time=ordered[i],previous=i?ordered[i-1]:time,dt=time-previous,raw=atTime(race,runner.id,time),state=stateAt(runner,time,excluded,sections,false,true,options.excludeStatusKey??null,applyInferredModes),mid=(time+previous)/2;
-        const recordedDash=startDashStateAt(race,analysis,runner.id,time);
+      for(const {time,previous,dt,mid,raw,recordedDash,constraint,gap,anchorAfterGap} of steps) {
+        const state=stateAt(runner,time,excluded,sections,false,true,options.excludeStatusKey??null,applyInferredModes);
         let physics=dt>0?stateAt(runner,mid,excluded,sections,false,true,options.excludeStatusKey??null,applyInferredModes):state;
-        let constraint=neighborhoodConstraintAt(race,runner,time);
-        if(raw?.blockFrontRunnerIndex!=null&&raw.blockFrontRunnerIndex>=0){const block=frontBlockCapAt(race,runner,time);constraint={kind:'recorded-block',cap:block.cap,runnerId:race.runners.find(r=>r.index===raw.blockFrontRunnerIndex)?.id??null,detail:block.detail};}
         const reasons=[...state.reasons],assumptions=[...state.assumptions];if(constraint.kind==='unknown'||constraint.kind!=='none'&&constraint.cap===null)reasons.push(constraint.detail);
         if(raw?.blockFrontRunnerIndex==null&&constraint.kind==='none')assumptions.push('Interpolated neighborhood has no reference front collision; block-transition time is unreported, not recorded no-block state.');
         let free:MotionBand|null=null,constrained:MotionBand|null=null,intervalFree:MotionBand|null=null,intervalConstrained:MotionBand|null=null;
-        const bracket=rows.findIndex(row=>row.time>=time),gap=bracket>0?rows[bracket].time-rows[bracket-1].time:0;
-        const anchorAfterGap=gap>2&&rows[bracket]?.time===time,stepDt=anchorAfterGap?0:dt;if(anchorAfterGap)physics=state;
+        const stepDt=anchorAfterGap?0:dt;if(anchorAfterGap)physics=state;
         if(gap>2&&!anchorAfterGap)reasons.push('Retained motion gap exceeds2s; trajectory reset.');
         if(!state.target||!state.accel||!state.minimum||!physics.target||!physics.accel||!physics.minimum||!raw||raw.speed===null||raw.distance===null||gap>2&&!anchorAfterGap){freeSelf=constrainedSelf=null;}
         else {
           if(!freeSelf){const anchor=Math.max(0,raw.speed-state.current);freeSelf=band(anchor);
-            const knownDash=startDashStateAt(race,analysis,runner.id,time);freeDash=knownDash===null?[true,true,false]:[knownDash,knownDash,knownDash];constrainedDash=[...freeDash];
+            const knownDash=recordedDash;freeDash=knownDash===null?[true,true,false]:[knownDash,knownDash,knownDash];constrainedDash=[...freeDash];
             if(knownDash===null)assumptions.push('Start-dash history unresolved after anchor: dash-on lower/mid and dash-off upper reference scenarios; no2s cutoff.');
             if(!firstAnchor)assumptions.push('Re-anchored at retained velocity after an unknown gap; no deficit invented through missing history.');firstAnchor=false;}
           const canConstrain=constraint.kind!=='unknown'&&(constraint.kind==='none'||constraint.cap!==null);

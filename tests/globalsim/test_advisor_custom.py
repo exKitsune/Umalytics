@@ -1,0 +1,66 @@
+"""Manual and reviewed OCR inputs must stay independent of career receipts."""
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'desktop'))
+from advisor_custom import custom_shop
+from advisor_plans import evolution_plan
+from career_advisor import comparison_variants
+from game_race_data import offline_projection
+from sandbox_inputs import APTITUDE_KEYS
+
+
+class CustomAdvisorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.master = offline_projection()
+        cls.metadata = cls.master['skills']
+        cls.career = cls.master['career']
+
+    def setUp(self):
+        self.uma = dict(cardId=100201,stats=dict(speed=1200,stamina=800,power=1000,guts=700,wisdom=900),
+                        aptitudes=dict.fromkeys(APTITUDE_KEYS,'A'),skills=[dict(id=100021,level=5)])
+        self.data = dict(uma=self.uma,strategy=1,fast=True,budget=196,rank=5,completed=[],
+                         offers=[dict(id=200431,hint=1,white=3)])
+
+    def shop(self,**changes):
+        return custom_shop(dict(self.data,**changes),self.master,self.metadata)
+
+    def plan(self,shop,ids,keep=()):
+        return evolution_plan(shop,ids,self.career,self.metadata,keep)[0]['uma']['skills']
+
+    def test_chain_discounts_and_partial_upgrade(self):
+        shop = self.shop()
+        self.assertEqual({s['id']:s['price'] for s in shop['choices']},{200432:84,200431:196})
+        self.assertEqual(self.plan(shop,[200431])[-1]['id'],200431)
+        self.assertEqual(self.plan(self.shop(completed=[10020101]),[200431])[-1]['id'],100201111)
+        self.uma['skills'].append(dict(id=200432,level=1))
+        upgrade = self.shop(budget=112)
+        self.assertEqual([(s['id'],s['price']) for s in upgrade['choices']],[(200431,112)])
+        self.assertEqual(len(self.plan(upgrade,[200431])),2)
+
+    def test_test_runner_without_a_purchase(self):
+        shop = self.shop(offers=[],budget=0)
+        self.assertFalse(shop['choices'])
+        variants,_ = comparison_variants(shop,self.career,self.metadata,dict(ids=[],edits={},optimize=False),None,None)
+        self.assertEqual([r[0] for r in variants],['Your plan'])
+        self.assertEqual(variants[0][3]['uma']['skills'],self.uma['skills'])
+
+    def test_imported_forms_survive_missing_or_satisfied_milestones(self):
+        for sid,completed in [(100201111,[]),(200431,[10020101])]:
+            self.uma['skills'][1:] = [dict(id=sid,level=1)]
+            shop = self.shop(offers=[],completed=completed)
+            self.assertEqual(self.plan(shop,[],shop['initialGold']),self.uma['skills'])
+            self.assertEqual(self.plan(shop,[],[100201111])[-1]['id'],200431)
+            self.assertEqual(self.plan(shop,[])[-1]['id'],100201111)
+            with self.assertRaises(ValueError):
+                self.shop()
+
+    def test_reject_invalid_inputs(self):
+        for change in [dict(rank=6),dict(budget=-1),dict(strategy=0),dict(fast=1),
+                       dict(completed=[1]),dict(offers=[dict(id=200431,hint=6)]),
+                       dict(offers=self.data['offers']*2),dict(uma=dict(self.uma,aptitudes={})),
+                       dict(uma=dict(self.uma,skills=[dict(id=100011,level=5)]))]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.shop(**change)

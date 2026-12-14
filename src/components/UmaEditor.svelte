@@ -1,7 +1,8 @@
 <script lang="ts">
   import {tick} from 'svelte';
   import type {ReferenceData} from '../data/reference';
-  import {withOwnUnique,equipSkill,outfitUniques,ownInherited,editorSkillName} from '../sandbox/editor';
+  import {evolutionFor,fitsOutfit} from '../data/installed-master';
+  import {displaySkills,withOwnUnique,equipSkill,outfitUniques,ownInherited,editorSkillName} from '../sandbox/editor';
   import SkillFilters from './SkillFilters.svelte';
   import SaveAsDialog from './SaveAsDialog.svelte';
   import {totalSkillCost} from '../data/skill-cost';
@@ -37,7 +38,7 @@
   let visibleSkills=120;
   $: visibleSkills=(results,120);
   function loadMore(node:HTMLElement){const root=node.closest('.skill-search-results');const observer=new IntersectionObserver(entries=>{if(entries.some(e=>e.isIntersecting))visibleSkills+=120;},{root,rootMargin:'200px'});observer.observe(node);return {destroy(){observer.disconnect();}};}
-  $: results=skillSearch(reference,query,[...draft.skills.map(s=>s.id),...ownInherited(draft.cardId)],showUnreleased,filters);
+  $: results=skillSearch(reference,query,[...draft.skills.map(s=>s.id),...ownInherited(draft.cardId)],showUnreleased,filters).filter(item=>fitsOutfit(item.id,draft.cardId));
   $: cost=totalSkillCost(draft.skills);
   const hasLevel=(id:number)=>id===ownUnique;
   const stats=['speed','stamina','power','guts','wisdom'] as const;
@@ -74,7 +75,7 @@
       <UmaAptitudes value={draft.aptitudes!} onChange={(key,grade)=>{draft.aptitudes={...draft.aptitudes!,[key]:grade};}}/>
       <section class="equipped-panel" aria-label="Equipped skills">
       <div class="skill-editor-heading"><h3>Equipped skills <small>{draft.skills.length}</small></h3><span>{cost.total.toLocaleString()} SP{cost.unknown?' + unknown costs':''}</span></div>
-      <div class="owned-skills">{#each draft.skills as s (s.id)}<div class="owned-skill" class:unique={s.id===ownUnique} class:unsupported={reference.engineSkillIds?.has(String(s.id))===false}><GameIcon name={skillIconKey(reference,s.id)} size={24}/><span>{skillName(reference,s.id)}{#if reference.engineSkillIds?.has(String(s.id))===false}<small>Unsupported by installed engine</small>{/if}</span>{#if hasLevel(s.id)}<label>Lv<input type="number" min="1" max="6" bind:value={s.level} aria-label={`${skillName(reference,s.id)} level`}/></label>{/if}{#if s.id===ownUnique}<span class="unique-lock" title="This outfit’s unique skill" aria-label="Unique skill locked">◆</span>{:else}<button aria-label={`Remove ${skillName(reference,s.id)}`} onclick={()=>draft.skills=draft.skills.filter(x=>x.id!==s.id)}>×</button>{/if}</div>{/each}</div>
+      <div class="owned-skills">{#each displaySkills(draft,reference) as s (s.id)}<div class="owned-skill" class:unique={s.id===ownUnique} class:unsupported={reference.engineSkillIds?.has(String(s.id))===false}><GameIcon name={skillIconKey(reference,s.id)} size={24}/><span>{skillName(reference,s.id)}{#if evolutionFor(s.id)}<small title="Sandbox assumes evolution requirements are met">Evolved · {skillName(reference,evolutionFor(s.id)!.gold)}</small>{/if}{#if reference.engineSkillIds?.has(String(s.id))===false}<small>Unsupported by installed engine</small>{/if}</span>{#if hasLevel(s.id)}<label>Lv<input type="number" min="1" max="6" bind:value={s.level} aria-label={`${skillName(reference,s.id)} level`}/></label>{/if}{#if s.id===ownUnique}<span class="unique-lock" title="This outfit’s unique skill" aria-label="Unique skill locked">◆</span>{:else}<button aria-label={`Remove ${skillName(reference,s.id)}`} onclick={()=>draft.skills=draft.skills.filter(x=>x.id!==s.id)}>×</button>{/if}</div>{/each}</div>
       </section>
       </section><section class="skills-column" aria-label="Uma skills">
       <label>Memo<textarea rows="2" maxlength="10000" placeholder="Build notes, intended races, comparisons…" bind:value={draft.memo}></textarea></label>
@@ -83,7 +84,7 @@
       <SkillFilters bind:filters bind:showUnreleased/>
       {#if !ownUnique}<p class="notice error">Unique skill data is unavailable for this outfit. Choose another outfit before saving or running.</p>{/if}
       <div class="skill-search"><input bind:this={search} type="search" bind:value={query} placeholder="Find skill or unique skill’s Uma…" title="Enter adds the first result; Tab returns to search after adding." aria-label="Search skills" onkeydown={e=>{if(e.key==='Enter'&&results[0]){e.preventDefault();void add(results[0].id);}}}/><small>{results.length} skills</small></div>
-      <div class="skill-search-results" role="group" aria-label="Available skills">{#each results.slice(0,visibleSkills) as item (item.id)}<button onclick={()=>add(item.id)} onkeydown={e=>{if(e.key==='Tab'&&!e.shiftKey){e.preventDefault();search.focus();}}}><GameIcon name={skillIconKey(reference,item.id)} size={26}/><span class="search-copy">{item.name}{#if isUnreleased(item.skill)}<em>Unreleased</em>{/if}<small>{item.skill.description??''}</small></span>{#if item.supported===false}<span class="unsupported-label">Unsupported</span>{/if}</button>{/each}{#if visibleSkills<results.length}<button class="more-skills" use:loadMore onclick={()=>visibleSkills+=120}>Show more · {visibleSkills} / {results.length}</button>{/if}{#if !results.length}<p>No matching skills.</p>{/if}</div>
+      <div class="skill-search-results" role="group" aria-label="Available skills">{#each results.slice(0,visibleSkills) as item (item.id)}<button onclick={()=>add(item.id)} onkeydown={e=>{if(e.key==='Tab'&&!e.shiftKey){e.preventDefault();search.focus();}}}><GameIcon name={skillIconKey(reference,item.id)} size={26}/><span class="search-copy">{item.name}{#if evolutionFor(item.id)}<em title="Sandbox assumes evolution requirements are met">Evolves from {skillName(reference,evolutionFor(item.id)!.gold)} · Potential {evolutionFor(item.id)!.rank}</em>{/if}{#if isUnreleased(item.skill)}<em>Unreleased</em>{/if}<small>{item.skill.description??''}</small></span>{#if item.supported===false}<span class="unsupported-label">Unsupported</span>{/if}</button>{/each}{#if visibleSkills<results.length}<button class="more-skills" use:loadMore onclick={()=>visibleSkills+=120}>Show more · {visibleSkills} / {results.length}</button>{/if}{#if !results.length}<p>No matching skills.</p>{/if}</div>
       <details><summary>Skill templates</summary><div class="editor-load"><select aria-label="Skill template" bind:value={template}><option value="">Choose a template…</option>{#each library.templates as t}<option value={t.id}>{t.name}</option>{/each}</select><button disabled={!template} onclick={()=>{const t=library.templates.find(t=>t.id===template);if(t)draft=withOwnUnique({...draft,skills:structuredClone(t.skills)},reference);}}>Replace skills</button></div><div class="editor-load"><input placeholder="Template name" aria-label="New skill template name" bind:value={templateName}/><button disabled={!templateName.trim()} onclick={saveTemplate}>Save template</button></div></details>
       </section></div>
     </div>

@@ -1,4 +1,4 @@
-export type WorkspaceRoute={kind:'races';id?:string}|{kind:'umas'}|{kind:'simulator';view:'setup'|'results';jobId?:string}|{kind:'simulation';jobId:string;index:number};
+export type WorkspaceRoute={kind:'races';id?:string}|{kind:'umas'}|{kind:'advisor'}|{kind:'simulator';view:'setup'|'results';jobId?:string}|{kind:'simulation';jobId:string;index:number};
 export function routeHash(route:WorkspaceRoute):string {
   const params=new URLSearchParams();
   if(route.kind==='races'&&route.id)params.set('id',route.id);
@@ -8,7 +8,7 @@ export function routeHash(route:WorkspaceRoute):string {
 }
 export function parseRoute(hash:string):WorkspaceRoute {
   const [kind,query]=hash.replace(/^#/,'').split('?'),p=new URLSearchParams(query),jobId=p.get('job')??'';
-  if(kind==='umas')return {kind};
+  if(kind==='umas'||kind==='advisor')return {kind};
   if(kind==='simulator')return {kind,view:p.get('view')==='results'?'results':'setup',...(jobId?{jobId}:{})};
   const index=Number(p.get('run'));
   if(kind==='simulation'&&jobId&&p.has('run')&&Number.isInteger(index)&&index>=0&&index<1000)return {kind,jobId,index};

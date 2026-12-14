@@ -2,7 +2,7 @@ import type { Race, Runner } from './types';
 import type { SkillReference, ReferenceData } from './reference';
 export type SkillTimingKind='reported'|'reference'|'instant'|'passive'|'unknown';
 export interface SkillTiming {effectiveDuration:number|null;effectiveEnd:number|null;timingKind:SkillTimingKind;timingReason:string;}
-function positionAt(race:Race,id:string,time:number):number|null {
+export function positionAt(race:Race,id:string,time:number):number|null {
   const i=race.frames.findIndex(f=>f.time>=time);if(i<0)return null;
   const b=race.frames[i],right=b.runners.find(r=>r.runnerId===id)?.distance;
   if(right==null)return null;if(b.time===time)return right;if(i===0)return null;

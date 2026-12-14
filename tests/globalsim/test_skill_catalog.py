@@ -143,6 +143,26 @@ class InstalledCatalogTests(unittest.TestCase):
         config=self.sim.bindings({'bundles':[bundle]},'test')[0][bundle['engine_id']].config
         return manifest,bundle,config,references(config)
 
+    def test_unchanged_catalog_skips_snapshot_and_tracks_refresh_during_read(self):
+        catalog = self.sim.service.catalog
+        original = catalog.engine_snapshot
+        catalog.engine_revision = lambda: self.revision
+        first = self.sim.config()[1]
+        def unnecessary():
+            self.fail("Copied a cached engine catalog")
+        catalog.engine_snapshot = unnecessary
+        self.assertEqual(self.sim.config()[1], first)
+        self.revision = 'changed'
+        def refresh():
+            self.revision = 'newest'
+            return original()
+        catalog.engine_snapshot = refresh
+        refreshed = self.sim.config()[1]
+        catalog.engine_snapshot = unnecessary
+        self.assertEqual(self.sim.config()[1], refreshed)
+        refreshed['bundles'].clear()
+        self.assertTrue(self.sim.config()[1]['bundles'])
+
     def test_revision_pins_and_matching_display_reference(self):
         manifest,first,config,refs=self.current();self.assertEqual(refs.fingerprint,first['data_sha256'])
         self.rows['1234567']=deepcopy(ROWS['110671']);self.rows['1234567']['id']=1234567;self.revision='next'
@@ -156,6 +176,82 @@ class InstalledCatalogTests(unittest.TestCase):
         # A restarted service retains old catalog identities even offline.
         self.sim.skill_catalog=EngineSkillCatalog(self.sim)
         self.assertIn(first,self.current()[0]['bundles'])
+
+    def test_rival_aggregates_match_the_same_runner_in_the_player_slot(self):
+        from test_sandbox import setup
+        from globalsim_bridge.skill_catalog import GRANDMASTERS_SOURCE
+        _,_,config,refs = self.current()
+        if (config.skill_catalog or {}).get('mechanicsSource')!=GRANDMASTERS_SOURCE:
+            self.skipTest('Current observation worker required')
+        value = setup()
+        value.update(courseId=10506,keepSeed=True,shuffleGates=False,seed=1)
+        for i,p in enumerate(value['participants']):
+            p.update(gate=9-i,popularity=i+1)
+            p['uma']['skills'] = [dict(id=s,level=1) for s in (200431,200332)]
+        spec,_ = prepare(value,refs)
+        spec.update(omitFrames=True,retainAllFrames=False,decisionTrace=False,traceConservePower=False)
+        spec.pop('dataSignature',None)
+        data = spec.pop('skillData')
+        jobs = [dict(spec,seed=i) for i in range(1,13)]
+        def run(rows,**options):
+            request = dict(threads=3,advisorRaces=rows,skillData=data,**options)
+            reply = _run_worker(config,_canonical(request)+b'\n')[0]
+            self.assertNotIn('error',reply)
+            return reply
+        plain = run(jobs)
+        self.assertNotIn('advisorObservations',plain)
+        labels = [3,*range(24)]
+        native = run(jobs,accelerate=True,advisorObserve=labels)
+        rust = run(jobs,advisorObserve=labels)
+        self.assertEqual(plain['advisorResults'],native['advisorResults'])
+        self.assertEqual(native['advisorObservations'],rust['advisorObservations'])
+        rotated = []
+        for job in jobs:
+            for slot in range(3,9):
+                lineup = job['horses'].copy()
+                lineup[0],lineup[slot] = lineup[slot],lineup[0]
+                rotated.append(dict(job,horses=lineup))
+        for i,player in enumerate(run(rotated)['advisorResults']):
+            token,*runners = native['advisorObservations'][i//3]
+            self.assertEqual(token,i//3)
+            row = runners[i%3]
+            self.assertEqual(row[0],1)
+            self.assertEqual(row[1],int(player['results'][0]==0))
+            self.assertEqual(row[3],player['results'][0]+1)
+            self.assertAlmostEqual(row[5]/1000,player['time'],delta=.00051)
+            self.assertAlmostEqual(row[7]/1e6,player['start'],delta=.00000051)
+            self.assertEqual(row[9:],[int(s in player['activated']) for s in (200431,200332)])
+
+    def test_advisor_matches_standard_worker_and_isolates_start_modifier(self):
+        from test_sandbox import setup
+        _,_,config,refs = self.current()
+        value = setup()
+        value['courseId'] = 10506
+        for p in value['participants']:
+            p['uma']['skills'] = [dict(id=200431,level=1)]
+        spec,_ = prepare(value,refs)
+        spec.update(omitFrames=True,retainAllFrames=False,decisionTrace=False,traceConservePower=False)
+        spec.pop('dataSignature',None)
+        data = spec.pop('skillData')
+        races = [dict(spec,seed=i,**changes) for i in range(1,13)
+                 for changes in ({},dict(omitPurchase='200431'))]
+        payload = dict(threads=3,advisorRaces=races,skillData=data)
+        reply = _run_worker(config,_canonical(payload)+b'\n')[0]
+        self.assertNotIn('error',reply)
+        results = reply['advisorResults']
+        self.assertEqual(len(results),len(races))
+        self.assertTrue(any(200431 in r['activated'] for r in results))
+        for full,omitted in zip(results[::2],results[1::2]):
+            self.assertNotIn(200431,omitted['activated'])
+            factor = .4 if 200431 in full['activated'] else 1.
+            self.assertAlmostEqual(full['start'],omitted['start']*factor,places=6)
+        for i in (0,6,22):
+            standard = _run_worker(config,_canonical(dict(races[i],skillData=data))+b'\n')[0]
+            self.assertEqual(results[i]['results'],[r['finishOrder'] for r in standard['results']])
+            runner = standard['results'][0]
+            for compact,original in [('phases','positioningPhases'),('start','startDelayTime'),
+                                     ('rush','rushingStartCount'),('penalty','rushingPenaltyCount')]:
+                self.assertEqual(results[i][compact],runner[original])
 
     def test_engine_loads_every_branch_and_emits_definition_and_wit_traces(self):
         _,_,config,refs=self.current()

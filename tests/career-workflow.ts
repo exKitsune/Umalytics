@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import {buildAverages,impactLabel,impactQuestions,otherForm,uncertain,type SearchScore} from '../src/data/advisor-impact';
+import {balancedAce, changedSkills} from '../src/data/advisor-changes';
 import {readFileSync} from 'node:fs';
 import {parseRaceJson} from '../src/data/import';
 import {parseCareer,careerForHorse} from '../src/data/career';
@@ -133,3 +135,64 @@ const merged=mergeSkillMetrics([metric('Speed stat',40,'simulated'),metric('Visi
 assert.deepEqual(merged.map(m=>m.label),['Speed stat','Vision distance','Late target coefficient']);
 assert.equal(merged[0].value,40,'Applied value wins over a reference estimate');
 assert.equal(mergeSkillMetrics([metric('Speed stat',40,'simulated'),metric('Speed stat',40,'simulated')],[]).length,2,'Separate applied events are retained');
+
+// Compare actual forms, including evolutions a player already owns the gold for.
+{
+  const opts=[{id:100,gold:10},{id:101,gold:10},{id:200,gold:20}];
+  const checkout=(ids:number[],evolved:number[]=[],cost=300)=>({ids,evolved,cost});
+  assert.deepEqual(changedSkills(checkout([10,12]),checkout([12,14],[],260),opts,[]),
+    {added:[14],removed:[10],cost:-40});
+  assert.deepEqual(changedSkills(checkout([10,12]),checkout([10,12],[100]),opts,[]),
+    {added:[100],removed:[10],cost:0});
+  assert.deepEqual(changedSkills(checkout([12],[100]),checkout([12],[101]),opts,[10,20]),
+    {added:[101],removed:[100],cost:0});
+  assert.deepEqual(changedSkills(checkout([12],[100]),checkout([12]),opts,[10]),
+    {added:[10],removed:[100],cost:0});
+  assert.deepEqual(changedSkills(checkout([12]),checkout([12,20],[200],510),opts,[]),
+    {added:[200],removed:[],cost:210});
+  assert.deepEqual(changedSkills(checkout([10,12],[101]),checkout([12,10],[101]),opts,[]),
+    {added:[],removed:[],cost:0});
+}
+
+{
+  const row=(label:string,team:number,solo:number,cost=500,samples=3650)=>({label,team,solo,cost,samples});
+  const team=row('Build A',1000,210);
+  assert.equal(balancedAce([]),-1);
+  assert.equal(balancedAce([team]),-1);
+  assert.equal(balancedAce([team,row('Build B',998,213)]),-1);
+  assert.equal(balancedAce([team,row('Build B',998,215)]),1);
+  assert.equal(balancedAce([team,row('Build B',999,215),row('Build C',980,226)]),1);
+  assert.equal(balancedAce([team,row('Build B',999,212,470)]),1);
+  assert.equal(balancedAce([team,row('Build B',1000,220,500,3500)]),-1);
+  assert.equal(balancedAce([team,row('Build B',1002,213)]),-1);
+  assert.equal(balancedAce([team,row('Build B',1000,210,475)]),-1);
+}
+
+{
+  const avg:SearchScore={pairs:142,score:-100*2/142,se:2,bounds:[-9.8,6.6],gained:4,lost:6,
+    builds:98,contexts:123,pairedBuilds:73,tournamentBuilds:56,activated:130};
+  const positive={...avg,score:1.4};
+  const checked={score:0.045,se:0.1,pairs:2222};
+  assert.equal(impactLabel(avg,'pp'),'≈ -1.4 pp');
+  assert.equal(impactLabel(checked,'pp'),'≈ +0.04 pp');
+  assert.equal(impactLabel({...checked,score:-0.0007},'ms'),'≈ -0.7 ms');
+  assert.equal(uncertain({...avg,bounds:[-3,0]}),true);
+  assert.equal(uncertain({...avg,bounds:[-3,-0.1]}),false);
+  assert.equal(otherForm({...avg,evolvedPairs:0},true),true);
+  assert.equal(otherForm({...avg,evolvedPairs:142},false),true);
+  assert.equal(otherForm({...avg,evolvedPairs:93},true),false);
+  assert.equal(otherForm(undefined,true),false);
+  const inventory={1:{...avg,evolvedPairs:142},2:{...avg,evolvedPairs:0},3:avg};
+  const options=[{gold:1,id:100},{gold:1,id:101},{gold:2,id:201}];
+  const build={ids:[1,2,3,4],evolved:[101,201]};
+  assert.deepEqual(buildAverages(inventory,build,options),{1:inventory[1],3:avg});
+  assert.deepEqual(buildAverages(inventory,{...build,evolved:[]},options),{2:inventory[2],3:avg});
+  assert.equal(buildAverages(undefined,build,options),undefined);
+  assert.deepEqual(impactQuestions([4],{1:avg,4:positive}),[]);
+  const questions=impactQuestions([3,1,2,4],{1:avg,2:positive,4:positive},
+    {1:checked,2:{...checked,score:-0.2},3:{...checked,score:-0.9},4:checked});
+  assert.deepEqual(questions.map(q=>q.id),[1,3,2]);
+  assert.equal(questions[0].average,avg);
+  assert.equal(questions[0].checked,checked);
+  assert.equal(questions[1].average,undefined);
+}

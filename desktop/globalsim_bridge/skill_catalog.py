@@ -19,7 +19,22 @@ AUDITED_SOURCE_COMMITS = frozenset((SOURCE_COMMIT, 'b8cd8842259cc90f90be6d8640e0
 # scaling. Its runtime fixes are exercised by the upstream and importer panels.
 # A pending local build is identified by its exact source, never by claiming
 # the unmodified upstream commit already contains our instrumentation.
+GRANDMASTERS_SOURCE = '97c93f125eaf20da53b180af4eb2bb2ff88c471b2c124bd6be87cd8b69d751b1'
+GRANDMASTERS_MARGIN_SOURCES = (GRANDMASTERS_SOURCE, '77f3cee5e3d1deeb6ec20bcd1084dc935bae9ca09175334fd4cd36daf2b173d5')
+GRANDMASTERS_DRAW_SOURCE = '88eb9e6d293ebfdcc664089718a1ccc31ff582104c346cf24c8414d801b7a893'
+GRANDMASTERS_OBSERVATIONS_SOURCE = '032d5ed401309e0f0126dba5f93bb38d7beb8bb30307dca575db11ea6db6d646'
+GRANDMASTERS_OBSERVER_SOURCE = '52413a6b64539656c395b6b54bfc6e68b1a589c31e1e2d88cd3fcd0995d751ab'
+GRANDMASTERS_PREVIOUS_SOURCE = 'bd37420aeaae12177b02260aef120f1fca066d865e900d6dd99b795ef88cc88f'
+GRANDMASTERS_ACCELERATED_SOURCES = (
+    *GRANDMASTERS_MARGIN_SOURCES, GRANDMASTERS_DRAW_SOURCE, GRANDMASTERS_OBSERVATIONS_SOURCE, GRANDMASTERS_OBSERVER_SOURCE, GRANDMASTERS_PREVIOUS_SOURCE,
+    'ec853bc440036c878dbb38410334a604fdbb343efc43f3d336e3a1864644575a',
+    '455ee547f48ced1888ff27b458d7beeb22227fc24c120a5d28a6fa430df4f598',
+)
+GRANDMASTERS_ROSTER_SOURCE = 'ec0ed85f2ba59d44559225bfc7144d733605f3300f7e385d3a3e6ba7bdae9bf4'
+GRANDMASTERS_SOURCES = (*GRANDMASTERS_ACCELERATED_SOURCES, GRANDMASTERS_ROSTER_SOURCE,
+                        'e0f0a3c4cf440b59c9e6bfd0cedf55ff14df00b02a165f2717dc2409eea0dea4')
 AUDITED_SOURCE_SNAPSHOTS = {
+    **dict.fromkeys(GRANDMASTERS_SOURCES, '95f1416fb8c130dd2ef4b53c3b8277c6ba4c8055'),
     '52f17d5c8cc36ca6345ea1e5e30a43469654d8cb431fd92c2c2fdc445acf44e9':
         '95f1416fb8c130dd2ef4b53c3b8277c6ba4c8055',
     '47be262fba7fc41e29ec7fd42ea533684001f292bf0f61371de3676dd53939f5':
@@ -70,7 +85,8 @@ def catalog_rows(originals):
 
 
 class Compiler:
-    def __init__(self, installed):
+    def __init__(self, installed, grandmasters=False):
+        self.grandmasters = grandmasters
         self.ops, self.effects, self.durations = set(), set(), set()
         for skill in installed.values():
             for alt in skill['alternatives']:
@@ -83,6 +99,10 @@ class Compiler:
                         e.get('additionalActivate', 0), e.get('valueUsage', 1)))
         # Implemented comparison variants absent from the frozen master rows.
         self.ops.add(('distance_type', '!='))
+        if grandmasters:
+            self.ops.add(('is_activate_other_skill_detail', '=='))
+            self.effects.update((kind, 1, 0, 0, usage) for kind, usage in
+                                ((32, 1), (31, 2), (27, 2), (27, 19)))
 
     def expression(self, value, optional=False):
         if value == '' and optional: return value
@@ -116,9 +136,16 @@ class Compiler:
             duration, cooldown, usage = group.get('base_time'), group.get('cd', 5000000), group.get('time_scale', 1)
             if type(duration) is not int or not -1 <= duration <= 10000000 or type(cooldown) is not int or not 0 <= cooldown <= 10000000 or type(usage) is not int or usage not in self.durations:
                 raise ValueError('Unsupported duration or cooldown')
+            if (self.grandmasters and row.get('id') == 100101111 and len(alternatives) == 1
+                    and group == dict(condition='0', precondition='', base_time=0,
+                                      time_scale=1, cd=0, effects=[])):
+                continue  # Empty second detail in Global Gluttonous Ruler.
             effects = []
             if not isinstance(group.get('effects'), list) or not 1 <= len(group['effects']) <= 8:
                 raise ValueError('Missing skill effects')
+            if self.grandmasters and 'is_activate_other_skill_detail' in group.get('condition', ''):
+                if group['condition'] != 'phase==3&is_activate_other_skill_detail==1' or not alternatives:
+                    raise ValueError('Unsupported follow-up')
             for raw in group['effects']:
                 if set(raw) - {'type', 'value', 'target', 'target_details', 'additional_activation', 'value_scale'}:
                     raise ValueError('Unknown effect fields')
@@ -149,7 +176,14 @@ class Compiler:
             try:
                 if type(row.get('id')) is not int or str(row['id']) != sid:
                     raise ValueError('Skill ID does not match its catalog key')
-                accepted[sid] = self.compile(row)
+                value = self.compile(row)
+                for branch in value['alternatives']:
+                    for effect in branch['effects']:
+                        if effect['valueUsage']==2 and sid not in {'210261','210262','210271','210272','210281','210282'}:
+                            raise ValueError('Unreviewed inventory scaling')
+                        if effect['valueUsage']==19 and sid not in {'100571','900571'}:
+                            raise ValueError('Unreviewed leader gap scaling')
+                accepted[sid] = value
                 presentation[sid] = {**skill_record(row, row['dataRegion']), 'unreleasedGlobal': row['unreleasedGlobal']}
             except (ValueError, KeyError, TypeError, AttributeError) as error:
                 accepted.pop(sid, None)

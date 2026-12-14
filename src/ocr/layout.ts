@@ -42,7 +42,7 @@ export function rainbowCard(image:Pixels,box:Box):boolean {
   }
   return total>0&&cyan/total>.06&&pink/total>.06;
 }
-function components(image:Pixels,test:(r:number,g:number,b:number)=>boolean):Box[]{
+export function components(image:Pixels,test:(r:number,g:number,b:number)=>boolean):Box[]{
   const {width:w,height:h,data}=image,mask=new Uint8Array(w*h),queue=new Int32Array(w*h),result:Box[]=[];
   for(let p=0;p<mask.length;p++){const i=p*4;mask[p]=test(data[i],data[i+1],data[i+2])?1:0;}
   for(let p=0;p<mask.length;p++)if(mask[p]){

@@ -62,12 +62,15 @@ export function packDashboard(value:PreparedRace){
   }
   return {value,tables};
 }
-export function restoreDashboard(saved:{value:PreparedRace;tables:Record<string,{motion:Table;inferred:Table|null;samples:Table;changes?:Changes}>},lazy=false):PreparedRace{
+// Service snapshots can defer parsing the dense trajectory columns as well
+// as unpacking them. Legacy objects and browser cache entries still work.
+function decodeTable(table:Table|string):Table{return typeof table==='string'?JSON.parse(table):table;}
+export function restoreDashboard(saved:{value:PreparedRace;tables:Record<string,{motion:Table|string;inferred:Table|string|null;samples:Table;changes?:Changes}>},lazy=false):PreparedRace{
   const set=(object:object,key:string,read:()=>unknown)=>lazy?lazyProperty(object,key,read):Object.assign(object,{[key]:read()});
   for(const [id,table] of Object.entries(saved.tables)){
     const runner=saved.value.runners[id];
-    set(runner.motion,'samples',()=>unpack(table.motion));
-    if(table.inferred)set(runner.inferredMotion,'samples',()=>unpack(table.inferred!));
+    set(runner.motion,'samples',()=>unpack(decodeTable(table.motion)));
+    if(table.inferred)set(runner.inferredMotion,'samples',()=>unpack(decodeTable(table.inferred!)));
     else runner.inferredMotion=runner.motion;
     set(saved.value.analysis.runners[id],'samples',()=>unpack(table.samples));
     if(table.changes)set(runner,'speedChanges',()=>unpackChanges(table.changes!));

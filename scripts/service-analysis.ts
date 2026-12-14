@@ -64,15 +64,18 @@ if(input.kind==='sandbox'){
     await import(pathToFileURL(input.artifact).href);
     inferenceHandlers.set(input.artifact,(globalThis as any).self.onmessage);
   }else (globalThis as any).self.onmessage=inferenceHandlers.get(input.artifact);
-  (globalThis as any).self.onmessage({data:{type:'run',raceId:input.raceId,entrySha256:input.entrySha256,jobId:'service-owned',cacheKey:input.auth.cacheKey}});
+  (globalThis as any).self.onmessage({data:{type:'run',headless:true,raceId:input.raceId,entrySha256:input.entrySha256,jobId:'service-owned',cacheKey:input.auth.cacheKey}});
   value=await completed;
 }else throw new Error('No authorized analysis engine.');
 value.race.raw=undefined;
 const packed=packDashboard(value);
+const tables=Object.fromEntries(Object.entries(packed.tables).map(([id,t])=>[id,{
+  ...t,motion:JSON.stringify(t.motion),inferred:t.inferred?JSON.stringify(t.inferred):null
+}]));
 // Avoid serializing the shared empty path metadata twice.
 for(const runner of Object.values(value.runners) as any[])if(runner.motion===runner.inferredMotion)runner.inferredMotion=null;
 const recorded=input.kind==='sandbox'?null:parseRaceJson(input.capture)[0];if(recorded)recorded.raw=undefined;
-writeFileSync(input.output,gzipSync(JSON.stringify({...packed,...(input.referenceKey?{referenceKey:input.referenceKey}:{referenceData:data}),recorded}),{level:1}));
+writeFileSync(input.output,gzipSync(JSON.stringify({value,tables,...(input.referenceKey?{referenceKey:input.referenceKey}:{referenceData:data}),recorded}),{level:1}));
 
 }
 if(process.argv.includes('--serve')){

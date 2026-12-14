@@ -82,13 +82,24 @@ function initialInputs(race: Race, runner: Runner, course: CourseReference, refe
       else if (pre !== false && condition !== false) possible.push(i);
     }
     for (const i of possible) for (const effect of definition.branches[i].effects) {
+      if(effect.type===32){unresolved.add(1);unresolved.add(4);}
       if (bonuses.has(effect.type)) unresolved.add(effect.type);
       if (effect.type === 6 && style === 1) style = null;
     }
     if (active.length > 1) {
-      for (const i of active) for (const effect of definition.branches[i].effects) if (bonuses.has(effect.type)) unresolved.add(effect.type);
+      for (const i of active) for (const effect of definition.branches[i].effects) {
+        if(effect.type===32)for(const key of bonuses.keys())unresolved.add(key);
+        else if (bonuses.has(effect.type)) unresolved.add(effect.type);
+      }
     } else if (active.length === 1) for (const effect of definition.branches[active[0]].effects) {
       if (effect.type === 6 && style === 1) style = 5;
+      if(effect.type===32){
+        const amount=effectValue(runner,id!,effect);
+        for(const k of bonuses.keys()){
+          if(amount===null||(effect.targetType??1)!==1||(effect.additionalActivateType??0)!==0)unresolved.add(k);
+          else bonuses.set(k,bonuses.get(k)!+amount);
+        }
+      }
       if (!bonuses.has(effect.type)) continue;
       const amount = effectValue(runner, id!, effect);
       if (amount === null || (effect.targetType ?? 1) !== 1 || (effect.additionalActivateType ?? 0) !== 0) unresolved.add(effect.type);

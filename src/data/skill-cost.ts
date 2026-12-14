@@ -1,4 +1,4 @@
-import {installedCareer as reference,installedMasterRevision} from './installed-master';
+import {baseSkill,installedCareer as reference,installedMasterRevision} from './installed-master';
 import {catalog as fallback} from './catalog';
 import type {RunnerSkill} from './types';
 interface Price {cost:number|null;group:number;order:number;rarity:number}
@@ -17,6 +17,7 @@ function refreshGroups(){
 const stepCost=(id:number)=>prices[id]?.cost??extra[id]?.cost??null;
 /** Undiscounted acquisition cost. Prerequisites shared by equipped upgrades count once. */
 export function skillCost(id:number):{cost:number|null;steps:number[];free:boolean}{
+  id=baseSkill(id);
   refreshGroups();
   const row=prices[id];if(!row){
     const value=extra[id],steps=value?.steps;

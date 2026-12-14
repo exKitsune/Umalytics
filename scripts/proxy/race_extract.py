@@ -31,7 +31,7 @@ def classify_race(endpoint='', content=None):
     """Only finite group names survive; never raw route/query/identifiers."""
     parts = endpoint.split('?', 1)[0].split('/')
     group = parts[2] if len(parts) > 2 and parts[1] == '\x75mamusume' else ''
-    known = {'single_mode': 'career', 'single_mode_free': 'career', 'single_mode_live': 'career',
+    known = {'single_mode': 'career', 'single_mode_free': 'career', 'single_mode_live': 'career', 'single_mode_venus': 'career',
         'team_stadium': 'team-trials', 'team_race': 'team-trials',
         'room_match': 'practice', 'practice': 'practice', 'practice_race': 'practice',
         'champions': 'champions-meeting', 'champions_meeting': 'champions-meeting',

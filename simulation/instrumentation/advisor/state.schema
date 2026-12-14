@@ -1,0 +1,67 @@
+# Each indented row has a type and one or more named scalar/array fields.
+# Array dimensions are outermost first. All fields must accept all-zero bits.
+# build.rs generates both languages and checks the three boundary sizes.
+Segment
+ f64 x dx z dz
+ f32 q:4 delta:4
+Corner
+ f32 start end
+ i32 id final_turn clear
+Width
+ f32 start limit
+Slope
+ f32 start end value
+Track
+ f64 cp_factor
+ i32 course_id empty_in slopes corners widths
+ f32 dt distance scale overrun initial_width first_move final_corner final_straight straight_end phase:4 rotation:4
+ f32 half_start half_end
+ f32 pace_start pace_end cooldown interval speed_end:3 overtake_end:2 continuation:2 gap_mid wisdom:3:2 coeff:5:2 low:5 high:5
+ f32 force_in_threshold lane_cooldown outward_normalize outward_coeff outward_random side_distance front_distance side_lane front_lane
+ f32 blocking:3 hp_rates:8 hp_drain:5 gradient:3 dash_limit course_speed
+ Corner corner:32
+ Width width:64
+ Slope slope:64
+ Segment segment:2002
+Entry
+ f64 rawpower ground
+ f32 position lane lane_target current_speed target_speed delay start_x start_z
+ f32 max_hp minimum top_speed force_in base_target:3 sections:24
+ f32 accel:3:2 guts_factor spot_time spot_add duel_add duel_accel lane_speed lane_bonus log_wit wit power cp_modifier
+ i32 strategy rush_start team start_count:3 heals green_count observers
+ i32 effects kinds:12
+ f32 amounts:12 lasts:12
+ i32 begin end first_event end_event
+ u32 gold white priority prereq active
+ f32 evolution
+ i32 random_lot post bad_start
+Term
+ i32 kind op
+ f32 arg value
+Ability
+ i32 kind target limit debuff
+ i32 value_usage duration_usage additional
+ f32 modifier duration bonus
+Detail
+ i32 sid detail formula precondition first last
+ i32 priority green evo random_order
+ u32 siblings
+ f32 cooldown
+Event
+ f32 start
+ u32 enable disable
+Start
+ i32 n focal course_id layout
+ Entry entry:12
+ u32 starting_recoveries
+ i32 randoms:1023
+ i32 terms abilities details events
+ Term term:768
+ Ability ability:320
+ Detail detail:264
+ Event event:600
+Outcome
+ i32 failed draws ticks
+ f32 finish:12
+ i32 spurt empty rush penalty phases count activations:96
+ u32 used:12 early:12

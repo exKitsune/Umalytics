@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Advisor · Race study</title>
+<style>
+:root{color-scheme:dark;--bg:#0c141e;--panel:#141f2d;--line:#2c3b4c;--sub:#a2b4c7;--text:#f0f5f9;--mint:#6ce3be;--rose:#ffa690;--blue:#85b9ff}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--text);font:14px/1.55 "Segoe UI",system-ui,sans-serif;font-variant-numeric:tabular-nums;margin:0}
+main{max-width:1280px;margin:auto;padding:32px clamp(16px,3.2vw,46px) 60px}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(24px,3vw,36px);font-weight:650;letter-spacing:-.035em}h2{font-size:17px;font-weight:650}h3{font-size:14px}
+header,.spread,.stats,.filters,.head,.legend{display:flex;align-items:center;gap:12px}
+.spread,header,.head{justify-content:space-between}header{margin-bottom:22px;flex-wrap:wrap}
+.kicker{letter-spacing:.17em;text-transform:uppercase;color:var(--mint);font-size:11px;font-weight:750}
+strong{font-weight:650}
+p,small,.muted,footer,summary{color:var(--sub)}small,.label,label,footer{font-size:12px}
+nav,.flip{display:flex;gap:4px;background:#08101a;border:1px solid var(--line);padding:4px;border-radius:10px}
+button,input,select{font:inherit;color:inherit;background:var(--panel);padding:8px 12px;border:1px solid var(--line);border-radius:7px;min-width:0}
+nav button,.flip button,.list button,.event{cursor:pointer;background:none;border:0;color:var(--sub);font-weight:600}
+[aria-pressed=true],nav button:hover,.flip button:hover,.list button:hover,.event:hover{color:var(--text);background:#25374b}
+nav button[aria-pressed=true],.flip button[aria-pressed=true]{color:var(--mint)}
+:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+label{display:grid;gap:5px;flex:1;color:var(--sub);font-weight:600;min-width:145px}
+select,input{font-weight:450;color:var(--text);width:100%;font-size:14px}
+.filters{align-items:end;flex-wrap:wrap;margin-bottom:20px}
+.stats{align-items:stretch;display:grid;grid-template-columns:1.35fr 1fr 1fr}
+.card{border:1px solid var(--line);border-radius:13px;padding:19px 21px;background:var(--panel);min-width:0}
+.stats span,.stats p{font-size:13px;color:var(--sub)}
+.stats strong{font-size:clamp(24px,2.7vw,35px);display:block;line-height:1.3;letter-spacing:-.03em;margin:5px 0}
+strong.pos,.pos{color:var(--mint)}strong.neg,.neg{color:var(--rose)}.neutral{color:var(--sub)}
+.two{display:grid;grid-template-columns:1.25fr 1fr;gap:14px;margin-top:14px}
+.two.lower{grid-template-columns:1fr 1.35fr}
+.legend,.end,.explain{font-size:12px;color:var(--sub)}
+.end{text-align:right}.explain{margin:12px 0 0;line-height:1.5}
+.spread{margin-bottom:13px;flex-wrap:wrap}
+.event{display:grid;grid-template-columns:minmax(110px,1fr) 46px 1.45fr 70px;align-items:center;gap:8px;width:100%;text-align:left;padding:7px 6px}
+.event b{font-size:13px;font-weight:600}
+.rail{background:#0b1521;border-radius:4px;height:13px;position:relative}
+.rail:after{content:"";position:absolute;width:1px;top:-2px;bottom:-2px;background:#65758b;left:50%}
+.rail i{position:absolute;border-radius:3px;height:100%;top:0}
+.counters{display:grid;grid-template-columns:repeat(2,1fr);gap:15px;margin-top:12px}.counters div{border-top:1px solid var(--line);padding-top:12px}
+.counters b{font-size:23px;font-weight:600;display:block}.counters span,.list span{display:block;color:var(--sub);font-size:12px}
+.list{margin:13px -7px 0;max-height:448px;overflow:auto;scrollbar-color:#395167 var(--panel)}
+.list button{display:grid;grid-template-columns:1fr auto;width:100%;text-align:left;align-items:center;gap:7px;padding:9px 10px;border-radius:6px;border-left:3px solid transparent}
+.list button[aria-pressed=true]{border-left-color:var(--mint)}
+.list button strong{display:block;font-weight:600;color:var(--text)}.list b{font-weight:600}.list button+button{border-top:1px solid #213145}
+.details .kicker{margin-bottom:4px}
+table{border-collapse:collapse;width:100%;text-align:right;margin:14px 0 11px}
+td,th{padding:8px 6px;border-bottom:1px solid var(--line)}th{font-size:12px;color:var(--sub);font-weight:550}td:first-child,th:first-child{text-align:left;padding-left:0}
+.skills{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:17px}.skills li{line-height:1.5;font-size:13px;margin-bottom:4px}
+ul{margin:7px 0 0;list-style:none;padding:0}summary{cursor:pointer}details{margin-top:15px}
+.common{columns:2;font-size:13px}.common li{break-inside:avoid;margin-bottom:5px}
+footer{margin-top:17px;padding:0 3px}footer details{margin-top:6px}
+.empty{margin-top:18px}.accent{color:var(--blue)}[hidden]{display:none!important}
+@media(max-width:930px){.two,.two.lower{grid-template-columns:1fr}.list{max-height:260px}.card{padding:16px}.stats{gap:8px}}
+@media(max-width:640px){.stats{grid-template-columns:1fr 1fr}.stats .card:first-child{grid-column:1/-1}.event{grid-template-columns:100px 32px 1fr 57px;padding:6px 3px;gap:4px}nav{width:100%;flex-wrap:wrap}nav button{flex:1}.card{padding:13px}main{padding:18px 11px}button{padding:7px 9px}.head{flex-wrap:wrap}.two .spread{gap:6px}.event b{font-size:12px}.label{font-size:11px}table{font-size:12px}.legend{flex-wrap:wrap}}
+.statline{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:5px;margin-top:10px}
+.statline span{font-size:11px;color:var(--sub);text-align:center;background:#0c1725;padding:7px 2px;border-radius:5px}
+.statline b{display:block;color:var(--text);font-size:15px;font-variant-numeric:tabular-nums}
+.shop{max-height:400px;overflow:auto;margin-top:8px;scrollbar-color:#395167 var(--panel)}
+.shop table{margin:0;font-size:13px}.shop thead{position:sticky;top:0;background:var(--panel)}
+.shop th{max-width:95px}.shop td:first-child{width:48%;overflow-wrap:anywhere}
+.shop small{display:block;color:var(--sub)}.shop td+td{font-variant-numeric:tabular-nums}
+@media(max-width:640px){.shop th,.shop td{font-size:11px;padding:6px 3px}.shop td:first-child{width:39%}.statline span{font-size:10px}}
+.rankcheck details{font-size:13px;padding:7px 0;margin:0}.rankcheck details p{line-height:1.5}.rankcheck th{white-space:nowrap}
+</style>
+<main>
+<header><div><div class="kicker">Umalytics &nbsp; / &nbsp; Advisor</div><h1>Which builds win more?</h1><p id="strap"></p></div><nav aria-label="Objective"><button data-goal="solo" aria-pressed="true">Runner</button><button data-goal="team" aria-pressed="false">Team</button></nav></header>
+<div class="filters">
+<label>Runners<select id="group"><option value="fresh">Fresh aces</option><option value="unseen">Held-out courses</option><option value="early">Earlier study</option><option value="all">All aces</option></select></label>
+<label>Compare against<select id="against"><option value="control">Previous Advisor</option><option value="moe">uma.moe</option><option value="original">Original purchases</option><option value="cross">Other objective</option></select></label>
+<label>Event<select id="course"></select></label>
+<label>Strategy<select id="style"><option value="all">All strategies</option></select></label>
+</div>
+<div id="blank" class="card empty" hidden>No matching comparisons. Try another event or strategy.</div>
+<div id="dashboard">
+<div class="stats" aria-live="polite"><div class="card" id="diff"></div><div class="card" id="left"></div><div class="card" id="right"></div></div>
+<div class="two">
+<section class="card"><div class="spread"><h2>By event</h2><div class="legend"><span class="neg" id="negative"></span><span class="pos" id="positive"></span></div></div><div id="events"></div><p id="note" class="explain"></p></section>
+<section class="card"><div class="spread"><h2>How team wins changed</h2><span class="label muted">Per 1,000 rooms</span></div><div class="counters" id="flows"></div><p class="explain" id="flowNote"></p></section>
+</div>
+<section id="outside" class="card" style="margin-top:14px" hidden></section>
+<div class="two lower">
+<section class="card"><div class="spread"><h2 id="count">Aces</h2><div class="flip"><button data-sort="id" aria-pressed="true">Case</button><button data-sort="gain" aria-pressed="false">Gains</button><button data-sort="loss" aria-pressed="false">Losses</button></div></div>
+<input id="find" type="search" placeholder="Find a runner or case number" aria-label="Find a runner or case number"><div class="list" id="list"></div>
+</section>
+<section class="card details" id="detail"></section>
+</div>
+</div>
+<footer><p id="source"></p><details><summary>How to read these results</summary>
+<p>Every ace has enough SP for its original purchases at hint level zero without Fast Learner. All builds for the same ace use identical teammates, rivals, gates and race seeds. The runner objective counts the focal ace’s wins. Team counts wins by any of the three teammates. A point means one percentage point of win rate.</p>
+<p>Top-line intervals resample aces with replacement. Their last digit can differ from the written report because the offline viewer uses its own random generator. Individual runner ranges use the paired win counts, with 95% coverage across both objectives and all seven comparisons for that ace. They do not account for looking across different aces. A shared event population can make them too narrow for a future course. The arithmetic mean gives one vote per ace. CM16 and CM17 were excluded from fitting and search development. Earlier study cases informed development. Compare only the subsets with actual site purchases. The site forecast uses a different opponent selection.</p></details></footer>
+</main>
+<script>
+const study=/*REPORT_DATA*/;
+const id=s=>document.getElementById(s), esc=x=>String(x).replace(/[&<>"']/g,k=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[k]));
+const styles={Nige:'Front Runner',Senko:'Pace Chaser',Sashi:'Late Surger',Oikomi:'End Closer'};
+const tracks={16:'Leo',17:'Virgo',18:'Libra',19:'Scorpio',20:'Sagittarius',21:'Capricorn',22:'Aquarius',23:'Pisces'};
+const names={'final-solo':'Advisor · Runner','final-team':'Advisor · Team','control-team':'Previous Advisor','control-solo':'Previous Advisor','moe':'uma.moe',original:'Original purchases'};
+const fmt=x=>x.toLocaleString('en-US'), pp=x=>(x>0?'+':'')+x.toFixed(2), sign=x=>x>0?'pos':x<0?'neg':'neutral', avg=a=>a.reduce((s,v)=>s+v,0)/a.length;
+let g='solo', order='id', current, a,b,rows=[];
+for(const [key,value] of Object.entries(styles))id('style').add(new Option(value,key));
+if(study.partial)id('group').value='all';
+id('strap').textContent=(study.partial?'Partial test · ':'')+fmt(study.rows.length)+' aces · 40,000 races per Advisor search · '+fmt(study.runs)+' GlobalSim rematches per build';
+function chooseSet(r){const v=id('group').value;return (v==='all'||v==='early'&&r.k<=200||v==='fresh'&&r.k>200||v==='unseen'&&r.k>200&&r.cm<18)&&r.builds[b]&&(id('style').value==='all'||r.style===id('style').value)}
+function delta(r){return 100*(r.builds[a][g]-r.builds[b][g])/study.runs}
+function interval(arr){
+ if(arr.length<2)return 'One ace · no population interval';
+ let state=137621,dist=new Float64Array(20000);
+ for(let j=0;j<dist.length;j++){
+  let v=0;
+  for(let k=0;k<arr.length;k++){
+   state^=state<<13;state^=state>>>17;state^=state<<5;
+   v+=arr[Math.floor((state>>>0)*arr.length/4294967296)]
+  }
+  dist[j]=v/arr.length
+ }
+ dist.sort();
+ return '95% range '+pp(dist[500])+' to '+pp(dist[19499])+' pp'
+}
+function counts(r){
+ let m=r.shifts[b+'|'+a];
+ if(!m){let rev=r.shifts[a+'|'+b];m=rev.map((v,i)=>rev[i%3*3+Math.floor(i/3)])}
+ return [m[1]+m[2],m[3]+m[6],m[5],m[7]]
+}
+function draw(){
+ a='final-'+g;
+ const v=id('against').value;
+ b=v==='control'?'control-'+g:v==='cross'?'final-'+(g==='team'?'solo':'team'):v;
+ let scope=study.rows.filter(chooseSet),course=id('course'),key=course.value;
+ let groups=Array.from(new Set(scope.map(r=>r.cm))).sort((x,y)=>x-y);
+ course.replaceChildren(new Option('All events','all'));
+ for(let c of groups)course.add(new Option('CM'+c+' · '+tracks[c],String(c)));
+ course.value=groups.includes(+key)?key:'all';
+ rows=scope.filter(r=>course.value==='all'||r.cm===+course.value);
+ id('blank').hidden=!!rows.length;
+ id('dashboard').hidden=!rows.length;
+ id('source').textContent='Judge · GlobalSim v77. Differences are in percentage points. Each rematch holds the field, teammates and seed fixed.';
+ independent(rows);
+ if(!rows.length)return;
+ let goal=g==='team'?'team':'personal', values=rows.map(delta), d=avg(values), lohi=interval(values);
+ id('diff').innerHTML='<span>Change in '+goal+' wins · '+rows.length+' '+(rows.length===1?'ace':'aces')+'</span><strong class="'+sign(d)+'">'+pp(d)+' pp</strong><p>'+lohi+'</p>';
+ let rate=(r,k,m)=>r.builds[k][m]*100/study.runs;
+ for(let [slot,k] of [['left',a],['right',b]]){
+  let alt=g==='solo'?'team':'solo';
+  id(slot).innerHTML='<span>'+names[k]+'</span><strong>'+avg(rows.map(r=>rate(r,k,g))).toFixed(2)+'%</strong><p>'+(alt==='solo'?'Personal':'Team')+' wins · '+avg(rows.map(r=>rate(r,k,alt))).toFixed(2)+'%</p>'
+ }
+ id('negative').textContent='← '+names[b];id('positive').textContent=names[a]+' →';
+ let chart=groups.map(c=>{let z=scope.filter(r=>r.cm===c);return [c,z.length,avg(z.map(delta))]});
+ let max=Math.max(.25,...chart.map(x=>Math.abs(x[2])));
+ id('events').innerHTML=chart.map(([c,n,x])=>'<button class="event" data-event="'+c+'" aria-pressed="'+(c===+course.value)+'" title="Focus on CM'+c+' · '+n+' aces"><b>CM'+c+' · '+tracks[c]+'</b><small>'+n+'</small><span class="rail"><i style="width:'+Math.abs(49*x/max)+'%;left:'+(50+Math.min(0,49*x/max))+'%;background:var(--'+(x>0?'mint':'rose')+')"></i></span><b class="end '+sign(x)+'">'+pp(x)+'</b></button>').join('');
+ let same=values.filter(x=>!x).length;
+ let ahead=values.filter(x=>x>0).length;
+ id('note').textContent='Higher on '+ahead+' aces · Tied on '+same+' · Lower on '+(values.length-ahead-same)+'. '+(b==='moe'?'Only shops checked on uma.moe are included.':'');
+ let matrix=rows.map(counts);
+ id('flows').innerHTML=['Team wins gained','Team wins lost','Runner replaced ally','Ally replaced runner'].map((t,i)=>'<div><b class="'+(i===0?'pos':i===1?'neg':'')+'">'+(1000*avg(matrix.map(m=>m[i]))/study.runs).toFixed(1)+'</b><span>'+t+'</span></div>').join('');
+ id('flowNote').textContent='When a teammate wins instead, the team still gets one win.';
+ renderList(false,true)
+}
+function renderList(reset=false,bringIntoView=false){
+ let word=id('find').value.trim().toLowerCase(), match=word.match(/^#?(\d+)$/);
+ let filtered=rows.filter(r=>match?r.k===+match[1]:(r.name+' '+r.card).toLowerCase().includes(word));
+ filtered.sort((x,y)=>order==='id'?x.k-y.k:(order==='gain'?-1:1)*(delta(x)-delta(y))||x.k-y.k);
+ if(reset||!filtered.some(r=>r.k===current))current=filtered[0]?.k;
+ id('count').textContent=filtered.length+' '+(filtered.length===1?'ace':'aces');
+ id('list').innerHTML=filtered.map(r=>'<button data-id="'+r.k+'" aria-pressed="'+(r.k===current)+'"><div><strong>'+esc(r.name)+'</strong><span>#'+r.k+' · CM'+r.cm+' · '+styles[r.style]+'</span></div><b class="'+sign(delta(r))+'">'+pp(delta(r))+' pp</b></button>').join('')||'<p>No matching runners.</p>';
+ if(reset)id('list').scrollTop=0;
+ if(bringIntoView){
+  const list=id('list'), chosen=list.querySelector('[aria-pressed="true"]');
+  if(chosen){
+   let dy=chosen.getBoundingClientRect().top-list.getBoundingClientRect().top;
+   if(dy<0||dy+chosen.offsetHeight>list.clientHeight)list.scrollTop+=dy;
+  }
+ }
+ renderDetail()
+}
+function independent(s){
+ const paired=s.filter(r=>r.comparison?.[a]&&r.comparison[b]);
+ id('outside').hidden=!paired.length;
+ if(!paired.length)return;
+ const other=r=>(r.comparison[a][g]-r.comparison[b][g])/20;
+ let d=avg(paired.map(other)), u=avg(paired.map(delta));
+ const signs=paired.map(r=>Math.sign(other(r)*delta(r))), agree=signs.filter(x=>x>0).length, tie=signs.filter(x=>!x).length;
+ id('outside').innerHTML='<div class="spread"><h2>Same purchases in two simulators</h2><span class="label muted">'+paired.length+(paired.length===1?' ace':' aces')+'</span></div>'+
+ '<p>'+names[a]+' vs. '+names[b]+' · '+(g==='solo'?'Personal':'Team')+' win rate</p>'+
+ '<div class="counters"><div><b class="'+sign(d)+'">'+pp(d)+' pp</b><span>uma.moe Team Compare · 2,000 rooms</span></div><div><b class="'+sign(u)+'">'+pp(u)+' pp</b><span>GlobalSim · 4,096 rooms</span></div></div>'+
+ '<p class="explain">Same winner on '+agree+' · Different winner on '+(paired.length-agree-tie)+' · Tied in either simulator on '+tie+'. Each simulator draws its own opponents.</p>'+
+ '<details><summary>View '+paired.length+' paired '+(paired.length===1?'result':'results')+'</summary><table><thead><tr><th>Ace</th><th>Team Compare</th><th>GlobalSim</th></tr></thead><tbody>'+
+ paired.map(r=>'<tr><td><button class="accent" data-paired="'+r.k+'">'+r.k+' · '+esc(r.name)+'</button></td><td>'+pp(other(r))+' pp</td><td>'+pp(delta(r))+' pp</td></tr>').join('')+'</tbody></table></details>';
+}
+function uncertainty(r){
+ let direct=r.ranges[b+'|'+a], [lo,hi]=direct?direct[g]:r.ranges[a+'|'+b][g].map(x=>-x).reverse();
+ if(r.builds[a].skills.join(',')===r.builds[b].skills.join(','))return 'Identical race skills';
+ let label=lo>0?'Higher':hi<0?'Lower':'Too close to call';
+ return label+' · '+(g==='solo'?'Personal':'Team')+' range '+pp(lo)+' to '+pp(hi)+' pp'
+}
+function finalistView(r){
+ if(!r.bench?.length)return '';
+ const primary=g==='solo'?'personal':'team', measure=x=>primary==='personal'?x.personal:x.team;
+ const all=[...r.bench].sort((u,v)=>measure(v)-measure(u));
+ const top=all[0], high=Math.max(...all.map(x=>x[primary+'2']));
+ const head=primary==='team'?'Team wins':'Personal wins';
+ const fmtRate=(wins,n)=>'<span title="'+fmt(wins)+' of '+fmt(n)+'">'+(100*wins/n).toFixed(2)+'%</span>';
+ const unique=(x,y)=>x.skills.filter(id=>!y.skills.includes(id)).map(id=>esc(study.names[id])).join(', ')||'None';
+ const winner=x=>x.skills.join(',')===r.builds['final-solo'].skills.join(',')&&x.skills.join(',')===r.builds['final-team'].skills.join(',')?'Both':
+  x.skills.join(',')===r.builds['final-solo'].skills.join(',')?'Runner':x.skills.join(',')===r.builds['final-team'].skills.join(',')?'Team':'';
+ const rows=all.map((x,j)=>'<tr><td><b>'+x.order+'</b> <span class="muted">'+winner(x)+'</span></td><td>'+fmt(x.cost)+'</td><td>'+
+  fmtRate(measure(x),x.n)+'</td><td class="'+(x[primary+'2']===high?'accent':'')+'">'+fmtRate(x[primary+'2'],8192)+'</td></tr>').join('');
+ const diffs=all.slice(1).map(x=>'<details><summary>'+x.order+' compared with '+top.order+'</summary><p><b>In</b> · '+unique(x,top)+'</p><p><b>Out</b> · '+unique(top,x)+'</p></details>').join('');
+ return '<details class="rankcheck"><summary>All four finalists · '+(top[primary+'2']===high?'Same leader':'Lead changed')+'</summary>'+
+  '<p class="explain">'+head+' · '+fmt(top.n)+' races per finalist in the search and 8,192 fresh races per build. These races are separate from the main comparison.</p>'+
+  '<table><thead><tr><th>Pick</th><th>SP</th><th>Search</th><th>Fresh</th></tr></thead><tbody>'+rows+'</tbody></table>'+diffs+'</details>';
+}
+
+function shopView(r){
+ if(!r.shop)return '';
+ const {stats,grades,items}=r.shop;
+ const prior=r.builds.original.purchases;
+ const labels=['Speed','Stamina','Power','Guts','Wit'];
+ const who=[...new Set(['original',a,b])];
+ const col=x=>x==='original'?'Original':x===a&&!b.startsWith('final-')?'Advisor':names[x].replace('Advisor · ','');
+ const mark=(x,i)=>r.builds[x].purchases.includes(i)?'<td class="pos" aria-label="Bought">✓</td>':'<td class="muted" aria-label="Skipped">–</td>';
+ const statline='<div class="statline">'+stats.map((x,i)=>'<span>'+labels[i]+'<b>'+fmt(x)+'</b></span>').join('')+'</div>';
+ const note='<p class="explain">Distance '+esc(grades[0])+' · Surface '+esc(grades[1])+' · Style '+esc(grades[2])+' · Hint level 0 · Fast Learner off</p>';
+ const rank=([i])=>r.builds[a].purchases.includes(i)!==r.builds[b].purchases.includes(i)?0:prior.includes(i)?1:2;
+ const lines=[...items].sort((x,y)=>rank(x)-rank(y)).map(([i,price,form,why])=>
+  '<tr><td>'+esc(study.names[i])+(form!==i?'<small>→ '+esc(study.names[form])+'</small>':'')+
+  (why?'<small>Inactive · '+esc(why)+'</small>':'')+'</td><td>'+fmt(price)+'</td>'+
+  who.map(x=>mark(x,i)).join('')+'</tr>').join('');
+ return '<details><summary>Stats &amp; shop · '+prior.length+' original purchases + '+(items.length-prior.length)+' extra offers</summary>'+
+  statline+note+'<div class="shop" tabindex="0" aria-label="Skill offers and prices"><table><thead><tr><th>Skill</th><th>SP</th>'+
+  who.map(x=>'<th>'+col(x)+'</th>').join('')+'</tr></thead><tbody>'+lines+'</tbody></table></div></details>';
+}
+
+function renderDetail(){
+ let r=rows.find(r=>r.k===current);
+ if(!r){id('detail').innerHTML='<p>Select an ace to inspect purchases.</p>';return}
+ let l=r.builds[a],h=r.builds[b],common=l.skills.filter(x=>h.skills.includes(x)),q=counts(r);
+ function table(k,remote=false){
+  let t=r.builds[k],measure=remote?r.comparison[k]:t;
+  return '<tr><td>'+names[k]+'</td><td>'+fmt(t.sp)+'</td>'+['solo','team'].map(x=>'<td class="'+(g===x?'accent':'')+'">'+(100*measure[x]/(remote?2000:study.runs)).toFixed(2)+'%</td>').join('')+'</tr>'
+ }
+ function namesList(xs){return xs.length?xs.map(x=>'<li title="Skill '+x+'">'+esc(study.names[x])+'</li>').join(''):'<li class="muted">None</li>'}
+ const pick=(x,y,k,c)=>'<div><h3 class="'+c+'">Only '+names[k]+'</h3><ul>'+namesList(x.skills.filter(t=>!y.skills.includes(t)))+'</ul></div>';
+ id('detail').innerHTML='<div class="kicker">Case '+r.k+' &nbsp; · &nbsp; CM'+r.cm+' &nbsp; · &nbsp; '+styles[r.style]+'</div><div class="spread"><h2>'+esc(r.name)+'</h2><span class="muted">'+fmt(r.budget)+' SP</span></div><p>'+esc(r.card)+'</p>'+
+ '<table><thead><tr><th>Build</th><th>SP</th><th>Personal</th><th>Team</th></tr></thead><tbody>'+table(a)+table(b)+'</tbody></table>'+
+ '<p class="accent">'+uncertainty(r)+'</p><p>'+q[0]+' team wins gained · '+q[1]+' lost</p>'+
+ (r.comparison?.[a]&&r.comparison[b]?'<details><summary>uma.moe Team Compare · 2,000 rooms</summary><table><thead><tr><th>Build</th><th>SP</th><th>Personal</th><th>Team</th></tr></thead><tbody>'+table(a,true)+table(b,true)+'</tbody></table></details>':'')+
+ (b==='moe'?'<p class="explain">uma.moe forecast with its own field · '+h.site.toFixed(1)+'% personal</p>':'')+
+ (b==='original'&&r.incompatible?'<p class="explain">The original inventory includes skills that cannot activate here.</p>':'')+
+ shopView(r)+finalistView(r)+
+ '<div class="skills">'+pick(l,h,a,'pos')+pick(h,l,b,'neg')+'</div>'+
+ '<details><summary>'+common.length+' shared skills</summary><ul class="common">'+namesList(common)+'</ul></details>'
+}
+const pressed=(key,t)=>document.querySelectorAll('[data-'+key+']').forEach(el=>el.setAttribute('aria-pressed',String(el===t)));
+document.addEventListener('click',event=>{
+ let t=event.target.closest('button');if(!t)return;
+ if(t.dataset.goal){g=t.dataset.goal;pressed('goal',t);draw()}
+ if(t.dataset.sort){order=t.dataset.sort;pressed('sort',t);renderList(true)}
+ if(t.dataset.event){let x=id('course');x.value=x.value===t.dataset.event?'all':t.dataset.event;draw()}
+ if(t.dataset.paired){current=+t.dataset.paired;id('find').value='';renderList();let row=id('list').querySelector('[data-id="'+current+'"]');if(row){row.focus({preventScroll:true});row.scrollIntoView({block:'nearest'})}id('detail').scrollIntoView({block:'nearest'})}
+ if(t.dataset.id){current=+t.dataset.id;pressed('id',t);renderDetail()}
+});
+for(let select of document.querySelectorAll('select'))select.addEventListener('change',draw);
+id('find').addEventListener('input',()=>renderList(true));draw();
+</script>
+</html>

@@ -53,10 +53,10 @@ def bundled_receipts(root, lock, development):
         # Local QA retains old workers for saved jobs. A development archive
         # exports the current source snapshot, without those historical binaries.
         # Release packaging still requires matching source for every bundled worker.
-        if development and receipt['instrumentation']['sourceSha256'] != lock['sourceSha256']:
+        if development and receipt['instrumentation']['sourceSha256'] != lock.get('preparedSourceSha256', lock['sourceSha256']):
             continue
         if (receipt.get('sourceBaseCommit') != lock['revision']
-                or receipt['instrumentation']['sourceSha256'] != lock['sourceSha256']
+                or receipt['instrumentation']['sourceSha256'] != lock.get('preparedSourceSha256', lock['sourceSha256'])
                 or bool(receipt.get('development')) != development
                 or (not development and receipt.get('sourceCommit') != lock['revision'])):
             raise ValueError('Bundled simulator does not match exported source')

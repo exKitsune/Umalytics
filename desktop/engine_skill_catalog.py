@@ -9,7 +9,7 @@ import threading
 from globalsim_bridge.adapter import ReferenceData, canonical
 from globalsim_bridge.profiles import PROFILE_COMMITS
 from globalsim_bridge.bundled_skills import ROWS, SOURCE
-from globalsim_bridge.skill_catalog import Compiler, CONTRACT, audited_build
+from globalsim_bridge.skill_catalog import Compiler, CONTRACT, audited_build, GRANDMASTERS_SOURCES
 from storage import atomic_json, linked
 
 
@@ -55,11 +55,18 @@ class EngineSkillCatalog:
         if not audited_build(build) or build.get('artifactSha256') != base['artifact_sha256']:
             return manifest  # A new engine revision needs its own reviewed contract.
         catalog = getattr(self.simulation.service, 'catalog', None)
-        revision, rows, source = catalog.engine_snapshot() if catalog else (None, None, None)
         master = getattr(self.simulation.service, 'game_race_data', None)
         installed = master.read() if master else {}
         master_source = installed.get('installedGameRaceSource')
-        stamp = (sha(manifest), revision, master_source and master_source['sha256'])
+        identity = sha(manifest), master_source and master_source['sha256']
+        # Query the digest under the same lock as engine_snapshot. A cache
+        # hit needs no copy of the underlying skill definitions. A miss
+        # records the revision captured with the rows in case of a refresh.
+        if self.memo and catalog and hasattr(catalog, 'engine_revision'):
+            if self.memo[0] == (identity, catalog.engine_revision()):
+                return deepcopy(self.memo[1])
+        revision, rows, source = catalog.engine_snapshot() if catalog else (None, None, None)
+        stamp = identity, revision
         if self.memo and self.memo[0] == stamp:
             return deepcopy(self.memo[1])
         refs = ReferenceData.load(self.simulation.path(base['appRoot']), self.simulation.path(base['resourceRoot']), base['profile'])
@@ -69,9 +76,13 @@ class EngineSkillCatalog:
         if installed.get('skills'):
             from master_metadata import engine_rows
             rows.update(engine_rows(installed['skills']))
-        additions, presentation, self.rejected = Compiler(refs.skill_data).additions(rows, refs.skill_data)
+        mechanics = build.get('instrumentation', {}).get('sourceSha256')
+        gm = mechanics in GRANDMASTERS_SOURCES
+        additions, presentation, self.rejected = Compiler(refs.skill_data, gm).additions(rows, refs.skill_data)
         snapshot = dict(contract=CONTRACT, artifact=base['artifact_sha256'], baseData=refs.fingerprint,
             source=source or SOURCE, rows={sid:rows[sid] for sid in additions}, definitions=additions, presentation=presentation)
+        if gm:
+            snapshot['mechanicsSource'] = mechanics
         if master_source:
             snapshot['installedGameSource'] = master_source
             snapshot['popularitySkills'] = {sid: {key: skill[key] for key in ('activateLot', 'branches', 'popularityBonuses') if key in skill}

@@ -173,7 +173,7 @@ class BackgroundAnalysis:
                 self.volatile.popitem(last=False)
 
     def request(self, race_id, body):
-        if set(body) - {'expectedEntrySha256', 'revision', 'knownKey'} or not self.available:
+        if set(body) - {'expectedEntrySha256', 'revision', 'knownKey', 'cachedOnly'} or not self.available:
             raise ValueError('Service analysis unavailable.')
         with self.lock:
             generation = self.generation
@@ -183,6 +183,8 @@ class BackgroundAnalysis:
         cached = self.read(key)
         if cached:
             return cached[0]
+        if body.get('cachedOnly') is True:
+            return {'phase': 'missing'}
         with self.lock:
             if self.closed:
                 raise ValueError('Service is shutting down.')
@@ -226,7 +228,7 @@ class BackgroundAnalysis:
     def status(self):
         with self.lock:
             return {'available': self.available, 'running': self.active is not None,
-                    'raceId': self.active, 'checked': len(self.checked), 'total': len(self.entries),
+                    'raceId': self.active, 'checked': len(self.checked), 'total': getattr(self, 'target_count', len(self.entries)),
                     'failed': len(self.failures), 'error': self.last_error}
 
     def background_candidate(self):
@@ -257,20 +259,40 @@ class BackgroundAnalysis:
         if getattr(self, '_background_signature', None) != signature:
             self.checked.clear()
             self._background_signature = signature
+        # Sidecars version the collection independently. One scan per pass,
+        # even with hundreds of completed races in the library.
+        evidence = self.service.data_dir / 'analysis-evidence'
+        stamps = []
+        for path in evidence.glob('*.json'):
+            stat = path.stat()
+            stamps.append((path.name,stat.st_mtime_ns,stat.st_ctime_ns,stat.st_size))
+        evidence_stamp = tuple(sorted(stamps))
+        self.target_count = len(entries)
+        targets = {entry['id']:entry['sha256'] for entry in entries}
+        for race_id, stamp in list(self.checked.items()):
+            if stamp != (targets.get(race_id),evidence_stamp):
+                self.checked.pop(race_id, None)
+        for race_id in list(self.failures):
+            if race_id not in targets:
+                self.failures.pop(race_id, None)
         if policy['mode'] == 'size' and self.cache.read()['bytes'] >= policy['value'] * 1024 * 1024:
             return None
         for entry in entries:
-            # Evidence sidecars are independently versioned from the capture.
-            evidence = self.service.data_dir / 'analysis-evidence'
-            evidence_stamp = tuple((p.name, p.stat().st_mtime_ns, p.stat().st_size) for p in evidence.glob('*.json'))
             stamp = (entry['sha256'], evidence_stamp)
             if self.checked.get(entry['id']) == stamp or self.failures.get(entry['id'], 0) > time.monotonic():
                 continue
             with self.lock:
                 if any(j['phase'] == 'queued' for j in self.jobs.values()):
                     return None
-            snap, key, build = self.identity(entry['id'], entry['sha256'])
-            if self.read(key):
+            try:
+                snap, key, build = self.identity(entry['id'], entry['sha256'])
+                hit = self.read(key)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                self.last_error = str(error)
+                self.failures[entry['id']] = time.monotonic()+60
+                continue
+            if hit:
+                self.failures.pop(entry['id'], None)
                 self.checked[entry['id']] = stamp
                 continue
             return dict(raceId=entry['id'], key=key, snap=snap, build=build, phase='queued', stamp=stamp,

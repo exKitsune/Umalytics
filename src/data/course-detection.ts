@@ -1,11 +1,18 @@
+import additions from './grandmasters.json';
 import identities from './course-identities.json';
 import type { Race } from './types';
 import type { ReferenceData } from './reference';
 
+Object.assign(identities.raceInstances,additions.raceInstances);
+Object.assign(identities.raceInstanceConditions,additions.raceInstanceConditions);
+Object.assign(identities.racePrograms,additions.racePrograms);
+const mergedLookups=new WeakMap<ReferenceData,{lookup:ReferenceData;result:ReferenceData}>();
 /** Fill gaps in a historical display lookup without changing its pinned facts. */
 export function withRaceLookup(reference:ReferenceData, lookup:ReferenceData|null):ReferenceData {
-  if(!lookup)return reference;
-  return {...reference,metadata:{...reference.metadata,
+  if(!lookup||lookup===reference)return reference;
+  const hit=mergedLookups.get(reference);
+  if(hit?.lookup===lookup)return hit.result;
+  const result={...reference,metadata:{...reference.metadata,
     characters:{...lookup.metadata.characters,...reference.metadata.characters},
     outfits:{...lookup.metadata.outfits,...reference.metadata.outfits},
     trackNames:{...lookup.metadata.trackNames,...reference.metadata.trackNames},
@@ -16,6 +23,8 @@ export function withRaceLookup(reference:ReferenceData, lookup:ReferenceData|nul
     racePrograms:{...lookup.metadata.racePrograms,...reference.metadata.racePrograms},
     raceInstanceConditions:{...lookup.metadata.raceInstanceConditions,...reference.metadata.raceInstanceConditions},
     ...(lookup.metadata.installedGameRaceSource?{installedGameRaceSource:lookup.metadata.installedGameRaceSource}:{})}};
+  mergedLookups.set(reference,{lookup,result});
+  return result;
 }
 
 export function courseDistance(id: number | null): number | null {
@@ -50,6 +59,10 @@ export function resolveRaceContext(race: Race, reference: ReferenceData | null):
 }
 /** Refresh a preserved public instance ID against active data without rewriting capture data. */
 export function resolveCourseIdentity(race:Race,reference:ReferenceData|null):Race {
+  if (race.category === 'career' && !race.courseIdentity?.raceInstanceId) {
+    const instance = programInstance(race.raw?.raceProgramId ?? null, reference);
+    if (instance !== null) race = {...race, courseIdentity: {source: race.courseIdentity?.source ?? 'unknown', raceInstanceId: instance}};
+  }
   race = resolveRaceContext(race, reference);
   if(race.courseId!==null)return race;
   const instance=race.courseIdentity?.raceInstanceId??null;

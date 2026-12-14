@@ -31,6 +31,8 @@ class AnalysisCache:
             db.execute('PRAGMA auto_vacuum=INCREMENTAL')
         db.execute('CREATE TABLE IF NOT EXISTS entries (key TEXT PRIMARY KEY, race TEXT UNIQUE, revision TEXT, date TEXT, payload BLOB)')
         db.execute('CREATE TABLE IF NOT EXISTS prepared (key TEXT PRIMARY KEY, race TEXT, revision TEXT, date TEXT, payload BLOB, signature BLOB, summary TEXT)')
+        db.execute('CREATE INDEX IF NOT EXISTS prepared_race ON prepared(race)')
+        db.execute("CREATE INDEX IF NOT EXISTS prepared_capture ON prepared(CASE WHEN json_valid(summary) THEN json_extract(summary,'$.entrySha256') END)")
         db.execute('CREATE TABLE IF NOT EXISTS options (key TEXT PRIMARY KEY, value TEXT)')
         try:
             yield db

@@ -17,10 +17,20 @@ class WorkerPool:
     def __init__(self):
         self.lock = threading.Lock()
         self.state_lock = threading.Lock()
+        self.sent = threading.Event()
         self.session = None
         self.closed = False
 
     def run(self, config, payload):
+        return self._run(config, payload, None)
+
+    def sample(self, config, payload, seeds):
+        """One JSON reply per requested seed, in order, under one deadline."""
+        if config.worker_protocol!='json' or not 1<=len(seeds)<=512:
+            raise ValueError('Expected 1–512 JSON seed results.')
+        return self._run(config, payload, seeds)[0]
+
+    def _run(self, config, payload, seeds):
         from .runtime import _WorkerFailure, _file_digest, _strict_json
         if len(payload) > config.max_input_bytes:
             raise _WorkerFailure('INPUT_LIMIT', 'Prepared engine request exceeds the configured byte limit')
@@ -46,24 +56,42 @@ class WorkerPool:
                         # Any replacement/change or restart must hash again.
                         if _file_digest(config.engine_path) != config.expected_engine_sha256:
                             raise _WorkerFailure('ENGINE_PIN_MISMATCH', 'Reusable workers require a matching executable pin')
-                        self.session = _Session(config, key)
+                        self.session = _Session(config, key, self.sent)
                     session = self.session
                 session.requests.put_nowait(payload)
                 deadline = started + config.timeout_seconds
-                while True:
-                    if config.cancel_event is not None and config.cancel_event.is_set():
-                        raise _WorkerFailure('CANCELLED', 'Analysis was interrupted')
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise _WorkerFailure('TIMEOUT', 'Simulator exceeded its configured time limit')
-                    try:
-                        response = session.replies.get(timeout=min(.05, remaining))
-                        break
-                    except queue.Empty:
-                        continue
-                if isinstance(response, Exception):
-                    raise response
-                metadata, frames = response
+                def receive():
+                    while True:
+                        if config.cancel_event is not None and config.cancel_event.is_set():
+                            raise _WorkerFailure('CANCELLED', 'Analysis was interrupted')
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise _WorkerFailure('TIMEOUT', 'Simulator exceeded its configured time limit')
+                        try:
+                            response = session.replies.get(timeout=min(.05, remaining))
+                            break
+                        except queue.Empty:
+                            continue
+                    if isinstance(response, Exception):
+                        raise response
+                    return response
+
+                if seeds is not None:
+                    replies = []
+                    size = 0
+                    for seed in seeds:
+                        metadata, _ = receive()
+                        size += len(metadata)
+                        if size > config.max_output_bytes:
+                            raise _WorkerFailure('OUTPUT_LIMIT', 'Seed results exceeded the configured output limit')
+                        row = _strict_json(metadata)
+                        if not isinstance(row,dict) or row.get('seed')!=seed or 'error' in row:
+                            raise ValueError('Simulator seed mismatch')
+                        replies.append(row)
+                    if session.failure:
+                        raise session.failure
+                    return replies, time.monotonic()-started, ''
+                metadata, frames = receive()
                 modeled = _strict_json(metadata)
                 if not isinstance(modeled, dict):
                     raise ValueError('Simulator reply is not an object')
@@ -129,9 +157,11 @@ class WorkerPool:
 
 
 class _Session:
-    def __init__(self, config, key):
+    def __init__(self, config, key, sent=None):
+        self.sent = sent
         self.key, self.config = key, config
         self.failure = None
+        self.stopped = threading.Event()
         self.requests, self.replies = queue.Queue(maxsize=1), queue.Queue(maxsize=2)
         self.errors = bytearray()
         if config.work_root:
@@ -169,6 +199,8 @@ class _Session:
                     return
                 self.process.stdin.write(payload)
                 self.process.stdin.flush()
+                if self.sent is not None:
+                    self.sent.set()
         except (OSError, ValueError) as error:
             self.fail(error)
 
@@ -200,7 +232,16 @@ class _Session:
                     if not line.endswith(b'\n'):
                         raise ValueError('Incomplete simulator response')
                     response = (line, None)
-                self.replies.put_nowait(response)
+                # Seed sampling streams multiple replies. Backpressure must
+                # also release the reader when a cancelled session exits.
+                while not self.stopped.is_set():
+                    try:
+                        self.replies.put(response, timeout=.05)
+                        break
+                    except queue.Full:
+                        continue
+                else:
+                    raise ValueError('Simulator stopped during reply')
         except (OSError, ValueError, queue.Full, _WorkerFailure) as error:
             self.fail(error)
 
@@ -221,6 +262,7 @@ class _Session:
 
     def close(self):
         from .runtime import _kill_worker
+        self.stopped.set()
         _kill_worker(self.process)
         try:
             self.requests.put_nowait(None)

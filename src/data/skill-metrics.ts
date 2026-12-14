@@ -56,7 +56,7 @@ export function metricsForSkill(race:Race,reference:ReferenceData|null,analysis:
     out.push({label,value:finite,unit,detail:explanation,evidence:finite===null?'unknown':evidence,...finite===null?{reason:reason??'Required reference inputs are missing or unresolved.'}:{}});
   };
   const applied=applications(row,reference),definition=reference.metadata.skills[canonical]??reference.metadata.skills[skillId];
-  const relevant=(e:Effect)=>[1,2,3,4,5,6,8,10,13,14,28,29,35,37,501,502,503].includes(e.type)||!skillEffectDefinitions[e.type];
+  const relevant=(e:Effect)=>[1,2,3,4,5,6,8,10,13,14,28,29,32,35,37,501,502,503].includes(e.type)||!skillEffectDefinitions[e.type];
   if(!applied.length&&definition?.branches.some(b=>b.effects.some(relevant))){add('Component result',null,'',row.nonProcReason,'unknown','No resolved activation or guaranteed passive branch.');saved.set(key,out);return out;}
   if(row.inferredBranches.length>1){add('Component result',null,'','Several passive branches remain possible.','unknown','Passive branch is ambiguous.');saved.set(key,out);return out;}
   const course=race.courseId===null?null:reference.courses[race.courseId]??null,stats=detail.statBreakdown;
@@ -75,6 +75,10 @@ export function metricsForSkill(race:Race,reference:ReferenceData|null,analysis:
       if(!skillEffectDefinitions[e.type]){add(label('Effect data'),null,'','This effect is not modeled yet.','unknown',`Unsupported effect ${e.type}.`);continue;}
       if([501,502,503].includes(e.type)){add(label('Carnival effect'),null,'','Event scoring/stat/motivation behavior is not reconstructed.','unknown','Carnival calculation is unsupported.');continue;}
       if(foreign){const name=e.type===8?'Vision modifier':e.type===13?'Rushed reset timer':e.type===29?'Rushed chance modifier':'Targeted component';const unit=e.type===8?'m':e.type===13?'s':e.type===29?'pp':'reference units';add(label(name),value,unit,assumption+'The caster magnitude is separate from recipient selection and team immunity. This is not applied damage or finish gain.',value===null?'unknown':'reference',value===null?why:undefined);continue;}
+      if(e.type===32){
+        add(label('All five stats'),value,'points each',prefix+'Applied before the stat cap.','reference',value===null?why:undefined);
+        continue;
+      }
       if(e.type>=1&&e.type<=5){
         const stat=statKeys[e.type-1],s=stats.stats[stat];
         add(label(`${stat==='wisdom'?'Wit':stat[0].toUpperCase()+stat.slice(1)} stat`),value,'points',prefix+'Resolved reference addition before the final stat cap; not a measured in-race stat.', 'reference',value===null?why:undefined);

@@ -1,5 +1,6 @@
 import {createWorker,PSM,type Worker,type Page} from 'tesseract.js';
 import {findSkillCards,findDetailRegions,textPixels,gradeColor,iconSignature,matchIcon,type Box} from './layout';
+import {findSelection,readSelection} from './selection-layout';
 import {iconSource} from '../data/game-icons';
 import type {ReferenceData} from '../data/reference';
 import {normalizeText,statKeys,type OcrLine,type ScreenshotReading} from './recognition';
@@ -40,7 +41,7 @@ function readAptitudes(source:HTMLCanvasElement,header:OcrLine[],cells:Box[]):Re
   }
   return result;
 }
-export async function recognizeScreenshots(images:Screenshot[],reference:ReferenceData,signal:AbortSignal,progress:(fraction:number,message:string)=>void):Promise<ScreenshotReading[]>{
+export async function recognizeScreenshots(images:Screenshot[],reference:ReferenceData,signal:AbortSignal,progress:(fraction:number,message:string)=>void,advisor=false):Promise<ScreenshotReading[]>{
   if(!images.length||images.length>screenshotLimit)throw new Error(`Choose 1–${screenshotLimit} screenshots.`);
   let worker:Worker|undefined;const stop=()=>{void worker?.terminate();};signal.addEventListener('abort',stop,{once:true});
   try{
@@ -48,12 +49,31 @@ export async function recognizeScreenshots(images:Screenshot[],reference:Referen
     worker=await createWorker('eng',1,{workerPath:root+'worker.min.js',corePath:root,langPath:root,workerBlobURL:false,cacheMethod:'none'});
     if(signal.aborted)throw new DOMException('Cancelled','AbortError');
     const templates:{id:number;signature:number[]}[]=[];
-    for(const id of new Set(Object.values(reference.metadata.skills).map(s=>s.iconId).filter((id):id is number=>id!==undefined))){const url=iconSource(`skill-${id}`);if(!url)continue;const image=await loadImage(url),buffer=canvas(image.naturalWidth,image.naturalHeight);buffer.ctx.drawImage(image,0,0);templates.push({id,signature:iconSignature(buffer.ctx.getImageData(0,0,buffer.canvas.width,buffer.canvas.height))});}
     const results:ScreenshotReading[]=[];
     for(const [i,image] of images.entries()){
-      const source=await loadImage(image.url),scale=Math.min(1,1400/source.naturalWidth,Math.sqrt(6_000_000/(source.naturalWidth*source.naturalHeight))),picture=canvas(Math.round(source.naturalWidth*scale),Math.round(source.naturalHeight*scale));
-      picture.ctx.drawImage(source,0,0,picture.canvas.width,picture.canvas.height);const pixels=picture.ctx.getImageData(0,0,picture.canvas.width,picture.canvas.height),cards=findSkillCards(pixels),regions=findDetailRegions(pixels),cells=regions.stats;
+      const source=await loadImage(image.url),scale=Math.min(1,(advisor?2600:1400)/source.naturalWidth,Math.sqrt(6_000_000/(source.naturalWidth*source.naturalHeight))),picture=canvas(Math.round(source.naturalWidth*scale),Math.round(source.naturalHeight*scale));
+      picture.ctx.drawImage(source,0,0,picture.canvas.width,picture.canvas.height);
+      const pixels=picture.ctx.getImageData(0,0,picture.canvas.width,picture.canvas.height);
       const result:ScreenshotReading={image:i,lines:[],skills:[],stats:{},aptitudes:{}};
+      const layout=advisor?findSelection(pixels):undefined;
+      if(layout){
+        progress((i+.15)/images.length,`Reading skill selection · ${i+1} / ${images.length}`);
+        const engine=worker;
+        result.selection=await readSelection(pixels,layout,i,async (sheet,digits)=>{
+          if(signal.aborted)throw new DOMException('Cancelled','AbortError');
+          const target=canvas(sheet.width,sheet.height);
+          const data=target.ctx.createImageData(sheet.width,sheet.height);
+          data.data.set(sheet.data);
+          target.ctx.putImageData(data,0,0);
+          await engine.setParameters({tessedit_pageseg_mode:digits?PSM.SINGLE_BLOCK:PSM.SPARSE_TEXT,
+            tessedit_char_whitelist:digits?'0123456789':'',user_defined_dpi:'150'});
+          return lines((await abortable(engine.recognize(target.canvas,{},{blocks:true}),signal)).data);
+        });
+        results.push(result);
+        progress((i+1)/images.length,`Read ${i+1} / ${images.length} screenshots`);
+        continue;
+      }
+      const cards=findSkillCards(pixels),regions=findDetailRegions(pixels),cells=regions.stats;
       await worker.setParameters({tessedit_pageseg_mode:PSM.SPARSE_TEXT,tessedit_char_whitelist:'',user_defined_dpi:'150'});
       if(cells.length){progress((i+.1)/images.length,`Reading Uma details · ${i+1} / ${images.length}`);
         result.lines=lines((await abortable(worker.recognize(detailMask(picture.canvas,[regions.identity,regions.aptitudes]),{},{blocks:true}),signal)).data);result.aptitudes=readAptitudes(picture.canvas,result.lines,cells);
@@ -62,7 +82,19 @@ export async function recognizeScreenshots(images:Screenshot[],reference:Referen
         for(const line of values){const n=Math.floor((line.bbox.y0+line.bbox.y1)/2/190),value=Number(line.text.replace(/\s/g,''));if(n>=0&&n<5&&line.confidence>=50&&Number.isInteger(value)&&value>=1&&value<=2000)result.stats[statKeys[n]]=value;}
       }
       progress((i+.55)/images.length,`Reading ${cards.length} skill cards · ${i+1} / ${images.length}`);
-      if(cards.length){await worker.setParameters({tessedit_pageseg_mode:PSM.SPARSE_TEXT,tessedit_char_whitelist:''});
+      if(cards.length){
+        if(!templates.length){
+          const ids=Object.values(reference.metadata.skills).map(s=>s.iconId).filter((id):id is number=>id!==undefined);
+          for(const id of new Set(ids)){
+            if(signal.aborted)throw new DOMException('Cancelled','AbortError');
+            const url=iconSource(`skill-${id}`);
+            if(!url)continue;
+            const icon=await loadImage(url),buffer=canvas(icon.naturalWidth,icon.naturalHeight);
+            buffer.ctx.drawImage(icon,0,0);
+            templates.push({id,signature:iconSignature(buffer.ctx.getImageData(0,0,buffer.canvas.width,buffer.canvas.height))});
+          }
+        }
+        await worker.setParameters({tessedit_pageseg_mode:PSM.SPARSE_TEXT,tessedit_char_whitelist:''});
         const words=lines((await abortable(worker.recognize(sheet(picture.canvas,cards.map(c=>c.text)),{},{blocks:true}),signal)).data);
         for(let j=0;j<cards.length;j++){const row=words.filter(l=>Math.floor((l.bbox.y0+l.bbox.y1)/2/190)===j).sort((a,b)=>a.bbox.y0-b.bbox.y0||a.bbox.x0-b.bbox.x0);const text=row.map(l=>l.text).join(' ').trim(),b=cards[j].icon;
           const iconId=matchIcon(iconSignature(picture.ctx.getImageData(b.x,b.y,b.width,b.height)),templates);

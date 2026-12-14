@@ -164,6 +164,14 @@
       "height": 64
     },
     {
+      "key": "skill-10016",
+      "path": "icons/10016.png",
+      "sha256": "c0a4a26cec117fad6278430fddae8aa694d2597ab073e0617c841466c28020c7",
+      "bytes": 3326,
+      "width": 64,
+      "height": 64
+    },
+    {
       "key": "skill-10021",
       "path": "icons/10021.png",
       "sha256": "abac0e4ca0285492c29e655736cbb973cfe2f90dd2b815a234bdb4cac3386157",
@@ -184,6 +192,14 @@
       "path": "icons/10024.png",
       "sha256": "72713f6c82b6cccb2c7a92858dc3f0acea0539a6b3504259e0af1000b69906d6",
       "bytes": 1052,
+      "width": 64,
+      "height": 64
+    },
+    {
+      "key": "skill-10026",
+      "path": "icons/10026.png",
+      "sha256": "b8306bcfb891e0e320c2521c3225fd1f38cf2e43d2c75f8d917f60d32d8e3b11",
+      "bytes": 3386,
       "width": 64,
       "height": 64
     },
@@ -260,6 +276,14 @@
       "height": 64
     },
     {
+      "key": "skill-10066",
+      "path": "icons/10066.png",
+      "sha256": "2609876c31c287f75b3280603e91817b90c1b4cb4a00c279bfab11201cae676c",
+      "bytes": 3576,
+      "width": 64,
+      "height": 64
+    },
+    {
       "key": "skill-1010011",
       "path": "icons/1010011.png",
       "sha256": "3f5a935056363e803969d11eed16a4a9b1bec34b7c2e7f65a34af6267b601336",
@@ -308,6 +332,14 @@
       "height": 64
     },
     {
+      "key": "skill-20016",
+      "path": "icons/20016.png",
+      "sha256": "4091fec85f83d321d0b211ae29fa1b7cc1505e1e3c82330805f4e5bcc56815a5",
+      "bytes": 3569,
+      "width": 64,
+      "height": 64
+    },
+    {
       "key": "skill-20021",
       "path": "icons/20021.png",
       "sha256": "2b24d0e187596aafd1db940dcc69db97b09018d882c8688effb9fedf60cb599c",
@@ -336,6 +368,14 @@
       "path": "icons/20024.png",
       "sha256": "b1db95fbaac282c7875432e01a7cd655628128ec8dec36c6d8f7a17546dcff75",
       "bytes": 1182,
+      "width": 64,
+      "height": 64
+    },
+    {
+      "key": "skill-20026",
+      "path": "icons/20026.png",
+      "sha256": "764ba4c4fbb0adfbc11f8ff35d7d12f516090b78217187215a06e31491237b36",
+      "bytes": 3526,
       "width": 64,
       "height": 64
     },
@@ -372,6 +412,14 @@
       "height": 64
     },
     {
+      "key": "skill-20046",
+      "path": "icons/20046.png",
+      "sha256": "25a013ca53ba361c2cac80a54aa6d663e858eefdf1f17260ee6a596aeff143cc",
+      "bytes": 3522,
+      "width": 64,
+      "height": 64
+    },
+    {
       "key": "skill-20051",
       "path": "icons/20051.png",
       "sha256": "ce5dc920fe614ce3b6e3235e71b0a03a765dda00253a641cf1101c47587afeb6",
@@ -384,6 +432,14 @@
       "path": "icons/20052.png",
       "sha256": "a96dfdd9328bb590bac67aec766ec54dd8f31b90a7ad8e1084bb18f252527bdf",
       "bytes": 1103,
+      "width": 64,
+      "height": 64
+    },
+    {
+      "key": "skill-20056",
+      "path": "icons/20056.png",
+      "sha256": "f8d3329e8d867d9733829f0958f34a6ba70ac8519ffbd7cbd49177b574c30e4a",
+      "bytes": 3300,
       "width": 64,
       "height": 64
     },
@@ -412,6 +468,14 @@
       "height": 64
     },
     {
+      "key": "skill-20066",
+      "path": "icons/20066.png",
+      "sha256": "218c7c618f668195b65cefda085fe1cf6465307eb7ee172d2487aabdb4f15740",
+      "bytes": 3200,
+      "width": 64,
+      "height": 64
+    },
+    {
       "key": "skill-20091",
       "path": "icons/20091.png",
       "sha256": "c63bc0c794f7f623dfb626999a9aa48c832310fa7b1f7e30ecb5c88f0fa7e8ad",
@@ -428,10 +492,26 @@
       "height": 64
     },
     {
+      "key": "skill-20096",
+      "path": "icons/20096.png",
+      "sha256": "75d7a899eb98efed5fe71367f97e64724875bbc6ce8332dc73e66b6d7e84041a",
+      "bytes": 3300,
+      "width": 64,
+      "height": 64
+    },
+    {
       "key": "skill-2010010",
       "path": "icons/2010010.png",
       "sha256": "8000a270f28ca170bac30bf1e77d03f78c9c00d9058d5f59525cc7a81ca820d0",
       "bytes": 1834,
+      "width": 64,
+      "height": 64
+    },
+    {
+      "key": "skill-2010016",
+      "path": "icons/2010016.png",
+      "sha256": "0c2137e474fe45e921b81a545131788822b0e7d7dc60a5abd47cd4bc848e6042",
+      "bytes": 3543,
       "width": 64,
       "height": 64
     },
@@ -564,6 +644,38 @@
       "height": 64
     },
     {
+      "key": "skill-20191",
+      "path": "icons/20191.png",
+      "sha256": "417286a745c8c7fc5eee068ef5f06ac00067278befb55a4e9cd5cb3188ff44db",
+      "bytes": 3673,
+      "width": 64,
+      "height": 64
+    },
+    {
+      "key": "skill-20192",
+      "path": "icons/20192.png",
+      "sha256": "a734af20a7403d61d9f22b7aa0d5090853b1a022329a72662b560f128553d22d",
+      "bytes": 3755,
+      "width": 64,
+      "height": 64
+    },
+    {
+      "key": "skill-20201",
+      "path": "icons/20201.png",
+      "sha256": "e8da9017c22389a72dc3d36fa770bfbb5923749fa4b09e50a24126e0457399d4",
+      "bytes": 3620,
+      "width": 64,
+      "height": 64
+    },
+    {
+      "key": "skill-20202",
+      "path": "icons/20202.png",
+      "sha256": "d855d2280a269bc69e2583b98d3ddeb1bcac830eea46f3c59af5c205fc18fb5b",
+      "bytes": 3715,
+      "width": 64,
+      "height": 64
+    },
+    {
       "key": "skill-30011",
       "path": "icons/30011.png",
       "sha256": "bb28987c586b2598455742b0f39bb828e977659838ffa532e11edf2156a413a6",
@@ -580,6 +692,14 @@
       "height": 64
     },
     {
+      "key": "skill-30016",
+      "path": "icons/30016.png",
+      "sha256": "7e6f89ef6c086c9066d035514a07d3f410a1b909c5b00e0258b3c9de8225974e",
+      "bytes": 3596,
+      "width": 64,
+      "height": 64
+    },
+    {
       "key": "skill-30021",
       "path": "icons/30021.png",
       "sha256": "615c15030d9c17a85ad23934ca43f221033f2aa15bbbc54c671b0ceee0135907",
@@ -592,6 +712,14 @@
       "path": "icons/30022.png",
       "sha256": "ea6094533d61c3128777782b96a20f9b1fa3ba25ab1ba07928f7df7ab8b5d64d",
       "bytes": 1689,
+      "width": 64,
+      "height": 64
+    },
+    {
+      "key": "skill-30026",
+      "path": "icons/30026.png",
+      "sha256": "21ea49024ccbf5889d0096e84e9d0a9faada0ae35964e37a751fe9a05c5844be",
+      "bytes": 3673,
       "width": 64,
       "height": 64
     },
@@ -620,6 +748,14 @@
       "height": 64
     },
     {
+      "key": "skill-30056",
+      "path": "icons/30056.png",
+      "sha256": "725d53c9fd886182ef01b354c626d47346a2c9b16613c5ee735861666caa48e0",
+      "bytes": 3778,
+      "width": 64,
+      "height": 64
+    },
+    {
       "key": "skill-30071",
       "path": "icons/30071.png",
       "sha256": "7d5aaccae3ca8f0b13a45ca185bf1438bc8a4813de0642812a0730183fea3943",
@@ -632,6 +768,14 @@
       "path": "icons/30072.png",
       "sha256": "8145c8e45e5101d93215efd6f249bca2bdea9255ce472a5e7a0c7fa3879b2ec5",
       "bytes": 1302,
+      "width": 64,
+      "height": 64
+    },
+    {
+      "key": "skill-30076",
+      "path": "icons/30076.png",
+      "sha256": "d207b78fbb52ef782fd5e44c7d7aea5fdd83267a9fc8f37b0e44e3cb7bc7aac5",
+      "bytes": 3282,
       "width": 64,
       "height": 64
     },

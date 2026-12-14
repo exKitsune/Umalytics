@@ -1,5 +1,6 @@
 import type { Runner } from './types';
 import { projectGeometry, readGeometry, type CourseGeometry, type GeometryData } from './geometry';
+import additions from './grandmasters.json';
 import {installMasterCareer} from './installed-master';
 
 export interface ReferenceSource { name: string; revision: string; url: string; license?: string }
@@ -91,6 +92,8 @@ export async function loadReferenceData(): Promise<ReferenceData> {
     json<ReferenceSource>('reference-source.json'), json<string[]>('simulator-skill-ids.json'),
     json<unknown>('course-geometry.json').then(readGeometry).catch(() => null),
   ]);
+  for(const key of ['skills','skillNames','outfits','characters','raceInstances','raceInstanceConditions','racePrograms'] as const)
+    Object.assign(metadata[key]??={},additions[key]);
   return assembleReferenceData(metadata, courses, source, ids, geometry);
 }
 /** Desktop-only public master projection; immutable reference assets stay intact. */

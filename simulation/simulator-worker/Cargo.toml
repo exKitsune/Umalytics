@@ -9,7 +9,7 @@ description = "Pinned JSONL worker for the Umalytics observed-race validation br
 [dependencies]
 # Staged from the already traced source commit pinned in source-lock.json.
 # A path dependency prevents Cargo from contacting the unavailable upstream.
-globalsim = { package = "race_engine_rs", path = "../../.cache/globalsim-traced", default-features = false }
+globalsim = { package = "race_engine_rs", path = "../../.cache/globalsim-traced", default-features = false, features = ["fast-alloc"] }
 
 [profile.release]
 opt-level = 3

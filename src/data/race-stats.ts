@@ -21,9 +21,14 @@ export function statBreakdownFor(race: Race, runner: Runner, course: CourseRefer
   const rank = styleKey ? aptitudeRank(runner.aptitudes?.[styleKey]) : null;
   const unresolved = unresolvedPassiveStats(runner,rows,reference), passiveLabels = unresolvedPassiveLabels(runner,rows,reference), passive = [0,0,0,0,0];
   if(rows.every(row=>row.evidence==='simulated'))unresolved.clear();
+  const addAll=(id:number,e:NonNullable<ReferenceData>['metadata']['skills'][string]['branches'][number]['effects'][number])=>{
+    const v=effectValue(runner,id,e);
+    for(let i=0;i<5;i++){if(v===null||(e.targetType??1)!==1)unresolved.add(i+1);else passive[i]+=v;}
+  };
   for (const row of rows) {
     if(row.evidence==='simulated'){
       for(const a of row.activations.filter(a=>a.start===0))for(const e of a.effects){
+        if(e.type===32){addAll(row.skillId,e);continue;}
         if(e.type<1||e.type>5||(e.targetType??1)!==1)continue;
         const value=effectValue(runner,row.skillId,e);if(value===null)unresolved.add(e.type);else passive[e.type-1]+=value;
       }
@@ -31,8 +36,12 @@ export function statBreakdownFor(race: Race, runner: Runner, course: CourseRefer
     }
     const definition = reference?.metadata.skills[row.skillId];
     const indices = new Set([...row.inferredBranches,...row.activations.filter(a=>a.start===0).flatMap(a=>a.effectBranch!==null?[a.effectBranch]:definition?.branches.length===1?[definition.branches[0].branchIndex??0]:[])]);
-    if (row.inferredBranches.length > 1) for (const b of definition?.branches??[]) for (const e of b.effects) if(e.type>=1&&e.type<=5) unresolved.add(e.type);
+    if (row.inferredBranches.length > 1) for (const b of definition?.branches??[]) for (const e of b.effects) {
+      if(e.type===32)for(const k of [1,2,3,4,5])unresolved.add(k);
+      else if(e.type>=1&&e.type<=5)unresolved.add(e.type);
+    }
     for (const index of indices) for (const effect of definition?.branches.find((b,i)=>(b.branchIndex??i)===index)?.effects??[]) {
+      if(effect.type===32){addAll(row.skillId,effect);continue;}
       if (effect.type<1||effect.type>5) continue;
       const value=effectValue(runner,row.skillId,effect);
       if(value===null||(effect.targetType??1)!==1) unresolved.add(effect.type); else passive[effect.type-1]+=value;

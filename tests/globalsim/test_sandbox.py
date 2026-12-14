@@ -66,10 +66,20 @@ class CustomInputs(unittest.TestCase):
             store=SandboxService(SimpleNamespace(data_dir=Path(folder)))
             value=inputs.setup(setup());value['count']=6
             job={'id':'full-batch','phase':'queued','total':6,'setup':value,'engine':{}}
-            active=0;maximum=0;lock=threading.Lock()
+            # Measure concurrent admission even when other simulations
+            # keep a worker from getting CPU time within a few milliseconds.
+            barrier = threading.Barrier(store.batch_concurrency,timeout=10)
+            active = maximum = started = 0
+            lock = threading.Lock()
             def execute(j,config,refs,index):
-                nonlocal active,maximum
-                with lock:active+=1;maximum=max(maximum,active)
+                nonlocal active,maximum,started
+                with lock:
+                    active += 1
+                    started += 1
+                    first_wave = started <= store.batch_concurrency
+                    maximum = max(maximum,active)
+                if first_wave:
+                    barrier.wait()
                 time.sleep(.02 if index%2==0 else .005)
                 with lock:active-=1
                 return {'index':index,'seed':100+index,'runners':[]},None

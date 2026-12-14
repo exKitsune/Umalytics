@@ -107,6 +107,26 @@ def courses(db):
             for r in db.execute('SELECT * FROM race_course_set')}
 
 
+def evolution_rules(db):
+    """Outfit-specific gold replacements and grouped progress requirements."""
+    from collections import defaultdict
+    groups = defaultdict(lambda: defaultdict(list))
+    candidates = defaultdict(list)
+    try:
+        for cid, sid, group in db.execute(
+                'SELECT id,description_id,num FROM skill_upgrade_condition ORDER BY id'):
+            groups[sid][group].append(cid)
+        for card, rank, sid, gold in db.execute(
+                'SELECT u.card_id,u.rank,u.skill_id,a.skill_id FROM skill_upgrade_description u '
+                'JOIN card_data c ON c.id=u.card_id JOIN available_skill_set a '
+                'ON c.available_skill_set_id=a.available_skill_set_id AND u.rank=a.need_rank '
+                'JOIN skill_data s ON s.id=a.skill_id WHERE s.rarity=2 ORDER BY u.skill_id'):
+            candidates[str(sid)].append(dict(card=card, rank=rank, gold=gold, groups=list(groups[sid].values())))
+    except sqlite3.Error:
+        return {}
+    return {key: rows[0] for key, rows in candidates.items() if len(rows) == 1}
+
+
 def career(db, digest=None):
     db.row_factory = sqlite3.Row
     texts=lambda category:{str(r[0]):r[1] for r in db.execute('select [index],text from text_data where category=?',(category,))}
@@ -135,4 +155,5 @@ def career(db, digest=None):
       wins[str(r['id'])]={'name':win_names.get(str(r['id']),''),'races':instances,'condition':r['condition']}
     result={'schema':2,'source':{'name':'Installed Global public master career tables','sha256':digest},'ranks':[{'id':r['id'],'min':r['min_value'],'max':r['max_value'],'label':labels[r['id']-1] if 0<r['id']<=len(labels) else str(r['id'])} for r in db.execute('select * from single_mode_rank')],'skills':skills,'supports':supports,'supportLevels':{str(rarity):[list(r) for r in db.execute('select level,total_exp from support_card_level where rarity=? order by level',(rarity,))] for rarity in [1,2,3]},'scenarios':texts(237),'epithets':texts(130),'factors':factors,'programs':programs,'saddles':win_names,'relations':relations,'turns':turns,'g1Races':g1_instances,'g1Wins':wins}
     result['g1Artwork']=g1_artwork
+    result['evolutions']=evolution_rules(db)
     return result

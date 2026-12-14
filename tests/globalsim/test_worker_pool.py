@@ -56,6 +56,19 @@ class WorkerPoolTests(unittest.TestCase):
             with self.assertRaisesRegex(_WorkerFailure,'matching executable pin'):_run_worker(config,b'{}\n')
         self.assertIsNone(self.pool.session)
 
+    def test_seed_stream_preserves_order_limits_and_retires_on_mismatch(self):
+        config = self.program('import sys,json\nfor line in sys.stdin:\n for seed in json.loads(line)["seeds"]: print(json.dumps({"seed":seed}),flush=True)')
+        seeds=list(range(100))
+        payload=json.dumps(dict(seeds=seeds)).encode()+b'\n'
+        for _ in range(2):
+            self.assertEqual([r['seed'] for r in self.pool.sample(config,payload,seeds)],seeds)
+        with self.assertRaises(_WorkerFailure):
+            self.pool.sample(config,payload,list(reversed(seeds)))
+        self.assertIsNone(self.pool.session)
+        with self.assertRaises(_WorkerFailure):
+            self.pool.sample(replace(config,max_output_bytes=1024),payload,seeds)
+        self.assertIsNone(self.pool.session)
+
     def test_timeout_and_bad_output_retire_process(self):
         for source, options in [('import time;time.sleep(30)', {'timeout_seconds': .15}),
                 ('import sys\nfor line in sys.stdin: print("x"*5000,flush=True)', {'max_output_bytes': 1024}),

@@ -3086,8 +3086,8 @@
           109802221,
           111302111
         ],
-        "known": false,
-        "implementation": "unsupported"
+        "known": true,
+        "implementation": "initial-stat-model"
       },
       {
         "code": 35,
@@ -5414,8 +5414,8 @@
           210281,
           210282
         ],
-        "known": false,
-        "implementation": "unsupported"
+        "known": true,
+        "implementation": "implemented-captured-input"
       },
       {
         "code": 3,
@@ -5534,8 +5534,8 @@
           100571,
           900571
         ],
-        "known": false,
-        "implementation": "unsupported"
+        "known": true,
+        "implementation": "local-effect-model"
       },
       {
         "code": 20,

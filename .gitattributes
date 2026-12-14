@@ -6,3 +6,4 @@ docs/*.json -text
 simulation/instrumentation/*.patch -whitespace
 # Apply patches to Git archive bytes and preserve instrumentation hash identities.
 simulation/instrumentation/* -text
+simulation/instrumentation/advisor/** -text

@@ -143,6 +143,11 @@ class CatalogData:
                     'nativeCourses': self.installed().get('courses') if self.fetch is None else None,
                     **deepcopy({k:v for k,v in (self.payload or {'fallback': None, 'career': None}).items() if k != 'engineSkills'})}
 
+    def engine_revision(self):
+        """Read the content digest without copying thousands of immutable skill rows."""
+        with self.lock:
+            return self.revision
+
     def engine_snapshot(self):
         with self.lock:
             return (self.revision, deepcopy(self.payload.get('engineSkills')) if self.payload else None,

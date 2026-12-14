@@ -1,5 +1,6 @@
 [CmdletBinding()]
 param([switch]$SkipFrontend, [switch]$SkipService, [string]$DevelopmentSimulatorSource,
+    [string]$AdvisorTrainingPackets, [string]$LlvmProfdata,
     [ValidatePattern('^[A-Za-z0-9._-]+\.exe$')][string]$OutputFile = 'Umalytics.exe')
 $ErrorActionPreference = 'Stop'
 $workspace = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -54,11 +55,18 @@ $env:Path = (Split-Path $cargo) + ';' + $env:Path
 if ($LASTEXITCODE -ne 0) { throw 'Locked Rust dependency download failed.' }
 & $python scripts/prepare-simulator.py --source $simSource @simArguments
 if ($LASTEXITCODE -ne 0) { throw 'Simulator instrumentation preparation failed.' }
-# The engine's own lockfile includes optional allocator dependencies that the
-# worker's path-dependency lockfile omits, even with default features disabled.
+# The test crate and the fast-alloc worker resolve separate lockfiles.
+# Fetch both before the offline build and tests.
 & $cargo fetch --locked --manifest-path .cache/globalsim-traced/Cargo.toml
 if ($LASTEXITCODE -ne 0) { throw 'Locked simulator test dependency download failed.' }
-& $cargo build --release --locked --offline --manifest-path simulation/simulator-worker/Cargo.toml
+& $cargo fetch --locked --manifest-path simulation/simulator-worker/Cargo.toml
+if ($LASTEXITCODE -ne 0) { throw 'Locked simulator worker dependency download failed.' }
+if ($AdvisorTrainingPackets) {
+    if (-not $LlvmProfdata) { throw 'Supply the matching llvm-profdata for the local training packets.' }
+    & $python scripts/profile-advisor.py --packets $AdvisorTrainingPackets --profdata $LlvmProfdata --target $env:CARGO_TARGET_DIR
+} else {
+    & $cargo build --release --locked --offline --manifest-path simulation/simulator-worker/Cargo.toml
+}
 if ($LASTEXITCODE -ne 0) { throw 'Pinned simulator worker build failed.' }
 & $cargo test --locked --offline --manifest-path .cache/globalsim-traced/Cargo.toml --no-default-features --lib decision_trace
 if ($LASTEXITCODE -ne 0) { throw 'Simulator trace regression tests failed.' }

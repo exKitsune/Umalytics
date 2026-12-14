@@ -97,3 +97,59 @@ for(const runner of Object.values(observations.runners)){assert.equal(runner.spu
 for(const runner of Object.values(observations.analysis.runners)){assert.equal(runner.statBreakdown.stats.speed.final,null);assert.ok(runner.samples.length);assert.equal(runner.summary.blockedDuration,null);assert.equal(runner.summary.finishTime!==null,true);}
 const before=JSON.stringify(observations),after=restoreDashboard(JSON.parse(JSON.stringify(packDashboard(observations))));
 assert.equal(JSON.stringify(after),before,'Dashboard codec preserves observations and missing mechanics.');
+
+// Saved dashboards defer parsing trajectories until their runner is inspected.
+const fixture=JSON.parse(before);
+const tableRunner=Object.keys(fixture.runners)[0];
+const sample={time:1.25,free:{min:19,mid:19,max:19}};
+fixture.runners[tableRunner].motion.samples=[sample];
+const servicePacked=JSON.parse(JSON.stringify(packDashboard(fixture)));
+for(const table of Object.values(servicePacked.tables) as any[]){
+  table.motion=JSON.stringify(table.motion);
+  if(table.inferred)table.inferred=JSON.stringify(table.inferred);
+}
+const restored=restoreDashboard(structuredClone(servicePacked),true);
+const motion=restored.runners[tableRunner].motion;
+assert.ok(Object.getOwnPropertyDescriptor(motion,'samples')?.get);
+assert.deepEqual(motion.samples,[sample]);
+assert.equal(Object.getOwnPropertyDescriptor(motion,'samples')?.get,undefined);
+
+// Simulate hover, then a policy change between preloading and clicking.
+// Never publish the old dashboard, and reauthorize even on a warm reopen.
+const remote={...entries[0],sha256:'a'.repeat(64),remoteId:'preview'};
+let authorization='old',probes=0,opens=0;
+const seen:string[]=[],decoded:string[]=[];
+const originalWorker=globalThis.Worker;
+Object.assign(globalThis,{__ANALYSIS_REVISION__:'test',Worker:class{
+  onmessage!:(event:any)=>void;
+  postMessage({url}:{url:string}){
+    const key=url.split('key=')[1];
+    decoded.push(key);
+    const saved=structuredClone(servicePacked);
+    saved.recorded=saved.value.race;saved.value.race.title=key;
+    const referenceData={metadata:{},courses:{},source:{},skillIds:[],geometry:{schemaVersion:1,paths:{},courses:{}}};
+    queueMicrotask(()=>this.onmessage({data:{type:'complete',saved,referenceData}}));
+  }
+  terminate(){}
+}});
+globalThis.fetch=async(_,init)=>{
+  const body=JSON.parse(String(init?.body));
+  if(body.cachedOnly)probes++;else opens++;
+  return Response.json({phase:'complete',key:authorization,entrySha256:remote.sha256,report:{},hasAnalysis:true});
+};
+const review=new AnalysisClient(fakeStore,{parsed:()=>{},base:()=>{},ready:v=>seen.push(v.race.title),state:()=>{},
+  cache:()=>{},error:e=>assert.fail(e),token:()=> 'fixture'},false);
+try{
+  review.useService(true);review.preview(remote);await until(()=>decoded.length===1);
+  assert.deepEqual(seen,[]);
+  authorization='current';
+  await review.open(remote);await review.open(remote);
+  assert.deepEqual(seen,['current','current']);
+  assert.deepEqual(decoded,['old','current']);
+  assert.equal(probes,1);assert.equal(opens,2);
+  review.forget(remote.id);
+  review.preview(remote);await until(()=>decoded.length===3);
+  await review.open(remote);
+  assert.deepEqual(decoded,['old','current','current']);
+  assert.equal(opens,3);
+}finally{review.dispose();globalThis.fetch=previousFetch;globalThis.Worker=originalWorker;}

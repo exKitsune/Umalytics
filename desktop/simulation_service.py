@@ -65,7 +65,7 @@ class SimulationService:
             registry = {**registry, 'unknownVersionSimulators': [{
                 'engineId': row['engine_id'], 'version': row['version'], 'profile': row['profile'],
                 'identity': {'artifactSha256': row['artifact_sha256'], 'dataSha256': row['data_sha256']},
-                'region': 'global', 'modes': ['practice', 'team-trials', 'champions-meeting'],
+                'region': 'global', 'modes': ['practice', 'team-trials', 'champions-meeting'] + (['career'] if row.get('profile') == 'v77' else []),
                 'reference': 'User-authorized unknown-version trial; replay agreement required; no date coverage claimed.'
             } for row in candidates[-1:]]}
         if registry.get('allowReplayInference') is True:
@@ -84,12 +84,12 @@ class SimulationService:
             raise ValueError('Bundle path leaves installed resources.')
         return path
 
-    def bindings(self, manifest, namespace, cancel_event=None):
+    def bindings(self, manifest, namespace, cancel_event=None, *, inference_only=False):
         simulators, inferences = {}, {}
         for row in manifest['bundles']:
             kwargs = {key: row[key] for key in ('engine_id', 'version', 'profile', 'artifact_sha256', 'data_sha256')}
             if row['kind'] == 'simulation':
-                if row['profile'] not in PROFILE_COMMITS:
+                if inference_only or row['profile'] not in PROFILE_COMMITS:
                     continue  # This adapter implements exactly the audited profile.
                 binding = SimulatorBinding(**kwargs, config=RuntimeConfig(
                     profile=row['profile'],
@@ -143,6 +143,12 @@ class SimulationService:
             capture = capture[0]
         if not isinstance(capture, dict):
             raise ValueError('Select a single stored race entry.')
+        if row.get('recoveredProgram') and capture.get('race_category') == 'other':
+            # Derived input only. Never rewrite the original capture or export bytes.
+            meta = capture.get('metadata') or {}
+            trace = meta.get('umaTrace') or {}
+            capture = {**capture, 'race_category':'career', 'race_program_id':row['recoveredProgram'],
+                       'metadata':{**meta, 'umaTrace':{**trace, 'endpointGroup':'career', 'categorySource':'archive'}}}
         return capture, row['sha256']
 
     def snapshot(self, race_id, expected, context):
@@ -315,7 +321,7 @@ class SimulationService:
         report = job['report']
         if not report or report['mode'] != 'inference_plan':
             raise ValueError('No eligible inference plan.')
-        _, bindings = self.bindings(snap['manifest'], snap['identity'])
+        _, bindings = self.bindings(snap['manifest'], snap['identity'], inference_only=True)
         plan = report['inferencePlan']
         row = next(row for row in snap['manifest']['bundles'] if row['engine_id'] == plan['engine']['engineId'] and row['kind'] == 'inference')
         artifact = self.path(row['artifact']).read_bytes()

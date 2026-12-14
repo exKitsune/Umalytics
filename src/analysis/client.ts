@@ -1,5 +1,5 @@
 import type { Race } from '../data/types';
-import { parseRaceJson } from '../data/import';
+import { parseStoredRaces } from '../data/import';
 import type { RaceAnalysis } from '../data/analytics';
 import { rememberAnalysis } from '../data/analytics';
 import {assembleReferenceData,type ReferenceData} from '../data/reference';
@@ -16,6 +16,8 @@ import { digest } from './codec';
 import {BackgroundQueue} from './background';
 declare const __ANALYSIS_REVISION__:string;
 export interface AnalysisState {busy:boolean;background:boolean;done:number;total:number;message:string}
+type SavedDashboard={phase:string;key:string;entrySha256:string;revision:string;hasAnalysis:boolean;report:AnalysisGateReportSummary;referenceKey?:string};
+type Dashboard={value:PreparedRace;reference:ReferenceData;recorded:Race};
 interface Authorization extends InferencePlanRevalidation {cacheKey:string;artifactUrl:string;dataUrl:string;uiRevision:string}
 
 /** No mechanics or derived cache access until a fresh service-owned gate passes. */
@@ -82,18 +84,36 @@ export class AnalysisClient {
   private stop(){this.generation++;this.serviceWake?.();this.cancelWorker?.();this.cancelWorker=null;this.worker?.terminate();this.worker=null;this.detailRequest=null;if(this.lease)clearTimeout(this.lease);this.lease=null;}
   clearSelection(){this.stop();this.activeEntry=null;this.state('Ready');}
   forget(id:string){
+    this.dropPreview();
     for(const key of this.prepared.keys())if(key===id||key.startsWith(`${id}:`))this.prepared.delete(key);
     if(this.activeEntry&&(this.activeEntry.id===id||this.activeEntry.id.startsWith(`${id}:`)))this.clearSelection();
   }
   async simulatedDetails(){return this.detailRequest?this.detailRequest():null;}
-  async open(entry:LibraryEntry,_override?:number){
+  async open(entry:LibraryEntry,_override?:number,activate?:()=>void){
+    this.cancelPreview();
     this.backgroundQueue?.pause(true);this.activeEntry=entry;this.stop();const generation=this.generation,alive=()=>!this.disposed&&generation===this.generation;
-    this.callbacks.gate?.(null,entry.id);this.callbacks.recorded?.(entry.id);this.state(this.prepared.has(entry.id)?'Loading saved analysis':'Analyzing race',true);
-    if(this.serviceOwned&&entry.remoteId&&this.callbacks.token?.()){await this.openService(entry,generation);return;}
+    let started=false;
+    const begin=()=>{
+      if(started||!alive())return;
+      started=true;
+      activate?.();
+      this.callbacks.gate?.(null,entry.id);
+      this.callbacks.recorded?.(entry.id);
+      this.state(this.prepared.has(entry.id)?'Loading saved analysis':'Analyzing race',true);
+    };
+    if(this.serviceOwned&&entry.remoteId&&this.callbacks.token?.()){
+      // Keep the previous race and its heading together until the replacement
+      // is authorized and ready, or show progress for a genuine wait.
+      const timer=setTimeout(begin,140);
+      try{await this.openService(entry,generation,begin);}
+      finally{clearTimeout(timer);}
+      return;
+    }
+    begin();
     let storedHash=entry.sha256;
     try{
       let race=entry.race;
-      if(entry.remoteId){const stored=await api<{data:unknown;sha256:string}>(`races/${encodeURIComponent(entry.remoteId)}`);storedHash=stored.sha256;const prior=this.prepared.get(entry.id);if(prior?.hash===storedHash)race=prior.recorded;else{const races=parseRaceJson(stored.data);if(races.length!==1)throw new Error('Select one saved race entry.');race=races[0];}}
+      if(entry.remoteId){const stored=await api<{data:unknown;sha256:string}>(`races/${encodeURIComponent(entry.remoteId)}`);storedHash=stored.sha256;const prior=this.prepared.get(entry.id);if(prior?.hash===storedHash)race=prior.recorded;else{const races=parseStoredRaces(stored);if(races.length!==1)throw new Error('Select one saved race entry.');race=races[0];}}
       if(!alive())return;
       if(!race)throw new Error('Recorded race is unavailable.');
       this.callbacks.parsed(race,entry.id);
@@ -188,47 +208,95 @@ export class AnalysisClient {
       if(alive()&&this.backgroundQueue)this.lease=setTimeout(check,2000);
     }catch(error){if(alive()){this.stop();this.callbacks.recorded?.(entry.id);this.callbacks.gate?.(null,entry.id);this.state('Recorded replay ready');this.callbacks.error(String(error));}}
   }
-  private async openService(entry:LibraryEntry,generation:number){
+  // A cache-only probe never schedules work or displaces the background job.
+  // Preloading cannot publish a result. A click still needs fresh authorization.
+  private pending?:{id:string;hash:string;key:string;promise:Promise<Dashboard|null>};
+  private prefetchTimer?:ReturnType<typeof setTimeout>;
+  private probe=0;
+  private prefetching=false;
+  cancelPreview(){clearTimeout(this.prefetchTimer);}
+  preview(entry:LibraryEntry){
+    this.cancelPreview();
+    const token=this.callbacks.token?.();
+    if(!this.serviceOwned||!token||!entry.remoteId||!entry.sha256||this.disposed||this.prefetching||
+       this.activeEntry?.id===entry.id||this.prepared.has(entry.id)||this.pending?.id===entry.id)return;
+    const probe=++this.probe,endpoint=`analysis/races/${encodeURIComponent(entry.remoteId)}`;
+    this.prefetchTimer=setTimeout(async()=>{
+      this.prefetching=true;
+      try{
+        const saved=await api<SavedDashboard>(endpoint,{expectedEntrySha256:entry.sha256,revision:__ANALYSIS_REVISION__,cachedOnly:true},token);
+        if(probe!==this.probe||this.disposed||this.activeEntry?.id===entry.id||
+           saved.phase!=='complete'||!saved.hasAnalysis||saved.entrySha256!==entry.sha256)return;
+        const promise=this.decode(endpoint,saved,false).catch(()=>null);
+        this.pending={id:entry.id,hash:saved.entrySha256,key:saved.key,promise};
+        if(!await promise&&this.pending?.promise===promise)this.pending=undefined;
+      }catch{/* A missing or changed dashboard follows the normal click path. */}
+      finally{this.prefetching=false;}
+    },85);
+  }
+  private dropPreview(){this.cancelPreview();this.probe++;this.pending=undefined;}
+  private decode(endpoint:string,saved:SavedDashboard,foreground:boolean){
+    const key=saved.referenceKey,cached=key?this.references.get(key):undefined;
+    return new Promise<Dashboard>((resolve,reject)=>{
+      const worker=new Worker(new URL('./dashboard-worker.ts',import.meta.url),{type:'module'});
+      const finish=()=>{
+        worker.terminate();
+        if(this.worker===worker){this.worker=null;this.cancelWorker=null;}
+      };
+      if(foreground){
+        this.worker=worker;
+        this.cancelWorker=()=>reject(new Error('Race selection changed.'));
+      }
+      worker.onmessage=event=>{
+        finish();
+        if(this.disposed||event.data.type!=='complete'){reject(new Error(event.data.error));return;}
+        try{
+          const packed=event.data.saved??JSON.parse(new TextDecoder().decode(event.data.bytes));
+          const data=event.data.referenceData??packed.referenceData;
+          let reference=cached;
+          if(!reference){
+            if(!data)throw new Error('Reference bundle unavailable.');
+            reference=assembleReferenceData(data.metadata,data.courses,data.source,data.skillIds,readGeometry(data.geometry));
+            if(key){this.references.set(key,reference);while(this.references.size>3)this.references.delete(this.references.keys().next().value!);}
+          }
+          resolve({value:restoreDashboard(packed,true),recorded:packed.recorded,reference});
+        }catch(error){reject(error);}
+      };
+      worker.onerror=()=>{finish();reject(new Error('Saved dashboard could not be loaded.'));};
+      worker.postMessage({url:`/api/${endpoint}?key=${saved.key}`,referenceUrl:key&&!cached?`/api/analysis/reference/${key}`:undefined});
+    });
+  }
+  private async openService(entry:LibraryEntry,generation:number,begin:()=>void){
     const alive=()=>!this.disposed&&generation===this.generation;
     const endpoint=`analysis/races/${encodeURIComponent(entry.remoteId!)}`,token=this.callbacks.token!()!;
-    type Saved={phase:string;key:string;entrySha256:string;revision:string;hasAnalysis:boolean;report:AnalysisGateReportSummary;referenceKey?:string};
-    const authorize=()=>api<Saved>(endpoint,{expectedEntrySha256:entry.sha256,revision:__ANALYSIS_REVISION__},token);
+    const authorize=()=>api<SavedDashboard>(endpoint,{expectedEntrySha256:entry.sha256,revision:__ANALYSIS_REVISION__},token);
     try{
       let saved=await authorize(),delay=60;
       while(alive()&&saved.phase!=='complete'){
+        begin();
         await this.waitForService(delay);delay=Math.min(1000,delay*1.5);
         if(!alive())return;saved=await authorize();
       }
       if(!alive())return;
-      this.callbacks.gate?.(saved.report,entry.id);
+      const publish=()=>{begin();this.callbacks.gate?.(saved.report,entry.id);};
       const prior=this.prepared.get(entry.id);
       if(saved.hasAnalysis){
         const warm=prior?.authorization===saved.key&&prior.hash===saved.entrySha256?prior:null;
-        const restored=warm?{value:warm.value,reference:warm.reference,recorded:warm.recorded}:await new Promise<{value:PreparedRace;reference:ReferenceData;recorded:Race}>((resolve,reject)=>{
-          const worker=this.worker=new Worker(new URL('./dashboard-worker.ts',import.meta.url),{type:'module'});
-          this.cancelWorker=()=>reject(new Error('Race selection changed.'));
-          worker.onmessage=event=>{
-            if(!alive())return;worker.terminate();this.cancelWorker=null;
-            if(event.data.type!=='complete'){reject(new Error(event.data.error));return;}
-            try{
-              const packed=event.data.saved??JSON.parse(new TextDecoder().decode(event.data.bytes)),data=event.data.referenceData??packed.referenceData;
-              let reference=saved.referenceKey?this.references.get(saved.referenceKey):undefined;
-              if(!reference){if(!data)throw new Error('Reference bundle unavailable.');reference=assembleReferenceData(data.metadata,data.courses,data.source,data.skillIds,readGeometry(data.geometry));
-                if(saved.referenceKey){this.references.set(saved.referenceKey,reference);while(this.references.size>3)this.references.delete(this.references.keys().next().value!);}}
-              resolve({value:restoreDashboard(packed,true),recorded:packed.recorded,reference});
-            }catch(error){reject(error);}
-          };
-          worker.onerror=()=>{if(!alive())return;worker.terminate();this.cancelWorker=null;reject(new Error('Saved dashboard could not be loaded.'));};
-          worker.postMessage({url:`/api/${endpoint}?key=${saved.key}`,referenceUrl:saved.referenceKey&&!this.references.has(saved.referenceKey)?`/api/analysis/reference/${saved.referenceKey}`:undefined});
-        });
+        const pending=this.pending;
+        if(pending?.id===entry.id)this.pending=undefined;
+        const prefetched=pending?.id===entry.id&&pending.key===saved.key&&pending.hash===saved.entrySha256
+          ?await pending.promise:null;
         if(!alive())return;
+        const restored=warm??prefetched??await this.decode(endpoint,saved,true);
+        if(!alive())return;
+        publish();
         if(restored.reference)this.callbacks.reference?.(restored.reference);
         this.callbacks.parsed(restored.recorded,entry.id);attachPrepared(restored.value);this.callbacks.ready(restored.value,entry.id);
         this.remember(entry.id,saved.entrySha256,saved.key,restored.recorded,restored.value,restored.reference);
         this.state('Ready');
       }else{
-        const recorded=prior?.hash===saved.entrySha256?prior.recorded:parseRaceJson((await api<{data:unknown}>(`races/${encodeURIComponent(entry.remoteId!)}`)).data)[0];
-        if(!alive())return;this.callbacks.parsed(recorded,entry.id);this.state('Recorded data ready');
+        const recorded=prior?.hash===saved.entrySha256?prior.recorded:parseStoredRaces(await api<{data:unknown}>(`races/${encodeURIComponent(entry.remoteId!)}`))[0];
+        if(!alive())return;publish();this.callbacks.parsed(recorded,entry.id);this.state('Recorded data ready');
       }
       const key=saved.key;
       const check=async()=>{
@@ -247,12 +315,13 @@ export class AnalysisClient {
       if(alive())this.lease=setTimeout(check,15000);
     }catch(error){
       if(!alive())return;
-      try{const stored=await api<{data:unknown}>(`races/${encodeURIComponent(entry.remoteId!)}`);if(alive())this.callbacks.parsed(parseRaceJson(stored.data)[0],entry.id);}catch{}
+      begin();
+      try{const stored=await api<{data:unknown}>(`races/${encodeURIComponent(entry.remoteId!)}`);if(alive())this.callbacks.parsed(parseStoredRaces(stored)[0],entry.id);}catch{}
       if(alive()){this.callbacks.recorded?.(entry.id);this.state('Recorded data ready');this.callbacks.error(String(error));}
     }
   }
   async policy(policy:CachePolicy){this.cache(await this.store.change({action:'policy',policy}));}
-  async purge(){this.backgroundQueue?.reset();this.stop();this.prepared.clear();this.cache(await this.store.change({action:'purge'}));this.state('Cache cleared');}
+  async purge(){this.backgroundQueue?.reset();this.stop();this.dropPreview();this.prepared.clear();this.cache(await this.store.change({action:'purge'}));this.state('Cache cleared');}
   async refresh(){this.cache(await this.store.status());}
-  dispose(){this.disposed=true;this.backgroundQueue?.dispose();this.stop();this.prepared.clear();}
+  dispose(){this.disposed=true;this.backgroundQueue?.dispose();this.stop();this.dropPreview();this.prepared.clear();}
 }

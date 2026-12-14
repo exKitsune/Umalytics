@@ -1,3 +1,4 @@
+import {baseSkill,fitsOutfit} from '../data/installed-master';
 import type {ReferenceData,SkillReference} from '../data/reference';
 import {skillName} from '../data/reference';
 import {catalog as fallback,catalogRevision} from '../data/catalog';
@@ -15,17 +16,26 @@ export function outfitUniques(ref:ReferenceData,cardId:number):number[]{indexOwn
   return (byCard.get(cardId)??[]).filter(id=>nativeUnique(ref.metadata.skills[id]))
     .sort((a,b)=>ref.metadata.skills[b].rarity-ref.metadata.skills[a].rarity||a-b);
 }
+export function displaySkills(uma:UmaBuild,ref:ReferenceData):RunnerSkill[]{
+  return [...uma.skills].sort((a,b)=>Number(nativeUnique(ref.metadata.skills[b.id]))-Number(nativeUnique(ref.metadata.skills[a.id]))||
+    editorSkillName(ref,a.id).localeCompare(editorSkillName(ref,b.id)));
+}
 /** Only editor inventories are normalized. Counterfactual measurements may remove a unique. */
 export function withOwnUnique(uma:UmaBuild,ref:ReferenceData):UmaBuild {
   const candidates=outfitUniques(ref,uma.cardId),old=uma.skills.find(s=>candidates.includes(s.id)),id=old?.id??candidates[0];
-  const skills=uma.skills.filter(s=>!nativeUnique(ref.metadata.skills[s.id])&&!(String(s.id).startsWith('9')&&owners[s.id]?.includes(uma.cardId)));
+  const skills=uma.skills.filter(s=>fitsOutfit(s.id,uma.cardId)&&!nativeUnique(ref.metadata.skills[s.id])&&!(String(s.id).startsWith('9')&&owners[s.id]?.includes(uma.cardId)));
   const equipped:RunnerSkill[]=[];
-  for(const skill of skills){const group=ref.metadata.skills[skill.id]?.groupId;for(let i=equipped.length-1;i>=0;i--)if(equipped[i].id===skill.id||(group&&ref.metadata.skills[equipped[i].id]?.groupId===group))equipped.splice(i,1);equipped.push({...skill,level:1});}
-  equipped.sort((a,b)=>editorSkillName(ref,a.id).localeCompare(editorSkillName(ref,b.id))||a.id-b.id);
+  // Upgrades take the old tier's position. Never sort the actual simulation input.
+  const family=(id:number)=>ref.metadata.skills[baseSkill(id)]?.groupId||baseSkill(id);
+  for(const skill of skills){
+    const i=equipped.findIndex(s=>family(s.id)===family(skill.id));
+    equipped[i<0?equipped.length:i]={...skill,level:1};
+  }
   return {...uma,skills:[...(id?[{id,level:old?.level??1}]:[]),...equipped]};
 }
 /** A newly chosen tier replaces the equipped tier from the same catalog group. */
 export function equipSkill(uma:UmaBuild,id:number,ref:ReferenceData):UmaBuild {
+  if(!fitsOutfit(id,uma.cardId)||uma.skills.some(s=>s.id===id))return uma;
   if(nativeUnique(ref.metadata.skills[id])||ownInherited(uma.cardId).includes(id))return withOwnUnique(uma,ref);
   return withOwnUnique({...uma,skills:[...uma.skills.filter(s=>s.id!==id),{id,level:1}]},ref);
 }

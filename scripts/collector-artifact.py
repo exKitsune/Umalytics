@@ -17,6 +17,7 @@ def fingerprint():
         paths.extend(p for p in (ROOT / folder).rglob('*') if p.is_file() and '__pycache__' not in p.parts
                      and p.suffix != '.pyc' and p.name != 'build-info.json')
     paths.extend(ROOT / p for p in ('simulation/engine-registry.json', 'simulation/installed-bundles.json',
+                                   'src/data/grandmasters.json', 'src/data/career-reference.json', 'src/data/advisor-reference.json',
                                    'scripts/collector-artifact.py', 'src-tauri/icons/icon.ico'))
     digest = hashlib.sha256()
     digest.update(sys.version.encode())

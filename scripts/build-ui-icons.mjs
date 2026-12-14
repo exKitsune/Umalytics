@@ -10,6 +10,7 @@ const sourceIndex=process.argv.indexOf('--source');
 if(sourceIndex<0||!process.argv[sourceIndex+1])throw new Error('Usage: node scripts/build-ui-icons.mjs --source <uma-tools-checkout>');
 const source=resolve(process.argv[sourceIndex+1]);
 const metadata=JSON.parse(await readFile(join(root,'public/data/metadata.json'),'utf8'));
+const additions=JSON.parse(await readFile(join(root,'src/data/grandmasters.json'),'utf8'));
 const choices={};
 for(const [i,name] of ['speed','stamina','power','guts','wisdom'].entries())choices[`stat-${name}`]=`icons/status_0${i}.png`;
 for(let i=0;i<5;i++)choices[`mood-${i+1}`]=`icons/global/utx_ico_motivation_m_0${i}.png`;
@@ -18,7 +19,7 @@ for(let i=0;i<4;i++){
   choices[`weather-${i+1}`]=`icons/utx_ico_weather_0${i}.png`;
   choices[`season-${i+1}`]=`icons/global/utx_txt_season_0${i}.png`;
 }
-for(const id of new Set(Object.values(metadata.skills).map(skill=>skill.iconId).filter(Number.isSafeInteger)))choices[`skill-${id}`]=`icons/${id}.png`;
+for(const id of new Set([...Object.values(metadata.skills),...Object.values(additions.skills)].map(skill=>skill.iconId).filter(Number.isSafeInteger)))choices[`skill-${id}`]=`icons/${id}.png`;
 const images={},records=[];
 for(const [key,path] of Object.entries(choices).sort(([a],[b])=>a.localeCompare(b))){
   const raw=await readFile(join(source,path));

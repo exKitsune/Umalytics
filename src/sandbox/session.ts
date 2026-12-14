@@ -16,7 +16,7 @@ export function readWorkspaceSession(storage?:Pick<Storage,'getItem'>):Workspace
     const value=JSON.parse(raw);if(value?.schemaVersion!==1)return empty();
     const result=empty();
     if(typeof value.lastCapturedId==='string')result.lastCapturedId=value.lastCapturedId;
-    if(value.route&&['races','umas','simulator','simulation'].includes(value.route.kind))result.route=parseRoute(routeHash(value.route));
+    if(value.route&&['races','advisor','umas','simulator','simulation'].includes(value.route.kind))result.route=parseRoute(routeHash(value.route));
     if(value.race&&typeof value.race.id==='string'&&typeof value.race.selected==='string'&&Number.isFinite(value.race.time)&&value.race.time>=0&&[.25,.5,1,2,4].includes(value.race.speed))result.race=value.race;
     const sim=value.simulator,setup=sim?.setup;
     if(setup?.schemaVersion===1&&Array.isArray(setup.participants)&&setup.participants.length<=18&&typeof setup.id==='string'&&Number.isFinite(setup.courseId)&&setup.participants.every((p:any)=>p?.uma?.stats&&Array.isArray(p.uma.skills)&&p.uma.skills.length<=2000)&&['setup','results'].includes(sim.view)){

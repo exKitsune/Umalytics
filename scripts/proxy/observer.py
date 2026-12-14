@@ -23,7 +23,8 @@ from race_extract import api_route, apply_race_times, apply_room_bindings, colle
 from uma_envelope import extract_request_context, decode_response_body, EnvelopeDecodeError
 from development_capture import DevelopmentCapture
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'desktop'))
-from veterans import record_veterans
+from veterans import ROUTES as VETERAN_ROUTES, record_veterans
+from career_projection import compact
 
 API_HOST = 'api.games.\x75mamusume.com'
 PREFIXES = ('/\x75mamusume/',)
@@ -295,26 +296,35 @@ class RaceObserver:
             # Atomic settings replacement may briefly leave no file. Default on.
             return {}
 
-    def _trace(self, route, status, payload, failure=None):
-        """Local response archive. Auth and session envelopes are removed; every other field is kept."""
+    def _trace(self, route, status, payload, failure=None, archive="shops"):
+        """Veteran snapshots and decoded response retention are independent."""
         if not self.output_path or not route:
             return
         captured = datetime.now(timezone.utc)
         record = {'at': captured.isoformat(), 'route': route, 'status': status}
         if failure:
             record['failure'] = failure
+        folder = Path(self.output_path).parent / 'cache'
+        if payload is not None and route in VETERAN_ROUTES:
+            try:
+                record_veterans(folder.parent, trace_api_payload(payload)['body'], route, record['at'])
+            except (ValueError,TypeError,OSError):
+                self._count('write_failed')
+        if archive != 'full':
+            payload = compact(payload,route) if archive=='shops' else None
+            if payload is None:
+                return
+            record['compact'] = True
         body_name = None
         if payload is not None:
             record.update(trace_api_payload(payload))
             body_name = captured.strftime('%Y%m%dT%H%M%S') + '-' + uuid.uuid4().hex[:8] + '.json'
-        folder = Path(self.output_path).parent / 'cache'
         path = folder / 'api-trace.jsonl'
         responses = folder / 'responses'
         with self.lock:
             try:
                 folder.mkdir(parents=True, exist_ok=True)
                 if body_name:
-                    record_veterans(folder.parent, record['body'], route, record['at'])
                     responses.mkdir(parents=True, exist_ok=True)
                     temporary = responses / (body_name + '.partial')
                     temporary.write_text(json.dumps(record, ensure_ascii=False, allow_nan=False), encoding='utf-8')
@@ -344,7 +354,7 @@ class RaceObserver:
             groups = {'career': 'single_mode', 'team-trials': 'team_stadium',
                       'practice': 'room_match', 'champions-meeting': 'champions', 'league-of-heroes': 'heroes'}
             endpoint = route or '/\x75mamusume/' + groups.get(category, 'unknown') + '/'
-            self._trace(route, 200, payload)
+            self._trace(route, 200, payload, archive=settings.get('responseArchive','shops'))
             traced = True
             races = extract_races(payload, endpoint=endpoint, captured_at=captured_at)
             bindings = collect_room_bindings(payload)

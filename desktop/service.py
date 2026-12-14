@@ -58,7 +58,7 @@ class LocalServer(ThreadingHTTPServer):
 
 
 def settings_default():
-    return {'schemaVersion': 1, 'collectionEnabled': True, 'anonymizeExports': True,
+    return {'schemaVersion': 1, 'collectionEnabled': True, 'anonymizeExports': True, 'responseArchive':'shops',
             'categories': {category: category not in ('career', 'team-trials') for category in CATEGORIES},
             'preferences': {'theme': 'dark', 'fontScale': 100, 'courseAssignments': {}, 'browserMigrationComplete': False}}
 
@@ -266,6 +266,10 @@ class Service:
         from sandbox_service import SandboxService
         self.sandbox = SandboxService(self)
         self.veterans = VeteranStore(self.data_dir)
+        from career_advisor import Advisor
+        self.advisor = Advisor(self)
+        from response_archive import Archive
+        self.archive = Archive(self)
         self.sandbox.auto_skills.start()
         from analysis_events import watch_directory
         self.library_watcher = watch_directory(self.inbox, self.closed, self.library_changed)
@@ -339,7 +343,7 @@ class Service:
             pass
 
     def update_settings(self, patch, persist=True):
-        if not isinstance(patch, dict) or set(patch) - {'schemaVersion', 'collectionEnabled', 'categories', 'preferences', 'exportDirectory', 'anonymizeExports'}:
+        if not isinstance(patch, dict) or set(patch) - {'schemaVersion', 'collectionEnabled', 'categories', 'preferences', 'exportDirectory', 'anonymizeExports','responseArchive','autoAdvisor'}:
             raise ValueError('Unknown setting.')
         if 'schemaVersion' in patch and patch['schemaVersion'] != 1:
             raise ValueError('Unsupported settings version.')
@@ -357,6 +361,14 @@ class Service:
             candidate['collectionEnabled'] = patch['collectionEnabled']
         if 'anonymizeExports' in patch:
             candidate['anonymizeExports'] = patch['anonymizeExports']
+        if 'autoAdvisor' in patch:
+            if type(patch['autoAdvisor']) is not bool:
+                raise ValueError('Invalid advisor setting.')
+            candidate['autoAdvisor'] = patch['autoAdvisor']
+        if 'responseArchive' in patch:
+            if patch['responseArchive'] not in ('off','shops','full'):
+                raise ValueError('Invalid response archive mode.')
+            candidate['responseArchive'] = patch['responseArchive']
         candidate['categories'].update(categories)
         candidate['preferences'].update(preferences)
         if 'exportDirectory' in patch:
@@ -451,7 +463,7 @@ class Service:
         allowed = {'schemaVersion', 'id', 'title', 'synthetic', 'distance', 'courseId', 'conditions', 'laneDistanceMax',
                    'runners', 'frames', 'events', 'warnings', 'category', 'capturedAt', 'racedAt', 'racedAtSource', 'savedReplay', 'raceMode', 'raceDesignation', 'courseIdentity', 'distanceEvidence',
                    'grade', 'conditionEvidence', 'capture', 'randomSeed', 'simDataBase64', 'raceHorse', 'raceCourseSet',
-                   'weather', 'groundCondition', 'season', 'raceType', 'raceGrade', 'startTimeType', 'raceInstanceId',
+                   'weather', 'groundCondition', 'season', 'raceType', 'raceGrade', 'startTimeType', 'raceInstanceId', 'raceProgramId',
                    'horseACT_version', 'trainedCharaArray', 'raceDistance', 'raceCourseAliases', 'raceDistanceAliases', 'originalRace'}
         if set(race) - allowed:
             raise ValueError('Unsupported portable race fields.')
@@ -800,7 +812,11 @@ class Service:
 
     def summary_reference(self):
         raw = self.race_metadata()
-        key = (self.reference_data.status.get('manifestSha256'), hashlib.sha256(raw).hexdigest())
+        manifest = self.reference_data.status.get('manifestSha256')
+        previous = getattr(self, '_summary_digest', None)
+        digest = previous[1] if previous and previous[0] is raw else hashlib.sha256(raw).hexdigest()
+        self._summary_digest = (raw, digest)
+        key = (manifest, digest)
         if key != self._summary_reference_key:
             try:
                 courses = json.loads(self.reference_data.assets.get('courses.json', b'{}'))
@@ -875,6 +891,67 @@ class Service:
         result['courseIdentity'] = {'source': source, **({'raceInstanceId': instance} if instance is not None else {})}
         return result
 
+    def archived_career_program(self, entry):
+        # The collector archives the response and writes the replay separately.
+        # Capture time narrows the search. Only identical scenario bytes establish identity.
+        if entry.get('race_category') != 'other' or not isinstance(entry.get('race_scenario'), str):
+            return None
+        captured = entry.get('captured_at')
+        if not isinstance(captured, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?\+00:00', captured):
+            return None
+        prefix = captured[:19].replace('-', '').replace(':', '')
+        folder = self.inbox.parent / 'cache' / 'responses'
+        if any(p.is_symlink() or getattr(p, 'is_junction', lambda: False)() for p in (folder, folder.parent)):
+            return None
+        programs = set()
+        for index, path in enumerate(folder.glob(prefix + '-????????.json')):
+            if index >= 16:
+                return None
+            try:
+                if path.is_symlink() or path.stat().st_size > MAX_RACE:
+                    continue
+                archive = json.loads(path.read_bytes())
+                if not isinstance(archive, dict) or archive.get('status') != 200:
+                    continue
+                route = archive.get('route')
+                from career_shops import VENUS
+                if route not in (VENUS+'race_start', VENUS+'venus_race_start'):
+                    continue
+                data = archive['body']['data']
+                if route.endswith('/venus_race_start'):
+                    data = data['venus_data_set']
+                if data['race_scenario'] == entry['race_scenario']:
+                    program = data['race_start_info']['program_id']
+                    if type(program) is int and 0 < program <= 2**31-1:
+                        programs.add(program)
+            except (KeyError, OSError, TypeError, ValueError):
+                continue
+        return next(iter(programs)) if len(programs) == 1 else None
+
+    def recovered_program(self, entry, digest):
+        if entry.get('race_category') != 'other':
+            return None
+        from storage import linked
+        folder = self.inbox.parent / 'cache' / 'race-programs'
+        path = folder / (digest + '.json')
+        if any(linked(p) for p in (path, folder, folder.parent)):
+            return None
+        try:
+            if path.exists() and path.stat().st_size < 256:
+                stored = json.loads(path.read_bytes())
+                if type(stored) is int and 0 < stored <= 2**31-1:
+                    return stored
+        except (OSError, ValueError):
+            pass
+        program = self.archived_career_program(entry)
+        if program is not None:
+            try:
+                folder.mkdir(exist_ok=True, parents=True)
+                atomic_json(path, program)
+            except OSError:
+                pass
+        return program
+
     def races(self, limit=200, wanted=None, summary=False, offset=0):
         results = []
         total = 0
@@ -886,7 +963,16 @@ class Service:
             base, _, suffix = wanted.rpartition('~')
             if suffix.isdigit():
                 wanted_file, wanted_index = base, int(suffix)
-        paths = sorted((p for p in self.inbox.glob('*.json') if not p.is_symlink()), key=lambda p: p.stat().st_mtime, reverse=True)
+        if wanted_file:
+            # A click or lease check needs only its own capture. Keep the
+            # containment and symlink checks used by the full library scan.
+            paths = []
+            if not any(c in wanted_file for c in '/\\:\x00') and not Path(wanted_file).is_reserved():
+                candidate = self.inbox / (wanted_file+'.json')
+                if candidate.is_file() and not candidate.is_symlink():
+                    paths = [candidate]
+        else:
+            paths = sorted((p for p in self.inbox.glob('*.json') if not p.is_symlink()), key=lambda p: p.stat().st_mtime, reverse=True)
         for path in paths:
             if wanted_file and path.stem != wanted_file:
                 continue
@@ -928,6 +1014,11 @@ class Service:
                         item['synthetic'] = entry['synthetic']
                     if isinstance(entry.get('title'), str):
                         item['title'] = entry['title'][:200]
+                    if path.name.startswith('observed-') and entry.get('race_category') == 'other':
+                        program = Service.recovered_program(self, entry, item['sha256'])
+                        if program is not None:
+                            item['recoveredProgram'] = program
+                            entry = {**entry, 'race_category': 'career', 'race_program_id': program}
                     category = entry.get('race_category', entry.get('category'))
                     if isinstance(category, str):
                         item['category'] = category[:200]
@@ -956,7 +1047,7 @@ class Service:
                 else:
                     item = dict(common, id=path.stem, sha256=hashlib.sha256(raw).hexdigest(), data=data)
                     if metadata:
-                        for key in ('title', 'category', 'courseId', 'distance', 'conditions', 'raceInstanceId', 'courseIdentity', 'originalRaceEvidenceSha256'):
+                        for key in ('title', 'category', 'courseId', 'distance', 'conditions', 'raceInstanceId', 'courseIdentity', 'originalRaceEvidenceSha256', 'recoveredProgram'):
                             if key in metadata[0]:
                                 item[key] = metadata[0][key]
                     results.append(item)
@@ -1037,6 +1128,7 @@ class Service:
     def shutdown(self, stop_server=True):
         self.diagnostics.event('service_shutdown_requested')
         self.storage_optimizer.close()
+        self.advisor.close()
         self.sandbox.close()
         self.catalog.close()
         self.closed.set()
@@ -1094,8 +1186,11 @@ def make_handler(service):
                 if path == '/api/health':
                     service.updater.refresh_app_identity()
                     self.send(200, {'ok': True, 'app': 'UmaTrace', 'mode': 'desktop', 'staticReady': bool(service.frontend.asset('/')) or '/' in service.assets,
+                                    'installedRaceRevision': service.game_race_data.read().get('installedGameRaceSource', {}).get('sha256'),
                                     'analysisService': service.analysis_service.available, 'analysisBackground': service.analysis_service.status(), 'analysisEvents': True,
                                     'storageOptimization': service.storage_optimizer.status(),
+                                    'advisorOpen': service.advisor.signal() if service.settings.get('autoAdvisor', True)
+                                        and service.settings.get('responseArchive')!='off' and service.settings['collectionEnabled'] else None,
                                     'csrfToken': service.csrf, 'debugCapture': service.debug_capture.status(), 'proxy': service.proxy_status(), 'certificate': service.certificate(),
                                     'launchOption': steam_launch_option(service),
                                     'dataDirectory': str(service.data_dir),
@@ -1213,14 +1308,18 @@ def make_handler(service):
                 if self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
                     raise ValueError('JSON request required.')
                 length = int(self.headers.get('Content-Length', '0'))
-                limit = 34 * 1024 * 1024 if self.path == '/api/analysis-cache' else MAX_LIST if self.path == '/api/exports' else MAX_RACE + 16384 if self.path == '/api/races/import' else 8 * 1024 * 1024 if self.path == '/api/simulator/library' else 1024 * 1024 if self.path == '/api/preferences' or self.path.startswith('/api/simulator/') else 16384
+                limit = 24 * 1024 * 1024 if self.path == '/api/advisor/import' else 34 * 1024 * 1024 if self.path == '/api/analysis-cache' else MAX_LIST if self.path == '/api/exports' else MAX_RACE + 16384 if self.path == '/api/races/import' else 8 * 1024 * 1024 if self.path == '/api/simulator/library' else 1024 * 1024 if self.path == '/api/preferences' or self.path.startswith('/api/simulator/') else 16384
                 if length < 1 or length > limit or self.headers.get('Transfer-Encoding'):
                     raise ValueError('Request body size is invalid.')
                 from reference_data import strict_json
                 body = strict_json(self.rfile.read(length))
                 if not isinstance(body, dict):
                     raise ValueError('JSON object required.')
-                if self.path == '/api/simulator/library':
+                if self.path == '/api/response-archive':
+                    self.send(200, service.archive.dispatch(body))
+                elif self.path.startswith('/api/advisor/'):
+                    self.send(200, service.advisor.dispatch(self.path[13:],body))
+                elif self.path == '/api/simulator/library':
                     self.send(200, service.sandbox.save(body))
                 elif self.path == '/api/simulator/from-race':
                     self.send(200, service.sandbox.from_race(body))
@@ -1525,6 +1624,7 @@ def main():
         service.storage_optimizer.close()
         service.updater.close()
         service.catalog.close()
+        service.advisor.close()
         service.sandbox.close()
         service.closed.set()
         service.library_watcher.join(timeout=1)

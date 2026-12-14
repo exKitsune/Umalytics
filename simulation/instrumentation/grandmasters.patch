@@ -1,0 +1,557 @@
+--- a/src/race_solver_builder.rs
++++ b/src/race_solver_builder.rs
+@@ -417,6 +417,8 @@
+                 ((alt.base_duration as f32) * 0.0001_f32) as f64
+             } else { alt.base_duration / 10000.0 }, duration_usage: alt.duration_usage,
+                           modifier, value_usage: ef.value_usage, additional_activate: ef.additional_activate, target: ef.target, target_value: ef.target_value,
++                          // Global DistanceDiffTopCoefAscArray, level-scaled independently of base.
++                          leader_bonus: if ef.value_usage == 19 { retail_skill_value(1000.0, multiplier) } else { 0.0 },
+                           target_is_debuff: crate::race_field::is_skill_demerit(ef.effect_type_raw, ef.modifier / 10000.0) }
+         })
+         .collect()
+@@ -810,7 +812,7 @@
+                         modifier: 0.0, // Read active stats when the effect activates.
+                         value_usage: 1,
+                         duration_usage: 1,
+-                        additional_activate: 0, target: 1, target_value: 0, target_is_debuff: false,
++                        additional_activate: 0, target: 1, target_value: 0, leader_bonus: 0.0, target_is_debuff: false,
+                     }],
+                 });
+         });
+@@ -842,7 +844,7 @@
+                         modifier: 0.0, // Read active stats when the effect activates.
+                         value_usage: 1,
+                         duration_usage: 1,
+-                        additional_activate: 0, target: 1, target_value: 0, target_is_debuff: false,
++                        additional_activate: 0, target: 1, target_value: 0, leader_bonus: 0.0, target_is_debuff: false,
+                     }],
+                 });
+             }
+@@ -909,6 +911,8 @@
+             }
+             skilldata.extend(built);
+         }
++        // Count learned rows once, before rolling activation or expanding details.
++        let others = self.skills.iter().filter(|(_, p, _)| *p == Perspective::Self_).count().saturating_sub(1).min(20);
+         // Usage 13 uses displayed raw stats, not adjusted stats or green buffs.
+         let raw_max = [horse_desc.speed, horse_desc.stamina, horse_desc.power, horse_desc.guts, horse_desc.wisdom]
+             .into_iter().fold(f64::NEG_INFINITY, f64::max);
+@@ -916,7 +920,9 @@
+             else if raw_max < 1000.0 { 1.0 } else if raw_max < 1100.0 { 1.100000023841858 } else { 1.2000000476837158 };
+         for sd in &mut skilldata {
+             for effect in &mut sd.effects {
+-                if effect.value_usage == 13 { effect.modifier *= coef; }
++                if effect.value_usage == 2 {
++                    effect.modifier = ((effect.modifier as f32) * (1.0f32 + others as f32 * 0.01f32)) as f64;
++                } else if effect.value_usage == 13 { effect.modifier *= coef; }
+                 else if matches!(effect.value_usage, 3..=7 | 10 | 12) {
+                     let (value, bounds): (f64, [f64; 4]) = match effect.value_usage {
+                         3..=7 => (self.race_context.team_stats.unwrap_or([horse.speed, horse.stamina, horse.power, horse.guts, horse.wisdom])[(effect.value_usage-3) as usize], [1200.0,1800.0,2600.0,3600.0]),
+--- a/src/race_solver.rs
++++ b/src/race_solver.rs
+@@ -262,7 +262,8 @@
+     pub additional_activate: i32,
+     pub target: i32,
+     pub target_value: i32,
+-    pub target_is_debuff: bool,
++    pub target_is_debuff: bool,
++    pub leader_bonus: f64,
+ }
+ 
+ impl SkillEffect {
+@@ -2518,6 +2519,9 @@
+                 modifier = crate::race_solver_builder::stamina_syoubu_calc_approximate_modifier(
+                     self.horse.raw_stamina, self.course.distance);
+             }
++            if ef.value_usage == 19 && leader_gap.is_some_and(|gap| gap >= 20.0 && gap < 9999.0) {
++                modifier = ((modifier as f32) + (ef.leader_bonus as f32)) as f64;
++            }
+             if ef.value_usage == 11 {
+                 let count = self.late_corner_overtakes;
+                 modifier *= if count < 2 { 1.0 } else if count < 3 { 1.100000023841858 } else if count < 4 { 1.2000000476837158 } else { 1.25 };
+@@ -3332,7 +3336,7 @@
+             field.solvers[2].borrow_mut().is_kakari = true;
+             let effect = SkillEffect { effect_type: SkillType::TargetSpeed, base_duration: 10.0,
+                 modifier: -0.2, value_usage: 8, duration_usage: 1, additional_activate: 0,
+-                target: 20, target_value: 1, target_is_debuff: true };
++                target: 20, target_value: 1, leader_bonus: 0.0, target_is_debuff: true };
+             let mut oracle = solver(100.0, 0.0);
+             oracle.field_index = Some(0);
+             oracle.rng = Rule30CARng::new(seed, 0);
+@@ -3515,7 +3519,7 @@
+                         delayed: vec![(SkillEffect {
+                             effect_type: SkillType::TargetSpeed, base_duration: 10., modifier: 0.2,
+                             value_usage: 1, duration_usage: 1, additional_activate: 2,
+-                            target: 1, target_value: 0, target_is_debuff: false,
++                            target: 1, target_value: 0, leader_bonus: 0.0, target_is_debuff: false,
+                         }, 0)], extend_on_overtake: false, extensions: 0, unapplied: 1,
+                     });
+                     s.unapplied_running_skills = 1;
+@@ -3554,7 +3558,7 @@
+         let effect = SkillEffect {
+             effect_type: SkillType::TargetSpeed, base_duration: 10.0, modifier: 0.2,
+             value_usage: 1, duration_usage: 1, additional_activate: 2,
+-            target: 1, target_value: 0, target_is_debuff: false,
++            target: 1, target_value: 0, leader_bonus: 0.0, target_is_debuff: false,
+         };
+         let timer = s.new_timer(-10.0);
+         s.running_skills.push(RunningSkill {
+@@ -3588,7 +3592,7 @@
+         let effect = SkillEffect {
+             effect_type: SkillType::TargetSpeed, base_duration: 3.0, modifier: 0.05,
+             value_usage: 1, duration_usage: 2, additional_activate: 0,
+-            target: 1, target_value: 0, target_is_debuff: false,
++            target: 1, target_value: 0, leader_bonus: 0.0, target_is_debuff: false,
+         };
+         // Captured 2200 m activation: widening the gap division produces
+         // 73758 units instead of the observed 73759 units.
+@@ -3612,7 +3616,7 @@
+             let effect = SkillEffect {
+                 effect_type: SkillType::TargetSpeed, base_duration: 0.01, modifier: 0.02675,
+                 value_usage: 1, duration_usage: 1, additional_activate: 3,
+-                target: 1, target_value: 0, target_is_debuff: false,
++                target: 1, target_value: 0, leader_bonus: 0.0, target_is_debuff: false,
+             };
+             // The receiver expired in PreUpdate, but the running detail has
+             // not taken its final turn in the ascending-id skill pass yet.
+--- a/src/race_solver_retail.rs
++++ b/src/race_solver_retail.rs
+@@ -152,7 +152,7 @@
+                         },
+                         base_duration: x.get_f64("duration").unwrap(),
+                         modifier: x.get_f64("modifier").unwrap(),
+-                        target_is_debuff: crate::race_field::is_skill_demerit(x.get_i64("type").unwrap() as i32, x.get_f64("modifier").unwrap()),
++                        leader_bonus: 0.0, target_is_debuff: crate::race_field::is_skill_demerit(x.get_i64("type").unwrap() as i32, x.get_f64("modifier").unwrap()),
+                         value_usage: x.get_i64("usage").unwrap_or(1) as i32,
+                         duration_usage: 1,
+                         additional_activate: 0,
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -18,6 +18,7 @@
+ mod binary_replay;
+ mod api;
+ mod seed_sampling;
++mod advisor_batch;
+ mod ffi;
+ pub use api::{PreparedRace, Simulation};
+ #[cfg(feature = "external-geometry")]
+@@ -240,6 +241,7 @@
+ }
+ 
+ struct RaceSpec {
++    checkout: bool,
+     trace_conserve_power: bool,
+     experimental_later_stamina_mechanics: bool,
+     seed: i64,
+@@ -310,9 +312,9 @@
+         };
+         let mood = h.get("mood").and_then(Value::as_f64).map(|n| n as i32).unwrap_or(0);
+         let gate_index = h.get("gateIndex").and_then(Value::as_f64).map(|n| n as i32).unwrap_or(i as i32);
+-        let skills_raw = opt_array(h, "skills");
++        let skills_raw = h.get("skills").and_then(Value::as_array).map_or(&[][..], |v| &v[..]);
+         let mut skills = Vec::with_capacity(skills_raw.len());
+-        for entry in &skills_raw {
++        for entry in skills_raw {
+             skills.push(skill_id_and_level(entry)?);
+         }
+         horses.push(HorseInputSpec {
+@@ -346,7 +348,7 @@
+         None => false,
+         Some(value) => value.as_bool().ok_or("traceConservePower must be a boolean")?,
+     };
+-    Ok(RaceSpec { trace_conserve_power, seed, player_horse_index, course_id, ground, weather, season, time, grade, is_dirt_grade, horses, wisdom_checks, experimental_grid, single_mode, experimental_later_stamina_mechanics })
++    Ok(RaceSpec { checkout: false, trace_conserve_power, seed, player_horse_index, course_id, ground, weather, season, time, grade, is_dirt_grade, horses, wisdom_checks, experimental_grid, single_mode, experimental_later_stamina_mechanics })
+ }
+ 
+ /// `_STRATEGY_IDS.get(spec["horses"][i]["strategy"], 2)` in Python: an
+@@ -578,6 +580,7 @@
+     let course = course_data::get_course(spec.course_id);
+     let dt=if retail_runtime {0.0666_f32 as f64} else {DT};
+ 
++    let activations = Rc::new(RefCell::new(Vec::new()));
+     let skill_events: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
+     let conserve_power_events: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
+     let kakari_start: Rc<RefCell<BTreeMap<usize, f64>>> = Rc::new(RefCell::new(BTreeMap::new()));
+@@ -616,6 +619,21 @@
+         for (skill_id, level, _is_unique) in &h.skills {
+             builder.add_skill(skill_id, *level);
+         }
++        if spec.checkout {
++            // No replay details in checkout mode. Keep the same skill
++            // construction, activation order, targets, and lottery stream.
++            let active = activations.clone();
++            let player = i == spec.player_horse_index;
++            builder.on_skill_activate = Some(Box::new(move |s, id, perspective| {
++                if perspective == race_solver::Perspective::Other { return; }
++                if id == "asitame" {
++                    let duration = s.conserve_release_duration();
++                    s.cp_clean.record_release(s.accumulatetime.get(), s.pos, duration, s.cp_acc, s.horse.raw_power);
++                } else if player {
++                    if let Ok(id) = id.parse::<i32>() { active.borrow_mut().push(json::num(id as f64)); }
++                }
++            }));
++        } else {
+         // skillId (as sent on the wire, e.g. "100011") -> whether the input
+         // spec flagged it isUnique. Consulted by the activate hook below;
+         // matches race_runner.py's per-horse `unique_ids` set.
+@@ -722,6 +740,7 @@
+             ]));
+         }));
+ 
++        }
+         let mut solver = match builder.build() {
+             Ok(mut v) => v.pop().unwrap(),
+             Err(error) => {
+@@ -861,7 +880,40 @@
+     let mut prev_pos = vec![0.0; n];
+     let mut ranks = Vec::with_capacity(n);
+ 
+-    while finished.iter().any(|f| f.is_none()) && t < MAX_RACE_SECONDS {
++    // The checkout worker always runs a full retail lineup. Only one
++    // runner needs stadium scores, and no replay/duel telemetry is emitted.
++    // Keep the exact field update, initial gate order and f32 finish clock.
++    let mut first_spurt = None;
++    if spec.checkout {
++        let player = spec.player_horse_index;
++        let peers: Vec<_> = (0..n).filter(|&j| j != player && score_styles[j] == score_styles[player]).collect();
++        let mut remaining = n;
++        while remaining != 0 && t < MAX_RACE_SECONDS {
++            let rank = field.order_of(player);
++            let leads = peers.iter().all(|&j| (rank, player) < (field.order_of(j), j));
++            for (cell, pos) in field.solvers.iter().zip(&mut prev_pos) { *pos = cell.borrow().pos; }
++            field.step_all(dt, &all_indices);
++            field.competition_starts.borrow_mut().clear();
++            let s = field.solvers[player].borrow();
++            rushing_scores[player].update(s.is_kakari, dt);
++            positioning_scores[player].update(s.retail.as_ref().unwrap().phase as i32, Some(leads));
++            if first_spurt.is_none() && s.last_spurt_calc_count > 0 {
++                first_spurt = Some(s.last_spurt_calc_result == 1);
++            }
++            let end = t as f32 + dt as f32;
++            for (i, cell) in field.solvers.iter().enumerate() {
++                let pos = cell.borrow().pos;
++                if pos > course.distance && finished[i].is_none() {
++                    remaining -= 1;
++                    finished_step[i] = Some(end as f64);
++                    finished[i] = Some(retail_physics::finish_time(end, dt as f32,
++                        prev_pos[i] as f32, pos as f32, course.distance as f32) as f64);
++                }
++            }
++            t = end as f64;
++        }
++    }
++    while !spec.checkout && finished.iter().any(|f| f.is_none()) && t < MAX_RACE_SECONDS {
+         active.clear();
+         active.extend((0..n).filter(|&i| finished[i].is_none()));
+         for &i in &active { prev_pos[i] = field.solvers[i].borrow().pos; }
+@@ -974,6 +1026,22 @@
+         order_index[horse_i] = rank;
+     }
+ 
++    if spec.checkout {
++        let i = spec.player_horse_index;
++        let s = field.solvers[i].borrow();
++        let ids = std::mem::take(&mut *activations.borrow_mut());
++        return Ok(json::obj(vec![
++            ("results", Value::Array(order_index.iter().map(|&rank| json::num(rank as f64)).collect())),
++            ("activated", Value::Array(ids)),
++            ("time", json::num(finished[i].unwrap())),
++            ("spurt", Value::Bool(first_spurt.unwrap_or(false))),
++            ("empty", Value::Bool(s.retail.as_ref().is_some_and(|r| r.hp_empty_on_race))),
++            ("start", json::num(retail.map_or(s.start_delay, |init| init.horses[i].start_delay as f64))),
++            ("phases", Value::Array(positioning_scores[i].phases.iter().map(|&p| json::num(p as f64)).collect())),
++            ("rush", json::num(s.temptation_count as f64)),
++            ("penalty", json::num(rushing_scores[i].count as f64)),
++        ]));
++    }
+     let mut results = Vec::with_capacity(n);
+     for i in 0..n {
+         let s = field.solvers[i].borrow();
+@@ -1406,6 +1474,7 @@
+     // Repeated setups reuse prepared races (see seed_sampling). The replay
+     // encoder thread keeps every request on the per-request path.
+     let mut setups = seed_sampling::SetupCache::default();
++    let mut advisor = advisor_batch::Pool::default();
+     let mut pool = seed_sampling::SeedPool::default();
+     loop {
+         line.clear();
+@@ -1425,6 +1494,9 @@
+         let prepared = replay_worker.is_none();
+         let written = match parsed {
+             Err(e) => write_reply(Err(e), binary_output, &mut response, &mut binary_packet, replay_worker.as_mut(), &mut out),
++            Ok((request, sampling)) if request.get("advisorRaces").is_some() =>
++                write_reply(advisor.evaluate(request, sampling.threads), binary_output, &mut response,
++                    &mut binary_packet, None, &mut out),
+             Ok((request, sampling)) => match sampling.seeds {
+                 Some(seeds) if prepared && sampling.threads > 1 && seeds.len() > 1 => {
+                     let first = seed_sampling::with_seed(&request, &seeds[0]);
+--- a/src/api.rs
++++ b/src/api.rs
+@@ -94,6 +94,21 @@
+             gate_perm, signature: input.get("dataSignature").cloned(), roster: None })
+     }
+ 
++    /// The paired control consumes identical trigger and Wit draws, but
++    /// omits the endpoint before building solvers (including start modifiers).
++    pub(super) fn checkout(mut self, seed: i64, omit: Option<&str>) -> Result<Value, String> {
++        self.spec.checkout = true;
++        self.signature = None;
++        if let Some(id) = omit {
++            let i = self.spec.player_horse_index;
++            let skills = &mut self.spec.horses[i].skills;
++            let slot = skills.iter().position(|row| row.0 == id).ok_or("Missing matched purchase")?;
++            skills.remove(slot);
++            self.initialization.as_mut().ok_or("Missing retail setup")?.omit_delay(i, id);
++        }
++        self.run_value(seed, false)
++    }
++
+     /// Run one independent seed with every mutable solver, RNG, timer and
+     /// activation observer rebuilt. The result owns its complete selected replay.
+     pub fn run(&mut self, seed: i64) -> Result<Simulation, String> {
+--- a/src/seed_sampling.rs
++++ b/src/seed_sampling.rs
+@@ -93,7 +93,7 @@
+         }
+     }
+ 
+-    fn prepare(&mut self, request: &Value) -> Option<PreparedRace> {
++    pub(super) fn prepare(&mut self, request: &Value) -> Option<PreparedRace> {
+         let raw = match request.get("skillData") {
+             Some(data) => data,
+             None => bundled_skills().ok()?,
+--- /dev/null
++++ b/src/advisor_batch.rs
+@@ -0,0 +1,70 @@
++use super::*;
++use std::sync::{Arc, mpsc};
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++// Job-local immutable catalog and independent full rosters. Entries are never
++// keyed by a caller-provided ID. The same threads keep their course caches.
++struct Batch {
++    entries: Vec<Value>,
++    catalog: Value,
++    next: AtomicUsize,
++}
++type Work = (Arc<Batch>, mpsc::Sender<(usize, Result<Value, String>)>);
++
++#[derive(Default)]
++pub(super) struct Pool(Vec<mpsc::Sender<Work>>);
++
++fn run(entry: &Value, data: &Value, setups: &mut seed_sampling::SetupCache) -> Result<Value, String> {
++    let mut request = entry.clone();
++    let Value::Object(map) = &mut request else { return Err("Bad checkout".into()) };
++    map.insert("skillData".into(), data.clone());
++    let n = request.get_array("horses")?.len();
++    if !matches!(n, 9 | 12) || request.get_i64("playerHorseIndex")? != 0 ||
++        request.get("experimentalRetailRuntime").and_then(Value::as_bool) != Some(true) {
++        return Err("Expected a complete retail lineup".into());
++    }
++    let seed = request.get_i64("seed")?;
++    let race = setups.prepare(&request).ok_or("Could not prepare checkout")?;
++    race.checkout(seed, request.get("omitPurchase").and_then(Value::as_str))
++}
++
++fn serve(jobs: mpsc::Receiver<Work>) {
++    let mut setups = seed_sampling::SetupCache::default();
++    for (batch, replies) in jobs {
++        loop {
++            let i = batch.next.fetch_add(1, Ordering::Relaxed);
++            let Some(entry) = batch.entries.get(i) else { break };
++            if replies.send((i, run(entry, &batch.catalog, &mut setups))).is_err() { break; }
++        }
++    }
++}
++
++impl Pool {
++    pub(super) fn evaluate(&mut self, request: Value, threads: usize) -> Result<Value, String> {
++        let Value::Object(mut map) = request else { return Err("Invalid batch".into()) };
++        let Some(Value::Array(entries)) = map.remove("advisorRaces") else { return Err("Invalid races".into()) };
++        let catalog = map.remove("skillData").ok_or("No catalog")?;
++        let n = entries.len();
++        if !(1..=384).contains(&n) || !(1..=32).contains(&threads) {
++            return Err("Invalid checkout batch size".into());
++        }
++        let batch = Arc::new(Batch { entries, catalog, next: AtomicUsize::new(0) });
++        let (tx, rx) = mpsc::channel();
++        while self.0.len() < threads.min(n) {
++            let (send, receive) = mpsc::channel();
++            std::thread::Builder::new().name("advisor".into()).spawn(move || serve(receive))
++                .map_err(|e| e.to_string())?;
++            self.0.push(send);
++        }
++        for worker in self.0.iter().take(threads.min(n)) {
++            worker.send((batch.clone(), tx.clone())).map_err(|_| "Advisor thread stopped")?;
++        }
++        drop(tx);
++        let mut ordered = vec![Value::Null; n];
++        for _ in 0..n {
++            let (index, result) = rx.recv().map_err(|_| "Lost checkout race")?;
++            ordered[index] = result?;
++        }
++        Ok(json::obj(vec![("advisorResults", Value::Array(ordered))]))
++    }
++}
+--- a/src/race_field_retail.rs
++++ b/src/race_field_retail.rs
+@@ -180,6 +180,7 @@
+ 
+ impl RaceField {
+     pub(super) fn step_all_retail(&self, dt: f32, indices: &[usize]) {
++        let tracing = crate::decision_trace::enabled();
+         let mut buffers = self.retail_tick.borrow_mut();
+         let TickBuffers { before: rows, roster, advanced, overlaps, flags, overlap_order, by_position, slot,
+             before_order, before_slot, passing } = &mut *buffers;
+@@ -207,7 +208,7 @@
+         let any_straight = rows.iter().any(|row| row.2);
+         for &i in indices {
+             let time = self.solvers[i].borrow().accumulatetime.get();
+-            let _trace = crate::decision_trace::runner(Some(i), time, "field-pass");
++            let _trace = tracing.then(|| crate::decision_trace::runner(Some(i), time, "field-pass"));
+             let mut s = self.solvers[i].borrow_mut();
+             s.collect_retail_duel_proximity(&rows, any_straight, dt);
+             let position = s.pos as f32;
+@@ -222,7 +223,7 @@
+         }
+         for &i in indices {
+             let time = self.solvers[i].borrow().accumulatetime.get();
+-            let _trace = crate::decision_trace::runner(Some(i), time, "field-pass");
++            let _trace = tracing.then(|| crate::decision_trace::runner(Some(i), time, "field-pass"));
+             self.solvers[i]
+                 .borrow_mut()
+                 .prepare_retail_tick(dt, Some(self), false);
+@@ -230,7 +231,7 @@
+         for priority in [1, 0] {
+             for &i in indices {
+             let time = self.solvers[i].borrow().accumulatetime.get();
+-            let _trace = crate::decision_trace::runner(Some(i), time, "field-pass");
++            let _trace = tracing.then(|| crate::decision_trace::runner(Some(i), time, "field-pass"));
+                 self.solvers[i]
+                     .borrow_mut()
+                     .process_skill_priority(Some(priority), Some(self));
+@@ -250,7 +251,7 @@
+         if sorted { resort_by_position(by_position, slot, rows); }
+         for &i in indices {
+             let time = self.solvers[i].borrow().accumulatetime.get();
+-            let _trace = crate::decision_trace::runner(Some(i), time, "field-pass");
++            let _trace = tracing.then(|| crate::decision_trace::runner(Some(i), time, "field-pass"));
+             let block = self.retail_block.unwrap();
+             let (front, side) = if sorted {
+                 blocking_sample_sorted(i, rows, by_position, slot, block)
+@@ -273,7 +274,7 @@
+         advanced.reserve(indices.len());
+         for &i in indices {
+             let time = self.solvers[i].borrow().accumulatetime.get();
+-            let _trace = crate::decision_trace::runner(Some(i), time, "field-pass");
++            let _trace = tracing.then(|| crate::decision_trace::runner(Some(i), time, "field-pass"));
+             let (elapsed, dirty) = {
+                 let mut s = self.solvers[i].borrow_mut();
+                 let elapsed = s.step_forward_retail_with_roster(dt, Some(self), Some(roster),
+--- a/src/retail_initialization.rs
++++ b/src/retail_initialization.rs
+@@ -418,6 +418,10 @@
+ }
+ 
+ impl PreparedInitialization {
++    pub(super) fn omit_delay(&mut self, index: usize, sid: &str) {
++        self.horses[index].delay_modifiers.retain(|(id, _)| id != sid);
++    }
++
+     pub(crate) fn new(horses: &[Value], course: &Value, skills: &Value, parameters: &Value) -> Result<Self, String> {
+         let styles = ["", "RunningOut", "Proceding", "Insertion", "Chasing"];
+         let mut prepared = Vec::with_capacity(horses.len());
+--- a/src/decision_trace.rs
++++ b/src/decision_trace.rs
+@@ -141,14 +141,20 @@
+     }
+ }
+ thread_local! {static TRACE:RefCell<Option<Trace>>=const{RefCell::new(None)};}
++// Sampling threads never trace. Keep their per-predicate check in
++// constant-initialized TLS, without borrowing or initializing Trace.
++thread_local! {static ACTIVE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
++#[inline(always)]
+ pub fn enabled() -> bool {
+-    TRACE.with(|s| s.borrow().is_some())
++    ACTIVE.get()
+ }
+ /// Legacy diagnostic entry point. Normal workers explicitly select compact mode.
+ pub fn begin(on: bool) {
+     begin_mode(on, true)
+ }
+ pub fn begin_mode(on: bool, diagnostic: bool) {
++    if !on && !enabled() { return; }
++    ACTIVE.set(on);
+     TRACE.with(|s| {
+         *s.borrow_mut() = on.then(|| Trace {
+             context: Context::default(),
+@@ -191,7 +197,13 @@
+         }
+     }
+ }
++#[inline(always)]
+ pub fn runner(horse: Option<usize>, time: f64, stage: &str) -> Scope {
++    if !enabled() { return Scope(None); }
++    trace_runner(horse, time, stage)
++}
++#[inline(never)]
++fn trace_runner(horse: Option<usize>, time: f64, stage: &str) -> Scope {
+     TRACE.with(|s| {
+         Scope(s.borrow_mut().as_mut().map(|t| {
+             let old = t.context;
+@@ -206,7 +218,13 @@
+         }))
+     })
+ }
++#[inline(always)]
+ pub fn skill(id: &str, detail: usize, stage: &str) -> Scope {
++    if !enabled() { return Scope(None); }
++    trace_skill(id, detail, stage)
++}
++#[inline(never)]
++fn trace_skill(id: &str, detail: usize, stage: &str) -> Scope {
+     TRACE.with(|s| {
+         Scope(s.borrow_mut().as_mut().map(|t| {
+             let old = t.context;
+@@ -241,7 +259,12 @@
+         ),
+     }
+ }
++#[inline(always)]
+ pub fn event(kind: &str, data: impl FnOnce() -> Value) {
++    if enabled() { record_event(kind, data); }
++}
++#[inline(never)]
++fn record_event(kind: &str, data: impl FnOnce() -> Value) {
+     // Specific rolls/windows remain; unused general RNG history is diagnostic-only.
+     if !TRACE.with(|s| {
+         s.borrow()
+@@ -257,14 +280,19 @@
+         }
+     });
+ }
++#[inline(always)]
+ pub fn gate(name: &str, passed: bool) -> bool {
++    if enabled() { record_gate(name, passed); }
++    passed
++}
++#[inline(never)]
++fn record_gate(name: &str, passed: bool) {
+     // Hot path: numeric context and boolean comparison, no JSON/string allocations.
+     TRACE.with(|s| {
+         if let Some(t) = s.borrow_mut().as_mut() {
+             t.record(name, Data::Gate(passed))
+         }
+     });
+-    passed
+ }
+ pub fn motion(values: &[f64]) {
+     TRACE.with(|s| {
+@@ -334,6 +362,7 @@
+     out
+ }
+ pub fn finish(perm: Option<&[usize]>) -> Option<Value> {
++    if !ACTIVE.replace(false) { return None; }
+     TRACE.with(|s| {
+         s.borrow_mut().take().map(|mut t| {
+             // Preparation may enter observation scopes without emitting events.

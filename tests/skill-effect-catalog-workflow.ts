@@ -27,7 +27,7 @@ for(const code of [2,3])assert.equal(report.durationUsages.find((e:any)=>e.code=
 assert.deepEqual(Object.values(report.unknownCodes),[[],[],[],[],[]]);
 assert.equal(report.fallbackCoverage.fallbackSkills,Object.keys(metadata.fallback.skills).filter(id=>!metadata.skills[id]).length);
 assert.equal(report.fallbackCoverage.effectiveSkills,new Set([...Object.keys(metadata.skills),...Object.keys(metadata.fallback.skills)]).size);
-assert.deepEqual(report.fallbackCoverage.effectTypes.filter((row:any)=>!row.known).map((row:any)=>row.code),[32,38,41,42,48,49,50]);
+assert.deepEqual(report.fallbackCoverage.effectTypes.filter((row:any)=>!row.known).map((row:any)=>row.code),[38,41,42,48,49,50]);
 assert.ok(report.fallbackCoverage.valueUsages.some((row:any)=>!row.known&&row.code===40));
 for(const [id,skill] of Object.entries(metadata.skills) as [string,any][])for(const [index,branch] of skill.branches.entries()){const row=report.branches.find((b:any)=>b.skillId===Number(id)&&b.branchIndex===(branch.branchIndex??index));assert.ok(row);assert.equal(row.effects.length,branch.effects.length);for(const [i,effect] of branch.effects.entries())assert.equal(row.effects[i].rawValue,effect.rawValue);}
 const future=join(folder,'future');await mkdir(future);metadata.skills[899999]={name:'Synthetic unknown skill',rarity:1,branches:[{branchIndex:0,rawDuration:10000,durationUsage:99,effects:[{type:999,valueUsage:99,levelUsage:99,rawValue:1234,targetType:99,additionalActivateType:99}]}]};

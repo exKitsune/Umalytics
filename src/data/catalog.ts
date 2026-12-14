@@ -1,11 +1,13 @@
+import additions from './grandmasters.json';
 import bundled from './career-fallback.json';
 import {installMasterCareer} from './installed-master';
 import aptitudeDefaults from '../sandbox/outfit-aptitudes.json';
 import {withNativeCourseProperties,type ReferenceData,type ReferenceMetadata,type CourseReference} from './reference';
 
 /** Presentation catalog can refresh without changing a recorded analysis snapshot. */
+Object.assign(bundled.skillOwners, additions.localCatalog.skillOwners);
 export const catalog=structuredClone(bundled);
-export const outfitAptitudes:Record<string,string[]>=structuredClone(aptitudeDefaults.cards);
+export const outfitAptitudes:Record<string,string[]>={...aptitudeDefaults.cards,...additions.localCatalog.aptitudes};
 export let catalogRevision=bundled.source.revision;
 let latest:ReferenceMetadata['fallback'];
 let installedIds=new Set<string>();

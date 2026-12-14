@@ -54,6 +54,39 @@ def prepare(source, *, development=False):
             shutil.copyfile(source / 'instrumentation.json', stage / 'instrumentation.json')
             if (source / 'NOTICE').is_file():
                 shutil.copyfile(source / 'NOTICE', stage / 'NOTICE')
+        lock = source_lock()
+        if lock.get('mechanicsPatchSha256'):
+            from simulator_source import source_digest
+            patch = (ROOT / 'simulation/instrumentation/grandmasters.patch').read_bytes()
+            if (source_digest(stage) != lock['sourceSha256']
+                    or hashlib.sha256(patch).hexdigest() != lock['mechanicsPatchSha256']):
+                raise ValueError('Simulator base or mechanics patch differs from reviewed source.')
+            subprocess.run(['git', 'apply', '--whitespace=error', '-'], cwd=stage, input=patch, check=True)
+            receipt = stage / 'instrumentation.json'
+            details = json.loads(receipt.read_bytes())
+            if lock.get('advisorPatchSha256'):
+                speed = (ROOT / 'simulation/instrumentation/advisor-speed.patch').read_bytes()
+                if (source_digest(stage) != lock['advisorBaseSha256']
+                        or hashlib.sha256(speed).hexdigest() != lock['advisorPatchSha256']):
+                    raise ValueError('Advisor patch or base differs from reviewed source.')
+                subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', '--whitespace=error', '-'], cwd=stage, input=speed, check=True)
+                shutil.copytree(ROOT / 'simulation/instrumentation/advisor', stage / 'src/advisor')
+                # Build glue is part of the authenticated src tree. Use the
+                # same cc dependency already locked for the retail allocator.
+                manifest = stage / 'Cargo.toml'
+                config = manifest.read_bytes().replace(
+                    b'[package]', b'[package]\nbuild = "src/advisor/build.rs"', 1)
+                manifest.write_bytes(config + b'\n[build-dependencies]\ncc = "1"\n')
+                cargo_lock = stage / 'Cargo.lock'
+                package = b'name = "race_engine_rs"\nversion = "0.1.0"\ndependencies = [\n'
+                locked = cargo_lock.read_bytes().replace(b'\r\n', b'\n')
+                if locked.count(package) != 1:
+                    raise ValueError('Expected a single pinned race engine package.')
+                cargo_lock.write_bytes(locked.replace(package, package + b' "cc",\n'))
+                details.update(advisorBaseSha256=lock['advisorBaseSha256'],
+                               advisorPatchSha256=lock['advisorPatchSha256'])
+            details.update(sourceSha256=source_digest(stage), mechanicsPatchSha256=lock['mechanicsPatchSha256'])
+            receipt.write_text(json.dumps(details), encoding='utf8')
         identity = validate_prepared_source(stage)
         if target.resolve() != ROOT.resolve() / '.cache/globalsim-traced' or target.is_symlink():
             raise ValueError('Unsafe simulator source cache path')

@@ -1,4 +1,14 @@
-import bundled from './career-reference.json';
+import original from './career-reference.json';
+import updates from './grandmasters.json';
+const bundled=structuredClone(original);
+for (const [key,rows] of Object.entries(updates.career)){
+  if(key in bundled)Object.assign(bundled[key as keyof typeof bundled] as object,rows);
+}
+export interface Evolution {card:number;rank:number;gold:number;groups:number[][]}
+const rules:Record<string,Evolution>={...updates.career.evolutions};
+export const evolutionFor=(id:number):Evolution|undefined=>rules[id];
+export const baseSkill=(id:number)=>rules[id]?.gold??id;
+export const fitsOutfit=(id:number,card:number|null)=>!rules[id]||card===null||rules[id].card===card;
 
 /** Shared live career maps; readers retaining a map keep seeing fresh entries. */
 export const installedCareer=structuredClone(bundled);
@@ -8,6 +18,8 @@ export function installMasterCareer(value:unknown):void {
   const valid=incoming?.schema===2&&!!incoming.source?.sha256;
   const revision=valid?incoming!.source.sha256:'';
   if(revision===installedMasterRevision)return;
+  for(const key of Object.keys(rules))delete rules[key];
+  Object.assign(rules,updates.career.evolutions,valid?(value as {evolutions?:Record<string,Evolution>}).evolutions:{});
   const data=structuredClone(bundled);
   if(valid)for(const key of Object.keys(data) as (keyof typeof bundled)[]){
     const extra=incoming![key];if(!extra)continue;

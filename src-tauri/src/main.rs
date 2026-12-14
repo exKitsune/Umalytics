@@ -351,6 +351,7 @@ fn main() {
                 let mut last_heartbeat = std::time::Instant::now();
                 let mut last_state = "";
                 let mut last_exit_blocked=initial_exit_blocked;
+                let mut advisor_career = String::new();
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(750));
                     ticks += 1;
@@ -398,6 +399,9 @@ fn main() {
                                 diagnostics::event(reason);
                                 handle.exit(0);
                                 break;
+                            }
+                            if tray_policy::new_shop(&status, &mut advisor_career) {
+                                show(&handle);
                             }
                             {
                                 let state = if status["proxy"]["collectionEnabled"] == false { "Collection paused" }

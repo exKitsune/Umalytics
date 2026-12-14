@@ -101,6 +101,7 @@ with tempfile.TemporaryDirectory(prefix='service-analysis-') as temporary:
         value = json.loads(gzip.decompress(service.payload('newest~0', saved['key'])))['value']
         assert len(value['race']['runners']) == 2 and value['runners']
         assert value['authorization']['plan']['engine']['engineId'] == bundle['engine_id']
+        assert service.request('newest~0',dict(body,cachedOnly=True))['key'] == saved['key']
         before = len(starts)
         for _ in range(12):
             assert service.request('newest~0', body)['key'] == saved['key']
@@ -111,7 +112,10 @@ with tempfile.TemporaryDirectory(prefix='service-analysis-') as temporary:
         assert service.request('newest~0', body)['phase'] == 'complete'
         assert len(starts) == before
         # Existing payloads cannot be replayed against changed race evidence.
+        cache.update({'action':'policy','policy':{'mode':'unlimited','value':1000,'background':False}})
         add('newest', 5)
+        assert service.request('newest~0',dict(body,cachedOnly=True)) == {'phase':'missing'}
+        assert not service.jobs and len(starts) == before, 'Hover started an analysis job.'
         try:
             service.payload('newest~0', saved['key'])
             raise AssertionError('Changed capture accepted a stale dashboard.')

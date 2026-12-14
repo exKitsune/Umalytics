@@ -21,6 +21,21 @@ def merge_metadata(base, extra, prefer_installed=False):
     return result
 
 
+def offline_projection():
+    import sys
+    root = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parents[1]))
+    data = json.loads((root / 'src/data/grandmasters.json').read_bytes())
+    base = json.loads((root / ('dist' if getattr(sys, 'frozen', False) else 'public') / 'data/metadata.json').read_bytes())
+    for key in ('raceInstances', 'raceInstanceConditions', 'racePrograms', 'skills', 'skillNames', 'characters', 'outfits'):
+        data[key] = {**base.get(key, {}), **data[key]}
+    data['installedGameRaceSource'] = {**data['source'], 'bundled': True}
+    career = json.loads((root / 'src/data/career-reference.json').read_bytes())
+    for key,rows in data['career'].items():
+        career.setdefault(key,{}).update(rows)
+    data['career'] = {**career, 'schema':2, 'source':data['source']}
+    return data
+
+
 def master_candidates():
     roots = []
     if os.environ.get('LOCALAPPDATA'):
@@ -44,7 +59,8 @@ class GameRaceData:
         self.candidates = candidates
         self.lock = threading.RLock()
         self.stamp = None
-        self.projection = {}
+        self.offline = offline_projection() if candidates is master_candidates else {}
+        self.projection = self.offline
         self.cache = None
 
     def read(self):
@@ -61,7 +77,7 @@ class GameRaceData:
                     continue
             if selected == self.stamp:
                 return self.projection
-            self.stamp, self.projection, self.cache = selected, {}, None
+            self.stamp, self.projection, self.cache = selected, self.offline, None
             if selected is None:
                 return self.projection
             path = selected[0]
@@ -181,6 +197,6 @@ class GameRaceData:
                 continue
             result[field] = value
             result.setdefault('provenance', {})[field] = {'source': 'upstream-recorded',
-                'reference': f"Installed Global master SHA-256 {extra['installedGameRaceSource']['sha256']}; "
+                'reference': f"{'Bundled' if extra['installedGameRaceSource'].get('bundled') else 'Installed'} Global master SHA-256 {extra['installedGameRaceSource']['sha256']}; "
                              f"race_instance.id={instance}" + (f'; single_mode_program.id={program}' if program else '')}
         return result or None

@@ -1,7 +1,7 @@
 import { api, type ImportReceipt, type Preferences } from './api';
 import { deleteSavedRace, raceLibraryEntry, legacySavedRaces, type LibraryEntry } from './library';
 import { toPortableRace } from './data/share';
-import { parseRaceJson } from './data/import';
+import { parseStoredRaces } from './data/import';
 import type { Race } from './data/types';
 import { FONT_SCALE_KEY, normalizeFontScale } from './typography';
 import { readRaceTags } from './library-filters';
@@ -28,7 +28,7 @@ export async function raceForExport(entry:LibraryEntry|undefined,recorded:Race):
   if(!entry?.remoteId)return recorded;
   const stored=await api<{data:unknown;sha256:string}>(`races/${encodeURIComponent(entry.remoteId)}`);
   if(entry.sha256&&stored.sha256!==entry.sha256)throw new Error('The saved race changed. Reopen it before exporting.');
-  const races=parseRaceJson(stored.data);
+  const races=parseStoredRaces(stored);
   if(races.length!==1)throw new Error('Select one saved race to export.');
   return races[0];
 }

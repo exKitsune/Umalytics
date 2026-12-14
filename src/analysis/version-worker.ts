@@ -36,10 +36,13 @@ self.onmessage=async(event:MessageEvent)=>{
       const races=parseRaceJson(stored.data);if(races.length!==1)throw new Error('Select one race.');
       const race=resolveAnalysisRace(races[0],reference);
       if(!race.frames.length||!race.runners.length||race.distance==null)throw new Error('Inference requires recorded samples, runners and a known distance.');
-      value=await prepareRace(race,reference,()=>new Promise(resolve=>setTimeout(resolve,0)));
+      value=await prepareRace(race,reference,message.headless===true?()=>Promise.resolve():()=>new Promise(resolve=>setTimeout(resolve,0)));
       value.authorization={cacheKey:auth.cacheKey,plan:auth.plan};
     }
     await authorize(); // Reject policy/artifact/evidence changes during calculation.
+    // The service owns a dedicated, cancellable process and persists only the
+    // dashboard codec. Avoid a second full replay serialization and compression.
+    if(message.headless===true){self.postMessage({type:'complete',value,reference});return;}
     const packed=await compressAnalysis(value);
     self.postMessage({type:'complete',value,reference,packed},{transfer:[packed.buffer as ArrayBuffer]});
   }catch(error){self.postMessage({type:'error',error:String(error)});}

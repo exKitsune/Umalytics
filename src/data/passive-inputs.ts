@@ -25,7 +25,10 @@ function scanUnresolvedPassives(runner: Runner, rows: SkillRow[], reference: Ref
       const branch = definition.branches[i], index = branch.branchIndex ?? i;
       if (branch.rawDuration >= 0 || row.conditionEvaluation?.branches.find(b => b.branchIndex === index)?.state === 'unmet') continue;
       const established = row.inferredBranches.includes(index) || row.activations.some(a => a.start === 0 && (a.effectBranch === index || a.effectBranch === null && definition.branches.length === 1));
-      if (!established) for (const effect of branch.effects) if ([1, 2, 3, 4, 5].includes(effect.type)) add(effect.type, definition.name);
+      if (!established) for (const effect of branch.effects) {
+        if (effect.type===32) for (const stat of [1,2,3,4,5]) add(stat,definition.name);
+        else if ([1,2,3,4,5].includes(effect.type)) add(effect.type,definition.name);
+      }
     }
   }
   return { unresolved, labels };

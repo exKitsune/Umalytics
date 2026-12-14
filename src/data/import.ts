@@ -1,3 +1,4 @@
+import grandmasters from './grandmasters.json';
 import {raceTimestamp} from './race-time';
 /* Key mappings informed by SSHZ.ORG replay reference (MIT). See THIRD_PARTY_LICENSE.txt. */
 import { decode } from '@msgpack/msgpack';
@@ -109,7 +110,7 @@ function captureFields(obj: RecordValue): Pick<Race, 'category' | 'capturedAt' |
 function importCategory(obj: RecordValue, endpoint?: unknown): RaceCategory | undefined {
   const explicit = category(obj.category ?? obj.race_category);
   if (explicit) return explicit;
-  const groups: Record<string, RaceCategory> = { single_mode: 'career', single_mode_free: 'career', single_mode_live: 'career',
+  const groups: Record<string, RaceCategory> = { single_mode: 'career', single_mode_free: 'career', single_mode_live: 'career', single_mode_venus: 'career',
     team_stadium: 'team-trials', team_race: 'team-trials', room_match: 'practice', practice: 'practice',
     practice_race: 'practice', champions: 'champions-meeting', champions_meeting: 'champions-meeting', heroes: 'league-of-heroes', league_of_heroes: 'league-of-heroes', LeagueOfHeroes: 'league-of-heroes' };
   const path = typeof endpoint === 'string' ? endpoint.split('?')[0].replace(/^\/\x75mamusume\//, '').replace(/^\//, '') : '';
@@ -199,10 +200,12 @@ function parseExport(obj: RecordValue, scenario: string, index: number): Race {
     const career = careerByIndex.get(runnerIndex);
     const result = binary.results[runnerIndex];
     const charaId = number(pick(meta, 'chara_id', 'charaId'));
+    const mobId = number(pick(meta,'mob_id','mobId'));
+    const mob = mobId && charaId===1 ? (grandmasters.mobNames as Record<string,string>)[mobId] : null;
     return {
       id: `runner-${runnerIndex + 1}`, index: runnerIndex,
       gate: number(pick(meta, 'frame_order', 'frameOrder')),
-      name: string(pick(meta, 'chara_name', 'charaName', 'name')) ?? (charaId === null ? `Runner ${runnerIndex + 1}` : `Character ${charaId}`),
+      name: string(pick(meta, 'chara_name', 'charaName', 'name')) ?? mob ?? (charaId === null ? `Runner ${runnerIndex + 1}` : `Character ${charaId}`),
       charaId, cardId: number(pick(meta, 'card_id', 'cardId')),
       trainer: string(pick(meta, 'trainer_name', 'trainerName', 'user_name', 'userName')),
       trainerId: trainerIdentity(pick(meta, 'viewer_id', 'viewerId')),
@@ -442,6 +445,23 @@ function ensureImportBudget(races: Race[]) {
   if (sampleCount > MAX_SAMPLES) throw new Error('Combined races exceed the 1,000,000 sample import limit. Export a shorter interval.');
 }
 
+/** The desktop library may identify a career program using a retained response and the installed master. */
+type StoredCourse = {category?: string; raceInstanceId?: number; courseId?: number | null; distance?: number | null};
+export function withStoredCourse(race: Race, stored: StoredCourse): Race {
+  if (stored.category !== 'career' || (race.category !== 'other' && race.category !== 'career')) return race;
+  const category = 'career' as const;
+  if (race.courseId != null || !stored.raceInstanceId || !stored.courseId)
+    return race.category === category ? race : {...race, category};
+  return {...race, category, courseId: stored.courseId,
+    courseIdentity: {source: 'race-instance', raceInstanceId: stored.raceInstanceId},
+    ...(race.distance == null && stored.distance ? {distance: stored.distance, distanceEvidence: 'course-reference'} : {})};
+}
+
+export function parseStoredRaces(stored: StoredCourse & {data: unknown}): Race[] {
+  const races = parseRaceJson(stored.data);
+  return races.length === 1 ? [withStoredCourse(races[0], stored)] : races;
+}
+
 /** Find offline races in known response/trace containers. Request/auth branches are never walked. */
 export function parseRaceJson(input: unknown): Race[] {
   const root = record(input);
@@ -512,7 +532,7 @@ export function parseRaceJson(input: unknown): Race[] {
     }
     // Known envelopes often nest under data/room_info; race_scenario_info may itself be an object.
     // No proprietary byte layout is inferred from the name of an unknown field.
-    for (const key of ['data', 'room_info', 'race_start_info', 'race_scenario_info', 'races', 'race_result', 'race_result_info', 'race_results', 'race_data', 'race_result_array', 'race_history_info_array']) {
+    for (const key of ['data', 'room_info', 'race_start_info', 'venus_data_set', 'race_scenario_info', 'races', 'race_result', 'race_result_info', 'race_results', 'race_data', 'race_result_array', 'race_history_info_array']) {
       const nested = obj[key];
       const duplicateWrapper = hasScenario && ['room_info', 'race_start_info', 'race_scenario_info'].includes(key) && pick(record(nested), 'race_scenario', 'raceScenario') === scenario;
       if (nested !== null && typeof nested === 'object') walk(nested, depth + 1, !hasScenario && (key === 'data' || key === 'race_scenario_info') && !Array.isArray(nested) ? context : { category: context.category }, duplicateWrapper);

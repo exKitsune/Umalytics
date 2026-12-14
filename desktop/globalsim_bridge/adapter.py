@@ -28,7 +28,7 @@ from .reference_snapshot import freeze
 
 from .profiles import CURRENT_PROFILE, upstream_commit
 
-ADAPTER_VERSION = "umalytics-globalsim-initial-v3"
+ADAPTER_VERSION = "umalytics-globalsim-initial-v4"
 GLOBALSIM_COMMIT = upstream_commit(CURRENT_PROFILE)
 # The public master projections are byte-identical at the newer collector
 # commit. Keep the original data audit identity separate from collector code.
@@ -193,10 +193,10 @@ class ReferenceData:
     def with_skill_catalog(self, catalog: dict | None) -> "ReferenceData":
         if catalog is None:
             return self
-        from .skill_catalog import Compiler, CONTRACT
+        from .skill_catalog import Compiler, CONTRACT, GRANDMASTERS_SOURCES
         if catalog.get('contract') != CONTRACT or catalog.get('baseData') != self.fingerprint:
             raise ReferenceDataError('Skill catalog does not match this engine data')
-        additions, presentation, rejected = Compiler(self.skill_data).additions(catalog['rows'], self.skill_data)
+        additions, presentation, rejected = Compiler(self.skill_data, catalog.get('mechanicsSource') in GRANDMASTERS_SOURCES).additions(catalog['rows'], self.skill_data)
         if rejected or additions != catalog['definitions'] or presentation != catalog['presentation']:
             raise ReferenceDataError('Saved skill catalog failed validation')
         sources = {**self.source_files, 'integration/automatic-skills': {'sha256': _hash(canonical(catalog)),
@@ -472,8 +472,11 @@ def prepare_capture(capture: dict, references: ReferenceData,
         category = raw.get("race_category")
         if category is None:
             raise InputError("Captured race category is required", "needs_input", ("race_category",))
-        if category not in SUPPORTED_CATEGORIES:
-            message = "Career race simulation is not enabled by this integration profile" if category == 'career' else f"Race category '{category}' is unsupported by this integration profile"
+        career = category == 'career'
+        if category not in SUPPORTED_CATEGORIES and not (
+                career and references.profile == "v77" and type(raw.get("race_program_id")) is int
+                and raw["race_program_id"] > 0):
+            message = "Career simulation requires a recorded program and a compatible engine" if category == 'career' else f"Race category '{category}' is unsupported by this integration profile"
             raise InputError(message, "unsupported")
         metadata = raw.get("metadata", {})
         if not isinstance(metadata, dict) or not isinstance(metadata.get("umaTrace", {}), dict):
@@ -587,7 +590,7 @@ def prepare_capture(capture: dict, references: ReferenceData,
             "groundCondition": _enum(raw.get("ground_condition"), "ground_condition", GROUND),
             "season": _enum(raw.get("season"), "season", SEASON),
             "grade": GRADE[resolved["grade"]], "time": TIME[resolved["time"]],
-            "singleMode": False, "wisdomChecks": True, "playerHorseIndex": 0,
+            "singleMode": career, "wisdomChecks": True, "playerHorseIndex": 0,
             "experimentalRetailStartup": False, "experimentalLaterStaminaMechanics": False,
             "horses": horses, "skillData": deepcopy(references.skill_data)})
         audit.update({"status": "ready", "strictInitialInputComplete": True,
