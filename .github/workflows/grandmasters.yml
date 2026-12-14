@@ -19,6 +19,8 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: python tests/room-course-workflow.py
       - run: python tests/game-race-data-workflow.py
+      - name: Install Advisor report test dependency
+        run: python -m pip install --only-binary=:all: numpy==2.5.5
       - run: python -m unittest discover -s tests/globalsim -p "test_advisor*.py"
       - run: node --import tsx tests/grandmasters-workflow.ts
       - run: node --import tsx tests/build-aptitudes-workflow.ts
