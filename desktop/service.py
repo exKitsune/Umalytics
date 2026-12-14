@@ -39,6 +39,15 @@ COLLECTOR_HEARTBEAT_TIMEOUT = 5
 COLLECTOR_START_TIMEOUT = 30
 
 
+def reserved_race_name(name):
+    if os.name != 'nt':
+        return False
+    # Python 3.13 added isreserved. Python 3.15 removed Path.is_reserved.
+    if hasattr(os.path, 'isreserved'):
+        return os.path.isreserved(name)
+    return Path(name).is_reserved()
+
+
 class LocalServer(ThreadingHTTPServer):
     allow_reuse_address = False
     daemon_threads = True
@@ -967,7 +976,7 @@ class Service:
             # A click or lease check needs only its own capture. Keep the
             # containment and symlink checks used by the full library scan.
             paths = []
-            if not any(c in wanted_file for c in '/\\:\x00') and not Path(wanted_file).is_reserved():
+            if not any(c in wanted_file for c in '/\\:\x00') and not reserved_race_name(wanted_file):
                 candidate = self.inbox / (wanted_file+'.json')
                 if candidate.is_file() and not candidate.is_symlink():
                     paths = [candidate]

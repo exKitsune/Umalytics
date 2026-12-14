@@ -250,6 +250,11 @@ def workflows(temporary):
                 'runners': [{'id': 'runner-1', 'name': 'Fixture'}], 'frames': [], 'events': [], 'warnings': []}
         code, receipt = instance.request('/api/races/import', {'id': race_id, 'race': race})
         assert code == 200 and receipt['id'] == race_id and len(receipt['sha256']) == 64, receipt
+        assert instance.service.races(wanted=race_id, summary=True)['races'] == [receipt]
+        if os.name == 'nt':
+            for name in ('CON', 'nul.txt', 'COM1'):
+                assert desktop.reserved_race_name(name)
+                assert not instance.service.races(wanted=name, summary=True)['races']
         saved = data / 'races' / (race_id + '.json')
         timestamp = saved.stat().st_mtime_ns
         assert instance.request('/api/races/import', {'id': race_id, 'race': race}) == (200, receipt)
