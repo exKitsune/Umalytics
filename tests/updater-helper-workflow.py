@@ -278,7 +278,8 @@ def main(harness, cross_drive_root=None, startup_only=False):
                 print(json.dumps({'olderHelperStartup': 'passed'}))
                 return
 
-        def scenario(name, payload=None, alter=None, expected=True, recovery=False, appdata=False, install_root=None):
+        def scenario(name, payload=None, alter=None, expected=True, recovery=False, appdata=False, install_root=None,
+                     target_version='0.2.1'):
             nonlocal cases
             print('Updater workflow: ' + name, file=sys.stderr, flush=True)
             install = (install_root or root) / name
@@ -314,7 +315,7 @@ def main(harness, cross_drive_root=None, startup_only=False):
                    '_PYI_APPLICATION_HOME_DIR': str(install / 'deleted-old-extraction'),
                    '_PYI_PARENT_PROCESS_LEVEL': '1'}
             old_bytes = original + MARKER + b'{"version":"0.2.0"}\n'
-            new_payload = {'version': '0.2.1', **(payload or {})}
+            new_payload = {'version': target_version, **(payload or {})}
             new_bytes = original + MARKER + json.dumps(new_payload).encode() + b'\n'
             exe = install / 'Umalytics.exe'
             exe.write_bytes(old_bytes)
@@ -322,20 +323,20 @@ def main(harness, cross_drive_root=None, startup_only=False):
             helper.write_bytes(old_bytes)
             staged = update / 'Umalytics.exe'
             staged.write_bytes(new_bytes)
-            manifest = {'schemaVersion': 1, 'version': '0.2.1', 'buildNumber': 1, 'commit': '1' * 40,
+            manifest = {'schemaVersion': 1, 'version': target_version, 'buildNumber': 1, 'commit': '1' * 40,
                         'filename': 'Umalytics.exe', 'bytes': len(new_bytes), 'sha256': sha(new_bytes),
-                        'dataSha256': sha(b'synthetic-reference:0.2.1'),
-                        'releaseUrl': 'https://github.com/exKitsune/Umalytics/releases/tag/v0.2.1'}
+                        'dataSha256': sha(('synthetic-reference:' + target_version).encode()),
+                        'releaseUrl': f'https://github.com/exKitsune/Umalytics/releases/tag/v{target_version}'}
             tx = {'schemaVersion': 1, 'installationDir': str(install), 'executablePath': str(exe),
                   'dataDirectory': str(data), 'stagedExecutable': str(staged),
                   'manifestPath': str(update / 'release-manifest.json'),
                   'signaturePath': str(update / 'release-manifest.sig'), 'previousVersion': '0.2.0',
-                  'version': '0.2.1', 'expectedOldExeSha256': sha(old_bytes), 'token': TOKEN}
+                  'version': target_version, 'expectedOldExeSha256': sha(old_bytes), 'token': TOKEN}
             hot = name.startswith('hot-')
             if hot:
                 collector_hash = sha(b'synthetic-collector:0.2.0')
                 for path, number in ((exe, 0), (helper, 0), (staged, 1)):
-                    append_components(path, collector_hash, {'version': f'0.2.{number}', 'buildNumber': number})
+                    append_components(path, collector_hash, {'version': target_version if number else '0.2.0', 'buildNumber': number})
                 old_bytes, new_bytes = exe.read_bytes(), staged.read_bytes()
                 tx['expectedOldExeSha256'] = sha(old_bytes)
                 manifest.update(bytes=len(new_bytes), sha256=sha(new_bytes), dataSha256=sha(b'synthetic-reference:0.2.0'))
@@ -382,7 +383,7 @@ def main(harness, cross_drive_root=None, startup_only=False):
                 helper_process = subprocess.Popen([str(helper), '--apply-update', str(transaction), public, str(port)],
                                                   env=env, creationflags=FLAGS, stdout=output, stderr=output)
                 if name == 'locked-completed-backup':
-                    wait_health(port, '0.2.1')
+                    wait_health(port, target_version)
                     # Allow reads, but deny deletion of the old collector while
                     # the real helper commits the healthy replacement.
                     import ctypes
@@ -395,7 +396,7 @@ def main(harness, cross_drive_root=None, startup_only=False):
                                                         0x80000000, 3, None, 3, 0x80, None)
                     assert cleanup_handle != ctypes.c_void_p(-1).value, ctypes.get_last_error()
                 if recovery:
-                    wait_health(port, '0.2.1')
+                    wait_health(port, target_version)
                     assert (update / 'backup/journal.json').exists()
                     helper_process.kill()
                     helper_process.wait(timeout=5)
@@ -420,7 +421,7 @@ def main(harness, cross_drive_root=None, startup_only=False):
                     assert (install / 'drained-before-swap').is_file(), 'Update began replacing files during shutdown'
                 if expected or recovery:
                     assert not prompt.exists(), 'Verified completion left the collector prompt behind'
-                expected_version = '0.2.0' if recovery or not expected else '0.2.1'
+                expected_version = '0.2.0' if recovery or not expected else target_version
                 health = wait_health(port, expected_version)
                 assert sha(exe.read_bytes()) == sha(old_bytes if recovery or not expected else new_bytes)
                 for relative, raw in protected.items():
@@ -527,7 +528,10 @@ def main(harness, cross_drive_root=None, startup_only=False):
 
         scenario('slow-collector-shutdown')
         scenario('success')
-        scenario('hot-active-game')
+        scenario('minor-version-transition', target_version='0.3.0')
+        scenario('same-version', target_version='0.2.0', expected=False)
+        scenario('lower-version', target_version='0.1.99', expected=False)
+        scenario('hot-active-game', target_version='1.0.0')
         scenario('hot-desktop-exited-rollback', {'desktopExit': True}, expected=False)
         scenario('static-ready-wait', {'staticDelay': 1.5})
         scenario('desktop-ready-wait', {'desktopDelay': 1.5})

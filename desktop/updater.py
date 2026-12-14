@@ -24,9 +24,9 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 try:
-    from .app_components import read_components
+    from .app_components import read_components, release_version
 except ImportError:
-    from app_components import read_components
+    from app_components import read_components, release_version
 
 REPOSITORY = 'https://github.com/exKitsune/Umalytics'
 LATEST = REPOSITORY + '/releases/latest/download/'
@@ -143,12 +143,12 @@ def verify_manifest(raw, signature, public_key):
     build = manifest['buildNumber']
     if (manifest['schemaVersion'] != 1 or type(manifest['schemaVersion']) is not int
             or type(build) is not int or not 1 <= build <= 2147483647
-            or manifest['version'] != f'0.2.{build}'
+            or release_version(manifest['version']) is None
             or manifest['filename'] != 'Umalytics.exe'
             or type(manifest['bytes']) is not int or not 1 <= manifest['bytes'] <= MAX_EXECUTABLE
             or not isinstance(manifest['commit'], str) or not re.fullmatch('[0-9a-f]{40}', manifest['commit'])
             or any(not isinstance(manifest[key], str) or not HEX.fullmatch(manifest[key]) for key in ('sha256', 'dataSha256'))
-            or manifest['releaseUrl'] != f"{REPOSITORY}/releases/tag/v0.2.{build}"):
+            or manifest['releaseUrl'] != f"{REPOSITORY}/releases/tag/v{manifest['version']}"):
         raise ValueError('Release metadata fields are invalid.')
     return manifest
 
@@ -193,7 +193,8 @@ class UpdateController:
         info = json.loads((metadata / 'build-info.json').read_text(encoding='utf-8'))
         self.build = info['buildNumber']
         self.version = info['version']
-        if type(self.build) is not int or self.build < 0 or self.version != f'0.2.{self.build}':
+        if (type(self.build) is not int or not 0 <= self.build <= 2147483647
+                or release_version(self.version) is None):
             raise ValueError('Bundled application version is invalid.')
         self.public_key = bytes.fromhex((metadata / 'update-public-key.txt').read_text(encoding='ascii').strip())
         if len(self.public_key) != 32:
@@ -211,10 +212,14 @@ class UpdateController:
         self.closed.set()
         self.wake.set()
 
+    def _newer_release(self):
+        # Both versions are validated when read. CI build numbers identify artifacts.
+        return self.manifest is not None and release_version(self.manifest['version']) > release_version(self.version)
+
     def status(self):
         with self.lock:
             self.refresh_app_identity()
-            available = self.manifest if self.manifest and self.manifest['buildNumber'] > self.build else None
+            available = self.manifest if self._newer_release() else None
             return {'phase': self.phase, 'currentVersion': self.version,
                     'availableVersion': available['version'] if available else None,
                     'checkedAt': utc(self.checked) if self.checked else None,
@@ -235,7 +240,8 @@ class UpdateController:
             parts = read_components(self.desktop_exe)
             if parts:
                 self.version, self.build = parts['appVersion'], parts['buildNumber']
-                if self.phase == 'restarting' and self.manifest and self.build == self.manifest['buildNumber']:
+                if (self.phase == 'restarting' and self.manifest and self.build == self.manifest['buildNumber']
+                        and self.version == self.manifest['version']):
                     self.phase = 'idle'
             self.identity_stamp = stamp
         except OSError:
@@ -380,12 +386,12 @@ class UpdateController:
         with self.lock:
             self.checked = time.time()
             self.next_check = self.checked + INTERVAL
-            self.phase = 'available' if self.manifest['buildNumber'] > self.build else 'idle'
+            self.phase = 'available' if self._newer_release() else 'idle'
 
     def _run(self, install):
         try:
             self._check()
-            if install and self.manifest['buildNumber'] > self.build and not self.closed.is_set():
+            if install and self._newer_release() and not self.closed.is_set():
                 self._download()
         except Exception as error:
             with self.lock:
@@ -511,7 +517,8 @@ class UpdateController:
             with self.lock:
                 if self.phase == 'error':
                     return
-                if self.app_only and self.phase == 'idle' and self.build == manifest['buildNumber']:
+                if (self.app_only and self.phase == 'idle' and self.build == manifest['buildNumber']
+                        and self.version == manifest['version']):
                     return
                 acknowledged = self.phase == 'restarting'
             if process.poll() is not None or (not acknowledged and time.monotonic() - self.helper_started > 60):

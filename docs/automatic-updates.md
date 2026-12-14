@@ -127,7 +127,7 @@ Schema version 1 contains exactly these fields:
 | Field | Value |
 | --- | --- |
 | `schemaVersion` | `1` |
-| `version` | `0.2.<buildNumber>` |
+| `version` | Stable `major.minor.patch` version, e.g. `0.3.0` |
 | `buildNumber` | Positive monotonically increasing workflow run number |
 | `commit` | Full 40-character lowercase Git commit hash |
 | `filename` | `Umalytics.exe` |
@@ -135,6 +135,15 @@ Schema version 1 contains exactly these fields:
 | `sha256` | Executable SHA-256 in lowercase hexadecimal |
 | `dataSha256` | SHA-256 of bundled `public/data/update-manifest.json` |
 | `releaseUrl` | Official repository release tag URL for this version |
+
+The transition release still publishes under `0.2.x`. Install it before moving to
+`0.3.0`. Earlier clients only recognize `0.2.<buildNumber>`. If you miss the
+transition, download the new executable directly from the official release.
+
+The collector and native updater compare all three numeric version components
+in order. For example, `0.3.0` follows `0.2.101` and `0.10.0` follows `0.9.9`.
+A higher build number alone cannot trigger an update. Each component must be a
+canonical unsigned 32-bit decimal number. The signed tag URL must match the version.
 
 The client requests metadata from the official repository's
 `releases/latest/download/` endpoint. It uses conditional requests after a

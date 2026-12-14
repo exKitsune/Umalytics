@@ -7,7 +7,7 @@ import tempfile
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'desktop'))
-from app_components import append_components, read_components
+from app_components import append_components, read_components, release_version
 from frontend import DesktopFrontend
 from updater import UpdateController, staging_lock
 
@@ -35,6 +35,15 @@ with tempfile.TemporaryDirectory(prefix='umalytics-components-') as directory:
     controller.collector_sha256 = None
     controller.status()
     assert controller.version == '0.2.1'
+    for invalid in ('0.3', '0.3.00', 'v0.3.0', '0.3.0.1', '0.3.0-beta', '0.+3.0', '4294967296.0.0', None):
+        assert release_version(invalid) is None
+    for version in ('0.1.999', '0.2.0', '0.2.1'):
+        controller.manifest = {'buildNumber': 300, 'version': version, 'bytes': 1}
+        assert controller.status()['availableVersion'] is None
+    for version in ('0.2.10', '0.3.0', '1.0.0'):
+        controller.manifest = {'buildNumber': 1, 'version': version, 'bytes': 1}
+        assert controller.status()['availableVersion'] == version
+    controller.manifest = None
     runtime.write_bytes(b'tampered collector')
     assert not controller.can_keep_collector(new)
     runtime.write_bytes(b'unchanged collector')

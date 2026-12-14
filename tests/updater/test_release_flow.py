@@ -39,10 +39,12 @@ class Releases(BaseHTTPRequestHandler):
 
     def do_GET(self):
         state['requests'].append(self.path)
-        manifest = {'schemaVersion': 1, 'version': '0.2.7', 'buildNumber': 7, 'commit': 'a' * 40,
+        manifest = {'schemaVersion': 1, 'version': '0.3.0', 'buildNumber': 7, 'commit': 'a' * 40,
                     'filename': 'Umalytics.exe', 'bytes': len(PAYLOAD),
                     'sha256': hashlib.sha256(PAYLOAD).hexdigest(), 'dataSha256': 'b' * 64,
-                    'releaseUrl': REPOSITORY + '/releases/tag/v0.2.7'}
+                    'releaseUrl': REPOSITORY + '/releases/tag/v0.3.0'}
+        if state['mode'] == 'wrong-tag':
+            manifest['releaseUrl'] = REPOSITORY + '/releases/tag/v0.2.7'
         if state['mode'] == 'arbitrary-url':
             manifest['url'] = 'https://attacker.invalid/payload.exe'
         raw = json.dumps(manifest, separators=(',', ':')).encode()
@@ -59,7 +61,7 @@ class Releases(BaseHTTPRequestHandler):
             if state['mode'] == 'bad-signature':
                 content = base64.b64encode(bytes(64))
             etag = None
-        elif self.path == '/exKitsune/Umalytics/releases/download/v0.2.7/Umalytics.exe':
+        elif self.path == '/exKitsune/Umalytics/releases/download/v0.3.0/Umalytics.exe':
             content, etag = PAYLOAD, None
             if state['mode'] == 'bad-hash':
                 content = b'X' * len(PAYLOAD)
@@ -213,7 +215,7 @@ def main():
         data = folder / 'Umalytics-data'
         resources = folder / 'resources/desktop'
         resources.mkdir(parents=True)
-        (resources / 'build-info.json').write_text(json.dumps({'version': '0.2.0', 'buildNumber': 0}))
+        (resources / 'build-info.json').write_text(json.dumps({'version': '0.2.101', 'buildNumber': 101}))
         (resources / 'update-public-key.txt').write_text(PUBLIC.hex())
         active = [True]
         launches = []
@@ -246,7 +248,7 @@ def main():
                                           opener=FixtureTransport(f'http://127.0.0.1:{releases.server_port}'), launch=launch)
             threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .05}, daemon=True).start()
             status, health = api(url, '/api/health')
-            assert status == 200 and health['version'] == '0.2.0'
+            assert status == 200 and health['version'] == '0.2.101'
             token = health['csrfToken']
             assert api(url, '/api/update/install', {}, origin='https://attacker.invalid')[0] == 403
             assert api(url, '/api/update/check', {})[0] == 403
@@ -259,7 +261,7 @@ def main():
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(raw)
 
-            for mode in ('bad-signature', 'arbitrary-url', 'bad-redirect', 'bad-hash', 'interrupted'):
+            for mode in ('bad-signature', 'wrong-tag', 'arbitrary-url', 'bad-redirect', 'bad-hash', 'interrupted'):
                 state['mode'], state['generation'] = mode, state['generation'] + 1
                 assert api(url, '/api/update/install', {}, token)[0] == 200
                 failed = wait_status(url, 'error')
@@ -272,8 +274,8 @@ def main():
             state['mode'], state['generation'] = 'valid', state['generation'] + 1
             app.updater.start()
             available = wait_status(url, 'available')
-            assert available['availableVersion'] == '0.2.7' and available['canInstall']
-            assert available['currentVersion'] == '0.2.0' and available['checkedAt']
+            assert available['availableVersion'] == '0.3.0' and available['canInstall']
+            assert available['currentVersion'] == '0.2.101' and available['checkedAt']
             assert api(url, '/api/update/check', {}, token)[0] == 200
             wait_status(url, 'available')
             assert state['conditional'] >= 1
@@ -341,7 +343,7 @@ def main():
             release_helper.touch()
             for child in children:
                 child.wait(timeout=5)
-            assert json.loads(report.read_text()) == {'verified': True, 'version': '0.2.7', 'nativeHandoff': True}
+            assert json.loads(report.read_text()) == {'verified': True, 'version': '0.3.0', 'nativeHandoff': True}
             transaction = json.loads((data / 'cache/update/transaction.json').read_text())
             assert Path(transaction['installationDir']) == folder
             assert Path(transaction['dataDirectory']) == data

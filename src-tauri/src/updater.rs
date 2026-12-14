@@ -23,7 +23,8 @@ fn components(path:&Path)->Option<Value>{
     file.seek(SeekFrom::End(-20-size as i64)).ok()?;let mut raw=vec![0;size];file.read_exact(&mut raw).ok()?;
     let value:Value=serde_json::from_slice(&raw).ok()?;
     if !exact_keys(&value,&["schemaVersion","collectorSha256","appVersion","buildNumber"])||value["schemaVersion"]!=1
-        ||!is_hex(value["collectorSha256"].as_str()?,64)||build(value["appVersion"].as_str()?)!=value["buildNumber"].as_u64(){return None;}Some(value)
+        ||!is_hex(value["collectorSha256"].as_str()?,64)||release_version(value["appVersion"].as_str()?).is_none()
+        ||value["buildNumber"].as_u64()?>2147483647{return None;}Some(value)
 }
 
 fn bad<T>(message:&str)->Result<T,String>{Err(message.to_owned())}
@@ -68,7 +69,32 @@ fn expected_path(value:&Value,key:&str,expected:&Path)->Result<PathBuf,String>{
     let saved=PathBuf::from(field(value,key)?);regular_path(&saved)?;
     if !path_equal(&saved,expected){return bad("Update transaction points outside its approved location.");}Ok(saved)
 }
-fn build(version:&str)->Option<u64>{let suffix=version.strip_prefix("0.2.")?;let number=suffix.parse::<u64>().ok()?;if version==format!("0.2.{number}"){Some(number)}else{None}}
+// Stable releases use three canonical decimal components, just like the collector.
+fn release_version(version: &str) -> Option<[u32; 3]> {
+    let mut parts = version.split('.');
+    let mut numbers = [0; 3];
+    for number in &mut numbers {
+        let text = parts.next()?;
+        *number = text.parse().ok()?;
+        if number.to_string() != text {
+            return None;
+        }
+    }
+    parts.next().is_none().then_some(numbers)
+}
+
+#[test]
+fn compares_stable_versions_numerically() {
+    let mut previous = [0, 0, 0];
+    for text in ["0.2.9", "0.2.101", "0.3.0", "0.3.1", "0.10.0", "1.0.0"] {
+        let next = release_version(text).unwrap();
+        assert!(next > previous);
+        previous = next;
+    }
+    for invalid in ["0.3", "0.3.00", "v0.3.0", "0.3.0.1", "0.3.0-beta", "0.+3.0", "4294967296.0.0"] {
+        assert_eq!(release_version(invalid), None);
+    }
+}
 
 struct Plan{install:PathBuf,exe:PathBuf,data:PathBuf,folder:PathBuf,stage:PathBuf,backup:PathBuf,manifest:Value,token:String,previous:String,old_hash:String,app_only:bool}
 impl Plan{
@@ -101,10 +127,11 @@ impl Plan{
         if !exact_keys(&manifest,&["schemaVersion","version","buildNumber","commit","filename","bytes","sha256","dataSha256","releaseUrl"]){return bad("Signed release metadata schema is unsupported.");}
         let number=manifest["buildNumber"].as_u64().ok_or("Signed release build is invalid.")?;
         let version=field(&manifest,"version")?;
+        let target=release_version(version).ok_or("Signed release version is invalid.")?;
         let size=manifest["bytes"].as_u64().ok_or("Signed release size is invalid.")?;
-        if manifest["schemaVersion"].as_u64()!=Some(1)||number==0||number>2147483647||version!=format!("0.2.{number}")||field(&manifest,"filename")?!="Umalytics.exe"||size==0||size>MAX_EXE||!is_hex(field(&manifest,"commit")?,40)||!is_hex(field(&manifest,"sha256")?,64)||!is_hex(field(&manifest,"dataSha256")?,64)||field(&manifest,"releaseUrl")?!=format!("{REPO}/releases/tag/v{version}"){return bad("Signed release fields are invalid.");}
+        if manifest["schemaVersion"].as_u64()!=Some(1)||number==0||number>2147483647||field(&manifest,"filename")?!="Umalytics.exe"||size==0||size>MAX_EXE||!is_hex(field(&manifest,"commit")?,40)||!is_hex(field(&manifest,"sha256")?,64)||!is_hex(field(&manifest,"dataSha256")?,64)||field(&manifest,"releaseUrl")?!=format!("{REPO}/releases/tag/v{version}"){return bad("Signed release fields are invalid.");}
         let previous=field(&value,"previousVersion")?.to_owned();
-        if build(&previous).is_none_or(|old|old>=number)||field(&value,"version")?!=version{return bad("The update does not advance this installation's version.");}
+        if release_version(&previous).is_none_or(|old|old>=target)||field(&value,"version")?!=version{return bad("The update does not advance this installation's version.");}
         let old_hash=field(&value,"expectedOldExeSha256")?.to_owned();let token=field(&value,"token")?.to_owned();
         let installed_hash=digest(&exe)?;
         let helper_hash=digest(&own)?;
@@ -114,7 +141,7 @@ impl Plan{
         for path in [data.join("data"),data.join("runtime")]{if path.exists(){safe_tree(&path)?;}}
         let candidate=if stage.exists(){&stage}else{&exe};
         let app_only=components(&own).zip(components(candidate)).is_some_and(|(old,new)|old["collectorSha256"]==new["collectorSha256"]
-            && new["appVersion"]==manifest["version"] && digest(&data.join("runtime/UmalyticsCollector.exe")).is_ok_and(|h|Some(h.as_str())==new["collectorSha256"].as_str()));
+            && new["appVersion"]==manifest["version"] && new["buildNumber"]==manifest["buildNumber"] && digest(&data.join("runtime/UmalyticsCollector.exe")).is_ok_and(|h|Some(h.as_str())==new["collectorSha256"].as_str()));
         Ok(Self{install,exe,data,folder,stage,backup,manifest,token,previous,old_hash,app_only})
     }
     fn owns(&self,health:&Value)->bool{health["app"]=="UmaTrace"&&health["ok"]==true&&health["dataDirectory"].as_str().is_some_and(|path|path_equal(Path::new(path),&self.data))}
@@ -410,7 +437,7 @@ fn completed_update(folder:&Path,exe:&Path)->Result<bool,String>{
     let marker=folder.join("success.json");if !marker.exists(){return Ok(false);}regular_path(&marker)?;
     let receipt:Value=serde_json::from_slice(&read_small(&marker,1024)?).map_err(|_|"Update cleanup receipt is invalid.")?;
     if !exact_keys(&receipt,&["schemaVersion","version","sha256"])||receipt["schemaVersion"]!=1
-        ||build(field(&receipt,"version")?).is_none()||!is_hex(field(&receipt,"sha256")?,64)
+        ||release_version(field(&receipt,"version")?).is_none()||!is_hex(field(&receipt,"sha256")?,64)
         ||digest(exe)?!=field(&receipt,"sha256")?{return bad("Update cleanup receipt does not match the running application.");}
     Ok(true)
 }
