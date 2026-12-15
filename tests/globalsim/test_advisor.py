@@ -432,6 +432,15 @@ class AdvisorTest(unittest.TestCase):
             self.assertEqual(forms[200681],[200681,100402211])
             self.assertEqual(forms[201281],[201281])
             self.assertIn(100402211,ids([200681,201082]))
+            def preview(selection):
+                _,changes = evolution_plan(shop,selection,career,ref['skills'],preview=True)
+                return next(e for e in changes if e['gold']==200681)
+            before = preview([201082])
+            self.assertFalse(before['met'] or before['owned'] or before['active'])
+            self.assertTrue(before['afterPurchase'])
+            self.assertTrue(any(c.get('projected_count')==2 for g in before['requirements'] for c in g))
+            self.assertFalse(preview([200682])['afterPurchase'])  # A white and its replacement only count once.
+            self.assertTrue(preview([200681,201082])['active'])
             self.assertIn(200681,ids([200681,201082],[100402211]))
             from advisor_plans import planner
             from career_advisor import evolution_variants, comparison_variants

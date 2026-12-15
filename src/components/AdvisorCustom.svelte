@@ -4,6 +4,7 @@
   import {skillIconKey} from '../data/game-icons';
   import {baseSkill,evolutionFor} from '../data/installed-master';
   import {editorSkillName,nativeUnique,outfitUniques,ownInherited} from '../sandbox/editor';
+  import {catalogFamilies} from '../data/advisor-shop';
   import {skillSearch} from '../sandbox/search';
   import {statColors} from '../sandbox/stat-colors';
   import {addOffer,available,changeOutfit,customRunner,isManual,learn,learned,milestone,
@@ -20,6 +21,7 @@
   export let onApply:()=>void;
   export let onCancel:(()=>void)|undefined;
   export let onScan:()=>void;
+  export let inspect:(id:number)=>void;
 
   const stats=['speed','stamina','power','guts','wisdom'] as const;
   const labels=['Speed','Stamina','Power','Guts','Wit'];
@@ -40,11 +42,13 @@
     const items=rule.groups.flat().filter(isManual);
     return items.length?[{id,items}]:[];
   });
-  $: catalog=skillSearch(reference,query,own).filter(row=>available(row.id,reference)||
+  $: catalog=skillSearch(reference,'',own).filter(row=>available(row.id,reference)||
     (tab==='learned'&&evolutionFor(row.id)?.card===card&&available(baseSkill(row.id),reference)
       &&(!reference.engineSkillIds||reference.engineSkillIds.has(String(row.id)))));
-  $: results=catalog.filter(r=>scope==='all'||(scope==='gold'?tier(r.id).rarity===2:
-    scope==='outfit'?native.includes(baseSkill(r.id)):String(r.id).startsWith('9')));
+  $: availableIds=new Set(catalog.map(r=>r.id));
+  $: results=catalogFamilies(catalog,(query?skillSearch(reference,query,own):catalog)
+    .filter(r=>availableIds.has(r.id)&&(scope==='all'||(scope==='gold'?tier(r.id).rarity===2:
+      scope==='outfit'?native.includes(baseSkill(r.id)):String(r.id).startsWith('9')))));
   $: if(query||scope){limit=50;if(catalogBox)catalogBox.scrollTop=0;}
   $: if(tab&&list)list.scrollTop=0;
   $: floor=new Map(inventory.map(s=>[tier(s.id)?.group,tier(s.id)?.order]));
@@ -64,6 +68,14 @@
     else add(id,'learned');
   }
 </script>
+
+{#snippet detailsIcon(id:number,size:number)}
+  <button type="button" class="inspect" title="Skill details" aria-haspopup="dialog"
+    aria-label={'Details for '+skillName(reference,id)} onclick={()=>inspect(id)}>
+    <GameIcon name={skillIconKey(reference,id)} {size}/>
+    <span aria-hidden="true">i</span>
+  </button>
+{/snippet}
 
 <div class="workbench" class:collapsed>
   <div class="head">
@@ -107,7 +119,7 @@
       </div>
       {#if unique}
         <div class="unique">
-          <GameIcon name={skillIconKey(reference,unique.id)} size={29}/>
+          {@render detailsIcon(unique.id,29)}
           {#if uniques.length>1}
             <select aria-label="Unique skill" value={unique.id} onchange={e=>{draft.uma.skills=[{id:+e.currentTarget.value,level:unique?.level??1},...inventory]}}>
               {#each uniques as id}<option value={id}>{skillName(reference,id)}</option>{/each}
@@ -148,17 +160,24 @@
         </select>
       </div>
       <div class="catalog" bind:this={catalogBox} aria-label="Skill catalog">
-        {#each results.slice(0,limit) as skill (skill.id)}
+        {#each results.slice(0,limit) as family (tier(family[0].id).group)}
+          <div class="catalog-family" class:linked={family.length>1}>
+          {#each family as skill (skill.id)}
           {@const row=tier(skill.id)}
           {@const learnedHere=(floor.get(row.group)??0)>=row.order}
           {@const inShop=(ceiling.get(row.group)??0)>=row.order}
           {@const added=learnedHere||tab==='shop'&&inShop}
-          <button disabled={added||busy} class:gold={row.rarity===2&&!evolutionFor(skill.id)} title={skillSummary(reference,skill.id)}
+          <div class="catalog-row" class:added>
+          {@render detailsIcon(skill.id,29)}
+          <button class="add-skill" disabled={added||busy} class:gold={row.rarity===2&&!evolutionFor(skill.id)} title={skillSummary(reference,skill.id)}
             aria-label={(learnedHere?'Learned ':added?'In shop ':tab==='shop'?'Offer ':'Learn ')+skill.name}
             onclick={()=>add(skill.id,tab)}>
-            <GameIcon name={skillIconKey(reference,skill.id)} size={29}/><span>{skill.name}</span>
+            <span>{skill.name}</span>
             <b aria-hidden="true">{added?'✓':'+'}</b>
           </button>
+          </div>
+          {/each}
+          </div>
         {:else}<small>No skills found.</small>{/each}
         {#if results.length>limit}<button class="more" onclick={()=>limit+=60}>Show more</button>{/if}
       </div>
@@ -179,22 +198,23 @@
       <div class="list" bind:this={list}>
         {#if tab==='shop'}
           {#each draft.offers as o,i (o.id)}
-            {@const chain=priceSteps(draft,o)}
+            {@const chain=priceSteps(draft,o).reverse()}
             {@const linked=chain.length>1}
             <div class="chain" class:linked>
               {#each chain as step,j (step.id)}
                 {@const name=skillName(reference,step.id)}
                 {@const gold=tier(step.id).rarity===2}
                 {@const final=step.id===o.id}
-                {@const total=chain.slice(0,j+1).reduce((n,s)=>n+s.price,0)}
-                <div class="entry" class:upgrade={j>0}>
-                  <GameIcon name={skillIconKey(reference,step.id)} size={31}/>
+                {@const upgrade=j<chain.length-1}
+                {@const total=chain.slice(j).reduce((n,s)=>n+s.price,0)}
+                <div class="entry">
+                  {@render detailsIcon(step.id,31)}
                   <div class="skill-name" title={skillSummary(reference,step.id)}>
                     <b class:gold>{editorSkillName(reference,step.id)}</b>
                     {#if String(step.id).startsWith('9')}<small>Inherited</small>{/if}
-                    {#if j>0}<small>{total} SP total</small>{/if}
+                    {#if upgrade}<small>{total} SP total</small>{/if}
                   </div>
-                  <span class="cost">{j>0?'+':''}{step.price} <small>SP</small></span>
+                  <span class="cost">{upgrade?'+':''}{step.price} <small>SP</small></span>
                   <label class="hint" title={chain.some((s,k)=>k!==j&&tier(s.id).rarity===tier(step.id).rarity)?'The ○ and ◎ tiers share a hint level.':undefined}>
                     <select aria-label={'Hint for '+name}
                       value={step.white?o.white:o.hint}
@@ -208,7 +228,7 @@
                   {#if final}
                     <button class="remove" title="Remove offer" aria-label={'Remove '+name} onclick={()=>{removeOffer(draft,o.id);draft=draft}}>×</button>
                   {:else}
-                    <span class="link-icon" title={'Required for '+skillName(reference,chain[j+1].id)}>
+                    <span class="link-icon" title={'Required for '+skillName(reference,chain[j-1].id)}>
                       <svg aria-hidden="true" viewBox="0 0 20 20" width="15" height="15"><path d="M8 6l2-2a4 4 0 1 1 6 6l-2 2m-2 2-2 2a4 4 0 1 1-6-6l2-2m1 5 6-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
                     </span>
                   {/if}
@@ -225,7 +245,7 @@
         {:else}
           {#each inventory as s (s.id)}
             <div class="entry">
-              <GameIcon name={skillIconKey(reference,s.id)} size={28}/>
+              {@render detailsIcon(s.id,28)}
               <b class="skill-name">{skillName(reference,s.id)}</b>
               {#if available(baseSkill(s.id),reference)}<button onclick={()=>transfer(s.id)}>Move to shop</button>{/if}
               <button aria-label={'Remove '+skillName(reference,s.id)} onclick={()=>remove(s.id)}>×</button>
@@ -281,8 +301,21 @@
   .subhead,.catalog-search{min-height:39px}
   .catalog,.list{overflow:auto;scrollbar-width:thin;scrollbar-gutter:stable;overscroll-behavior:contain;height:var(--list-height)}
   .catalog{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,225px),1fr));gap:5px;align-content:start;padding-right:3px}
-  .catalog button{border-color:transparent;background:var(--bg);padding:9px 10px;text-align:left;gap:10px;min-height:51px;justify-content:flex-start;white-space:normal;font-size:var(--font-14)}
-  .catalog button span,.skill-name{flex:1;min-width:0;overflow-wrap:anywhere}
+  .catalog-family{position:relative;min-width:0;background:var(--bg);border-radius:9px;align-self:start}
+  .catalog-row{display:flex;align-items:center;gap:5px;padding:0 6px 0 10px}
+  .catalog-family.linked .catalog-row{padding-left:21px}
+  .catalog-family.linked:before{top:25px;bottom:25px}
+  .catalog-row.added{background:color-mix(in srgb,var(--text) 4%,var(--bg));box-shadow:inset 2px 0 var(--accent)}
+  .catalog-row.added:first-child{border-radius:9px 9px 0 0}
+  .catalog-row.added:last-child{border-bottom-left-radius:9px;border-bottom-right-radius:9px}
+  .catalog-row.added .add-skill{opacity:1}
+  .catalog-row+.catalog-row{border-top:1px solid var(--border)}
+  .add-skill,.catalog .more{background:transparent;border:1px solid transparent;padding:8px;text-align:left;gap:8px;min-height:51px;justify-content:flex-start;white-space:normal;font-size:var(--font-14);flex:1}
+  .add-skill:enabled:hover{background:var(--accent-soft)}
+  .add-skill span,.skill-name{flex:1;min-width:0;overflow-wrap:anywhere}
+  .inspect{position:relative;display:grid;place-items:center;border:none;background:none;padding:0;flex:none}
+  .inspect span{position:absolute;bottom:-3px;right:-4px;color:var(--text);background:var(--panel);border:1px solid var(--border);border-radius:50%;height:15px;width:15px;font:700 11px/13px system-ui}
+  .inspect:hover span{border-color:var(--accent);color:var(--accent-text)}
   .catalog button b{color:var(--accent-text);font-size:var(--font-16)}
   .catalog .more{grid-column:1 / -1;justify-content:center;color:var(--accent-text)}
   .gold{color:var(--warning,#dca643)}

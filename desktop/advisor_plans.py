@@ -56,14 +56,47 @@ def planner(shop, career, metadata, skip=None):
     proven = shop.get('proven', ())
     snapshot = dict(proven=proven, talent_level=shop.get('rank'), card_id=card)
 
-    def plan(ids,details=True):
+    def read_counters(owned):
+        return [dict(c, current_count=max(0, start + len(matches & owned))) for c, matches, start in counters]
+
+    def preview_tier(change, rule, after, progress):
+        # Project just this upgrade, replacing any white in the same group.
+        # Never change the inventory or eligibility used for the actual run.
+        base = rule['gold']
+        change['afterPurchase'] = change['met']
+        change['rank'] = snapshot['talent_level']
+        change['requiredRank'] = rule['rank']
+        if change['id'] in learned_evos:
+            change['requirements'] = []
+            return
+        projected = {}
+        if base not in after and base in possible:
+            group = career['skills'][str(base)]['group']
+            upgraded = {i for i in after if career['skills'].get(str(i),{}).get('group') != group}
+            info = read_counters(upgraded | {base})
+            change['afterPurchase'] = eligibility(change['id'], dict(snapshot, skill_upgrade_info_array=info), career)
+            projected = {c['condition_id']: c['current_count'] for c in info}
+        # Missing counters are unknown, not failed. Show the requirement
+        # anyway so the user knows which evidence is missing.
+        descriptions = advisor_reference()['descriptions']
+
+        def requirement(i):
+            check = progress.get(i)
+            if not check:
+                return dict(condition_id=i, description=descriptions.get(str(i),''), total_count=0, current_count=0)
+            if i in projected and projected[i] != check['current_count']:
+                return dict(check, projected_count=projected[i])
+            return check
+        change['requirements'] = [[requirement(i) for i in group] for group in rule['groups'] if group not in proven]
+
+    def plan(ids,details=True,*,preview=False):
         runner = buy(ids)
         inventory = runner['uma']['skills']
         after = set()
         for s in inventory:
             s['id'] = gold.get(s['id'], s['id'])
             after.add(s['id'])
-        info = [dict(c, current_count=max(0, start + len(matches & after))) for c, matches, start in counters]
+        info = read_counters(after)
         progress = {c['condition_id']: c for c in info}
         current = dict(snapshot, skill_upgrade_info_array=info)
         changes = []
@@ -76,9 +109,13 @@ def planner(shop, career, metadata, skip=None):
                     if s['id'] == base:
                         s['id'] = sid
             if details:
-                changes.append(dict(id=sid, gold=base, met=met, active=active, owned=base in after,
-                                    requirements=[] if sid in learned_evos else [[progress[i] for i in group if i in progress]
-                                                  for group in rule['groups'] if group not in proven]))
+                change = dict(id=sid, gold=base, met=met, active=active, owned=base in after)
+                if preview:
+                    preview_tier(change, rule, after, progress)
+                else:
+                    change['requirements'] = [] if sid in learned_evos else [
+                        [progress[i] for i in group if i in progress] for group in rule['groups'] if group not in proven]
+                changes.append(change)
             elif active:
                 changes.append(dict(id=sid,gold=base,active=True))
         return runner, changes
@@ -98,8 +135,8 @@ def planner(shop, career, metadata, skip=None):
     return plan
 
 
-def evolution_plan(shop, ids, career, metadata, skip=None):
-    return planner(shop, career, metadata, skip)(ids)
+def evolution_plan(shop, ids, career, metadata, skip=None, *, preview=False):
+    return planner(shop, career, metadata, skip)(ids,preview=preview)
 
 
 def _advance(previous, options, budget, values):

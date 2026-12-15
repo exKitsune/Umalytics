@@ -40,6 +40,22 @@ class CustomAdvisorTests(unittest.TestCase):
         self.assertEqual([(s['id'],s['price']) for s in upgrade['choices']],[(200431,112)])
         self.assertEqual(len(self.plan(upgrade,[200431])),2)
 
+    def test_preview_earned_gold_and_missing_evidence(self):
+        self.uma['skills'].append(dict(id=200431,level=1))
+        shop = self.shop(offers=[],budget=0,completed=[10020101])
+        def preview(s):
+            runner,options = evolution_plan(s,[],self.career,self.metadata,shop['initialGold'],preview=True)
+            self.assertEqual(runner['uma']['skills'],self.uma['skills'])
+            return next(e for e in options if e['id']==100201111)
+        held = preview(shop)
+        self.assertTrue(held['owned'] and held['afterPurchase'])
+        self.assertFalse(held['active'])
+        self.assertFalse(preview(dict(shop,rank=1))['afterPurchase'])
+        self.assertIsNone(preview(dict(shop,rank=None))['afterPurchase'])
+        missing = preview(dict(shop,counters=[]))
+        self.assertIsNone(missing['afterPurchase'])
+        self.assertTrue(any(c['description'] and c['total_count']==0 for group in missing['requirements'] for c in group))
+
     def test_test_runner_without_a_purchase(self):
         shop = self.shop(offers=[],budget=0)
         self.assertFalse(shop['choices'])

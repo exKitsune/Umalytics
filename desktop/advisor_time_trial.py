@@ -303,7 +303,7 @@ def evaluate(trials,shop,career,metadata,params,variants,scores,stage):
     if params['optimize']:
         builds = [i for i,v in enumerate(variants) if v[0].startswith('Build ')]
         report.update(validation=seats*n,perBuild=n,agreement=design.panel_winners([[p[i] for i in builds] for p in panels]))
-        if builds and params.get('course') and getattr(trials,'refs',None) is not None:
+        if builds and params.get('kind')!='custom' and params.get('course') and getattr(trials,'refs',None) is not None:
             top = min(builds,key=lambda i:(times[i],variants[i][2]))
             track = trials.refs.course_data[str(params['course']['courseId'])]
             swap = traffic_swap(shop,rows[top],scores,metadata,params,track,planner(shop,career,metadata).checkout)

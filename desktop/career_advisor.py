@@ -1,7 +1,7 @@
 '''Matched skill and checkout trials against frozen public trios, one local job at a time.'''
 import json
 from hashlib import sha256
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import random
 import secrets
 import time
@@ -23,7 +23,7 @@ from advisor_settings import configure, constraints, opponents, strategy
 from advisor_batch import Races, Templates
 from advisor_optimizer import compare_evolution, metric, optimize, explain_list, impact_sample_size, practice_npcs, draw_lineup
 from advisor_plans import evolution_plan
-from career_shops import latest_open, advisor_reference, shop_events, pending, SHOP
+from career_shops import latest_open, advisor_reference, shop_events, pending, matches_previous_key, SHOP
 from sandbox_inputs import conditions, race_aptitudes
 from statistics import mean, stdev
 from advisor_interval import paired_binomial_interval, paired_schedule_interval, paired_win_interval
@@ -34,6 +34,33 @@ from storage import atomic_bytes, atomic_json, linked
 VERSION = 17
 MAX_FIELD_BYTES = 128 * 1024 * 1024
 COMPARISON_SIZES = (32,64,128,256,512,1024,2048,4096,8192)
+
+
+def race_source(request, course, tracks):
+    """Local modes have their own save identities and never borrow an event."""
+    kind, goal = request.get('kind'),request.get('goal')
+    if kind=='trials' or goal=='trials' or request.get('category') is not None:
+        if kind not in (None,'trials') or goal not in (None,'trials') or not request.get('category'):
+            raise ValueError('Select a Team Trials distance.')
+        return 'trials',False
+    if kind=='custom':
+        return 'custom',False
+    if kind in ('cm','loh'):
+        event = advisor_field.source_for(course['courseId'],tracks,kind,request.get('number'))
+    else:
+        event = request.get('event','cm23')
+    if not isinstance(event,str) or event not in advisor_field.SOURCES:
+        raise ValueError('Choose a public event.')
+    return event,goal!='time'
+
+
+def comparison_key(shop, goal, kind):
+    # A Trials search must not evict a CM result for the same skill shop.
+    if goal=='trials' or kind=='trials':
+        return shop,'trials'
+    if kind=='custom':
+        return shop,'custom'
+    return shop,'time' if goal=='time' else 'event'
 
 
 def publish_field(path, field, course, refs, cancel, closed):
@@ -75,6 +102,40 @@ def evolution_variants(shop,ids,career,metadata,sid):
         raise ValueError('Select the gold skill and satisfy its evolution requirements first.')
     ordinary,_ = evolution_plan(shop,ids,career,metadata,skip=keep|{sid})
     return ordinary,evolved
+
+
+def matched_comparison(saved, cache, shop):
+    """Bind a verified comparison to this exact inventory, including older captures."""
+    if not saved or saved.get('phase')!='complete':
+        return None
+    params = saved['params']
+    if params['version']!=VERSION or saved['identity']!=fingerprint([params,saved['rows'],saved.get('scores',{})]):
+        return None
+    if params['shop']==shop['key']:
+        return saved
+    if not matches_previous_key(cache,shop,params['shop']):
+        return None
+    # Keep the verified file intact. Rebind the in-memory copy so comparisons,
+    # impact checks and the UI all use the same stable shop key.
+    params = dict(params,shop=shop['key'])
+    return dict(saved,params=params,identity=fingerprint([params,saved['rows'],saved.get('scores',{})]))
+
+
+def saved_selection(params, shop, roster):
+    """Recover editable choices without treating old simulation results as current."""
+    ids,locked,excluded = (params.get(k,[]) for k in ('ids','locked','excluded'))
+    if any(not isinstance(a,list) or len(a)>100 or not all(type(i) is int for i in a)
+           or len(set(a))!=len(a) for a in (ids,locked,excluded)):
+        return None
+    constraints(shop,ids,locked,excluded)
+    picked = [c for c in shop['choices'] if c['id'] in ids]
+    if (len({c['group'] for c in picked})!=len(ids) or sum(c['price'] for c in picked)>shop['budget']
+            or any(c['conflict']=='Unsupported' for c in picked)):
+        return None
+    fields = ('shop','ids','locked','excluded','keepGold','edits','kind','role','goal','stress','style',
+              'fieldMode','randomMood','mood','n','optimize','fullField','searchMode','budget','acePreferences')
+    return dict({k:params[k] for k in fields if k in params},
+                allies=[k if k in roster else '' for k in params['allies']])
 
 
 def matching_search(previous,params):
@@ -231,6 +292,27 @@ def veteran_choices(snapshot, definitions, track, practice=None):
     return roster, umas, selected
 
 
+@dataclass
+class PreparedField:
+    """One validated event, with immutable descriptions reused across mode switches."""
+    key: tuple
+    field: dict
+    templates: Templates
+    guests: list
+    pool: dict
+
+    @classmethod
+    def prepare(cls,key,field,templates):
+        teams,meta = field['teams'],field['meta']
+        guests = [(advisor_guests.describe(field,i,slot),slot)
+                  for i in sorted(advisor_guests.bootstrap(len(teams))) for slot in range(3)]
+        pool = dict(meta,event=key[0],complete=advisor_field.sufficient(meta),
+                    hasRecords=any(field.get('records',[])),
+                    skillIds=sorted({s['id'] for t in teams for p in t for s in p['uma']['skills']}),
+                    teamStyles=[[strategy(p) for p in t] for t in teams])
+        return cls(key,field,templates,guests,pool)
+
+
 class Advisor:
     def __init__(self,service):
         self.service = service
@@ -250,7 +332,7 @@ class Advisor:
         self.umas = {}
         self.field = None
         self.templates = None
-        self.field_key = None
+        self.prepared_field = None
         self.signal_cache = (None,None)
         self.recent = {}
         self.last = self.cache/"last-comparison.json"
@@ -270,7 +352,9 @@ class Advisor:
                 signal = latest_open(self.cache,include_evolutions=True)
                 if signal:
                     state = pending(self.cache,shop_events(self.cache),self.service.game_race_data.read()['career'],include_evolutions=True)
-                    if not state:
+                    if state and state['career']==signal['career']:
+                        signal['revision'] = state['key']
+                    else:
                         signal = None
                 self.signal_cache = (stamp,signal)
             return self.signal_cache[1]
@@ -295,11 +379,30 @@ class Advisor:
     def remember(self,comparison):
         # Switching veterans can reuse a completed comparison in this
         # session. Optimize always draws fresh fields and a new seed.
-        key = (comparison['params']['shop'],comparison['params'].get('goal')=='time')
+        params = comparison['params']
+        key = comparison_key(params['shop'],params.get('goal'),params.get('kind'))
         self.recent.pop(key,None)
         self.recent[key] = comparison
         if len(self.recent)>8:
             self.recent.pop(next(iter(self.recent)))
+
+    def read_field(self,path,event,course,refs):
+        # Retain only the last validated event while an offline mode is open.
+        # Recheck the bytes even if someone preserved the file's timestamps.
+        if not path.is_file() or path.stat().st_size>=MAX_FIELD_BYTES:
+            return None
+        raw = path.read_bytes()
+        key = (event,course['courseId'],refs.fingerprint,sha256(raw).digest())
+        if self.prepared_field and self.prepared_field.key==key:
+            return self.prepared_field
+        loaded = json.loads(raw)
+        meta = loaded['meta']
+        if (meta.get('event','cm23')!=event or fingerprint(loaded['teams'])!=meta['digest']
+                or len(loaded['teams'])!=meta['count']):
+            return None
+        advisor_field.validate_records(loaded)
+        templates = Templates(refs,compact_only=True).load(loaded['teams'],course)
+        return PreparedField.prepare(key,loaded,templates)
 
     def load(self,refresh,document=None,request=None):
         request = request or {}
@@ -310,14 +413,10 @@ class Advisor:
         if not track:
             raise ValueError('Course unavailable in this simulator.')
         kind = request.get('kind')
-        # Only Custom permits an override. Resolve again on resume and import
-        # so a saved source cannot leak into a different preset.
-        if kind in ('cm','loh','trials') or kind=='custom' and request.get('auto',True):
-            event = advisor_field.source_for(course['courseId'],refs.course_data,kind,request.get('number'))
-        else:
-            event = request.get('event','cm23')
-        if not isinstance(event,str) or event not in advisor_field.SOURCES:
-            raise ValueError('Choose a public event.')
+        event,use_field = race_source(request,course,refs.course_data)
+        solo = not use_field and event!='trials'
+        if not use_field and (refresh or document is not None):
+            raise ValueError('This race mode does not use an opponent dataset.')
         master = self.service.game_race_data.read()
         career = master.get('career',{})
         baseline = self.service.game_race_data.offline.get('skills',{})
@@ -344,33 +443,18 @@ class Advisor:
             original = practice_shop(practice,selected,career) if selected else recover(self.cache,career)
         shop = configure(original,{},career,current,refs.skill_data,course,track,original.get('initialGold',())) if original else None
         prepare_shop(shop,refs.skill_data,schedule,refs.course_data)
-        solo = request.get('goal')=='time' and kind in ('custom','cm')
-        if solo and (refresh or document is not None):
-            raise ValueError('Time trials use no opponents.')
-        path = self.dataset_path(event)
-        if linked(path):
-            raise ValueError('Linked field cache refused.')
-        field = templates = key = None
-        # A veteran switch must still recheck the on-disk bytes and catalog.
-        # Only reuse an immutable, previously validated snapshot on an exact
-        # match. A stale timestamp, failed read or new course cannot hit it.
+        prepared = None
         waiting = not shop and request.get('sourceMode')=='career' and not refresh and document is None
-        if not waiting and not solo and not linked(path) and path.is_file() and path.stat().st_size<MAX_FIELD_BYTES:
-            try:
-                raw = path.read_bytes()
-                candidate = (event,course['courseId'],refs.fingerprint,sha256(raw).digest())
-                if self.field_key==candidate:
-                    field,templates,key = self.field,self.templates,candidate
-                else:
-                    loaded = json.loads(raw)
-                    meta = loaded['meta']
-                    if (meta.get('event','cm23')==event and fingerprint(loaded['teams'])==meta['digest']
-                            and len(loaded['teams'])==meta['count']):
-                        advisor_field.validate_records(loaded)
-                        templates = Templates(refs,compact_only=True).load(loaded['teams'],course)
-                        field,key = loaded,candidate
-            except INVALID:
-                pass
+        if use_field:
+            path = self.dataset_path(event)
+            if linked(path):
+                raise ValueError('Linked field cache refused.')
+            if not waiting:
+                try:
+                    prepared = self.read_field(path,event,course,refs)
+                except INVALID:
+                    pass
+        field = prepared.field if prepared else None
         # A legacy 600-team or capped sample remains usable offline. Only a
         # complete verified download can suppress a requested refresh.
         if refresh and field:
@@ -389,6 +473,7 @@ class Advisor:
                 if field['meta']['event']!=event:
                     raise ValueError('Choose the matching opponent event.')
                 templates,key = publish_field(path,field,course,refs,self.stop_download,self.service.closed)
+                prepared = PreparedField.prepare(key,field,templates)
             except InterruptedError:
                 raise ValueError('Download stopped.') from None
             except INVALID as exc:
@@ -400,11 +485,13 @@ class Advisor:
         self.schedule,self.tracks,self.category,self.league = schedule,refs.course_data,category,league
         self.metadata,self.definitions = current,refs.skill_data
         self.shop,self.umas = original,umas
-        self.field,self.templates,self.field_key = field,templates,key
+        self.field,self.templates = field,prepared.templates if prepared else None
+        if use_field and not waiting:
+            self.prepared_field = prepared
         guests = []
         self.guest_teams = {}
-        def register(i,slot):
-            guest = advisor_guests.describe(field,i,slot)
+        def register(guest,slot):
+            i = guest['team']
             key = guest['key']
             if key not in self.umas:
                 self.umas[key] = field['teams'][i][slot]
@@ -416,14 +503,12 @@ class Advisor:
                     if isinstance(name,str) and name not in self.umas:
                         location = advisor_guests.locate(field,name)
                         if location:
-                            register(*location)
+                            register(advisor_guests.describe(field,*location),location[1])
         if field:
             # Bootstrap auto-fill with a stratified sample. The random
             # picker searches every team locally, including unsampled ranks.
-            size = len(field['teams'])
-            for i in sorted(advisor_guests.bootstrap(size)):
-                for slot in range(3):
-                    register(i,slot)
+            for guest,slot in prepared.guests:
+                register(guest,slot)
             restore(request.get('allies'))
             restore(self.status.get('params',{}).get('allies'))
         self.career = career
@@ -435,43 +520,50 @@ class Advisor:
         if not active:
             self.status = dict(phase='idle')
         meta = self.field['meta'] if self.field else {}
+        selection = None
         if not active and shop:
             try:
-                saved = self.recent.get((shop['key'],solo))
+                saved = self.recent.get(comparison_key(shop['key'],request.get('goal'),kind))
                 if not saved and not linked(self.last) and self.last.is_file() and self.last.stat().st_size<500_000:
                     saved = json.loads(self.last.read_bytes())
-                params = saved['params'] if saved else {}
-                if solo:
-                    time_trial.stress_level(params.get('stress',0))
-                restore(params.get('allies'))
-                if (saved and saved['identity']==fingerprint([params,saved['rows'],saved.get('scores',{})]) and saved['phase']=='complete'
-                        and params['engine']==bundle['artifact_sha256'] and params['version']==VERSION and params['course']==course and params['event']==event
-                        and params['catalog']==self.catalog and shop and params['shop']==shop['key']
-                        and params.get('category')==category and (params['goal']=='loh')==league
-                        and (params['goal']=='time')==solo
-                        and params['field']==meta.get('digest')
-                        and params['snapshot']==meta.get('snapshot') and params['source']==meta.get('source')
-                        and ally_slots(params['allies'],params['goal'],self.umas)==params['allies']):
-                    self.remember(saved)
-                    self.status = saved
+                saved = matched_comparison(saved,self.cache,original)
+                if saved:
+                    params = saved['params']
+                    if solo:
+                        time_trial.stress_level(params.get('stress',0))
+                    restore(params.get('allies'))
+                    same_setup = (params['course']==course and params['event']==event and
+                                  params.get('category')==category and (params['goal']=='loh')==league and
+                                  (params['goal']=='time')==solo)
+                    current = (same_setup and params['engine']==bundle['artifact_sha256'] and
+                               params['catalog']==self.catalog and params['field']==meta.get('digest') and
+                               params['snapshot']==meta.get('snapshot') and params['source']==meta.get('source') and
+                               all(k in self.umas for k in params['allies'] if k) and
+                               ally_slots(params['allies'],params['goal'],self.umas)==params['allies'])
+                    if current:
+                        self.remember(saved)
+                        self.status = saved
+                    elif shop.get('career') and (same_setup or (
+                            kind in ('trials','custom') and params.get('kind')==kind and
+                            params.get('category')==category and params['course']==course)):
+                        # Old local-mode saves referenced CM data. Keep only valid
+                        # purchases, never the old win rates or guest runners.
+                        adjusted = self.configured(shop['key'],params.get('edits',{}),params.get('keepGold',[]))
+                        selection = saved_selection(params,adjusted,self.umas)
             except INVALID:
                 pass
-        pool = None
+        pool = prepared.pool if prepared else None
         usage = {}
-        if self.field:
-            teams = self.field['teams']
-            if shop:
-                same = [p['uma'] for team in teams for p in team
-                        if p['uma']['cardId']==shop['focal']['uma']['cardId']]
-                counts = Counter(i for u in same for i in {s['id'] for s in u['skills']})
-                usage = {str(e['id']):dict(total=len(same),gold=counts[e['gold']],evolved=counts[e['id']])
-                         for e in shop['options']}
-            pool = dict(self.field['meta'],event=event,complete=advisor_field.sufficient(meta),hasRecords=any(field.get('records',[])),
-                        skillIds=sorted({s['id'] for t in teams for p in t for s in p['uma']['skills']}),
-                        teamStyles=[[strategy(p) for p in t] for t in teams])
-        events = [dict(key=k,courseId=v[1],name=v[2],cached=not linked(self.dataset_path(k)) and self.dataset_path(k).is_file())
-                  for k,v in advisor_field.SOURCES.items()]
-        return dict(shop=shop,event=event,evolutionUsage=usage,guests=guests,trials=advisor_reference()['trials'],events=events,compatible=compatibility,roster=roster,rosterAt=snapshot.get('capturedAt'),pool=pool,status=self.status,
+        if field and shop and shop['options']:
+            same = [p['uma'] for team in field['teams'] for p in team
+                    if p['uma']['cardId']==shop['focal']['uma']['cardId']]
+            counts = Counter(i for u in same for i in {s['id'] for s in u['skills']})
+            usage = {str(e['id']):dict(total=len(same),gold=counts[e['gold']],evolved=counts[e['id']])
+                     for e in shop['options']}
+        events = [dict(key=event,courseId=advisor_field.SOURCES[event][1],
+                       name=advisor_field.SOURCES[event][2],cached=bool(field))] if use_field else []
+        return dict(shop=shop,selection=selection,incomplete=not shop and bool(latest_open(self.cache,True)),
+                    event=event,evolutionUsage=usage,guests=guests,trials=advisor_reference()['trials'],events=events,compatible=compatibility,roster=roster,rosterAt=snapshot.get('capturedAt'),pool=pool,status=self.status,
                     engine=bundle['artifact_sha256'][:12])
 
     @staticmethod
@@ -564,7 +656,7 @@ class Advisor:
                 ids = body.get('ids')
                 if not shop or not isinstance(ids,list) or len(ids)>100 or not all(type(i)==int for i in ids):
                     raise ValueError('Reload your career.')
-                _,changes = evolution_plan(shop,body['ids'],self.career,self.metadata)
+                _,changes = evolution_plan(shop,body['ids'],self.career,self.metadata,preview=True)
                 return dict(changes=changes)
             if path=='guest':
                 other = body.get('other')
@@ -600,7 +692,7 @@ class Advisor:
         if getattr(self,'time_trial',False):
             raise ValueError('Use the time trial results for activation data.')
         if saved['phase'] in ('error','cancelled') and self.shop:
-            saved = self.recent.get((self.shop['key'],False),saved)
+            saved = self.recent.get(comparison_key(self.shop['key'],'trials' if self.category else 'solo',None),saved)
         ids = body.get('ids')
         row = next((r for r in saved.get('rows',[]) if r['ids']==ids
                     and r['label']==body.get('label',r['label']) and r['label']!='Recorded'),None)
@@ -642,6 +734,10 @@ class Advisor:
         trial_mode = body.get('goal')=='trials'
         meta = self.field['meta'] if self.field else {}
         solo = body.get('goal')=='time'
+        if trial_mode and (self.field or body.get('role','ace')!='ace' or body.get('kind') not in (None,'trials') or not n):
+            raise ValueError('Team Trials uses the points objective and local runners.')
+        if (body.get('kind')=='custom')!=(getattr(self,'event',None)=='custom') or (body.get('kind')=='custom' and not solo):
+            raise ValueError('Custom races use solo time trials.')
         if solo!=getattr(self,'time_trial',False) or (solo and (evolution or body.get('kind') not in ('custom','cm')
                 or body.get('randomMood') or body.get('allies')!=[] or n==0 or body.get('role','ace')!='ace')):
             raise ValueError('Reload the time trial and select a fixed mood.')
@@ -697,8 +793,12 @@ class Advisor:
         if kind not in (None,'cm','loh','trials','custom') or not isinstance(preset,str) or len(preset)>80:
             raise ValueError('Choose a race mode.')
         random_mood = body.get('randomMood') is True
-        if kind in ('cm','loh','trials'):
+        if kind in ('cm','loh') or trial_mode:
             mood,random_mood = 5,kind!='cm'
+        if trial_mode or solo:
+            style,mode = 0,'mixed'
+            if solo:
+                preferences = None
         params = dict(version=VERSION,practice=shop.get('practice'),category=self.category,fieldMode=mode,randomMood=random_mood,mood=mood,
             shop=shop['key'],allies=allies,acePreferences=preferences,n=n,ids=ids,goal=goal,role=role,budget=budget,optimize=search,
             event=self.event,snapshot=meta.get('snapshot'),source=meta.get('source'),engine=self.bundle['artifact_sha256'],
@@ -718,9 +818,11 @@ class Advisor:
                 raise ValueError('Choose an evolution and a supported sample size.')
             ordinary,evolved = evolution_variants(shop,ids,self.career,self.metadata,sid)
             teams = without_duplicates(teams,[*mates,ordinary,evolved])
-            if (not trial_mode or self.field) and len(teams)<2:
+            if not trial_mode and len(teams)<2:
                 raise ValueError('Broaden the opponent filters.')
             if count==0:
+                if not teams:
+                    raise ValueError('Choose a fixed sample size for local races.')
                 count = full_field_size(len(teams),points)
             _,runtime = self.service.sandbox.installed(self.bundle)
             refs = self.templates.refs if self.templates else references(runtime)
@@ -739,7 +841,7 @@ class Advisor:
             finally:
                 races.close()
         variants,scores = comparison_variants(shop,self.career,self.metadata,params,
-            self.recent.get((shop['key'],solo)),body.get('compareWith'))
+            self.recent.get(comparison_key(shop['key'],goal,kind)),body.get('compareWith'))
         if shop.get('evolving'):
             raise ValueError('No SP remaining. Review eligible evolutions.')
         if not search and len(variants)<2 and not ((solo or shop.get('sandbox')) and any(v[0]!='Keep SP' for v in variants)):
@@ -749,7 +851,7 @@ class Advisor:
             # Resolve only after excluding guest owners and exact clones.
             n = full_field_size(len(teams),points)
             params.update(n=n,fullField=True)
-        if len(teams)<32 and not solo and (not trial_mode or self.field):
+        if len(teams)<32 and not solo and not trial_mode:
             raise ValueError('Too few teams. Broaden the opponent filters.')
         _,runtime = self.service.sandbox.installed(self.bundle)
         self.stop.clear()

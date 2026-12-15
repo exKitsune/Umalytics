@@ -10,7 +10,8 @@ from functools import lru_cache
 
 if not getattr(sys,'frozen',False):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts/proxy'))
-from career_projection import SHOP, read_shop
+from career_projection import HISTORY, LOAD, SHOP, read_shop
+from storage import linked
 
 
 @lru_cache(maxsize=1)
@@ -27,6 +28,7 @@ FREE = '/\x75mamusume/single_mode_free/'
 AUTO = '/\x75mamusume/idle_single_mode/end'
 FINISH = (VENUS+'finish',FREE+'finish')
 GAIN = (VENUS+'gain_skills',FREE+'gain_skills')
+BOUNDARIES = (*FINISH,VENUS+'start',FREE+'start',VENUS+'factor_select',FREE+'factor_select')
 FILE = re.compile(r'\d{8}T\d{6}-[0-9a-f]{8}\.json')
 INVALID = (ValueError, TypeError, KeyError, IndexError, AttributeError, OSError, RecursionError)
 
@@ -267,11 +269,13 @@ def checkout(shop, ids, career):
     return checkout_plan(shop, career)(ids)
 
 
-def traces(cache):
+def traces(cache, *, tail=False):
     path = cache/'api-trace.jsonl'
-    if not path.exists():
+    if linked(path) or linked(cache/'responses') or not path.is_file():
         return
     with path.open('rb') as stream:
+        if tail:
+            stream.seek(max(0,path.stat().st_size-128*1024))
         for line in stream:
             try:
                 t = json.loads(line)
@@ -281,18 +285,50 @@ def traces(cache):
                 continue
 
 
+def trace_tail(cache):
+    return list(traces(cache,tail=True))[-40:]
+
+
 def shop_events(cache):
     path = cache/SHOP
-    if path.exists():
-        return read_shop(path)
-    return list(traces(cache))
+    if not path.exists():
+        return list(traces(cache))
+    rows = read_shop(path)
+    # The first response after updating from the old archive format can be
+    # a load with no history. Join only the immediately preceding final turn
+    # of this exact career. The live snapshot always supplies the shop.
+    if any(t['route'] in BOUNDARIES or
+           t['route'] in HISTORY and data(cache,t).get('race_history') for t in rows):
+        return rows
+    latest = data(cache,rows[-1])
+    runner = chara(latest)
+    if not runner or not open_phase(rows[-1]['route'],latest,runner,True):
+        return rows
+    current = identity(runner)
+    previous = []
+    for t in reversed(trace_tail(cache)):
+        if t['route'] in BOUNDARIES:
+            break
+        try:
+            d = data(cache,t)
+            z = chara(d)
+            if not z:
+                continue
+            if identity(z)!=current:
+                break
+            previous.append(t)
+            if t['route'] in HISTORY and d.get('race_history'):
+                return previous[::-1]+rows
+        except INVALID:
+            break
+    return rows
 
 
 def data(cache,t):
     if 'body' in t:
         return t['body']['data']
     path = cache/'responses'/t['file']
-    if path.is_symlink() or path.stat().st_size>32*1024*1024:
+    if linked(path) or path.stat().st_size>32*1024*1024:
         raise ValueError('Invalid response')
     a = json.loads(path.read_bytes())
     if any(a[k]!=t[k] for k in ('route','at','status')):
@@ -312,22 +348,26 @@ def identity(z):
     return z['single_mode_chara_id'], z['start_time'], z['card_id'], z['turn']
 
 
+def open_phase(route, d, z, include_evolutions):
+    if z.get('turn')!=78 or d.get('unchecked_event_array'):
+        return None
+    if z.get('playing_state')!=5 and not (route in (AUTO,*GAIN,*LOAD) and z.get('state')==3):
+        return None
+    if z.get('skill_point',0)>0:
+        return 'shop'
+    if include_evolutions and route in (*GAIN,*LOAD) and z.get('skill_point')==0:
+        return 'evolving'
+    return None
+
+
 def latest_open(cache,include_evolutions=False):
-    # Older versions wrote one file per response. The current shop supersedes them.
-    if (cache/SHOP).exists():
-        rows = read_shop(cache/SHOP)
-    else:
-        path = cache/'api-trace.jsonl'
-        with path.open('rb') as stream:
-            stream.seek(max(0,path.stat().st_size-128*1024))
-            rows = stream.readlines()
-    for row in reversed(rows):
+    rows = read_shop(cache/SHOP) if (cache/SHOP).exists() else trace_tail(cache)
+    for t in reversed(rows):
         try:
-            t = row if isinstance(row,dict) else json.loads(row)
             route = t['route']
             if t.get('status')!=200 or not FILE.fullmatch(t['file']):
                 continue
-            if route in (*FINISH,VENUS+'start',FREE+'start',VENUS+'factor_select',FREE+'factor_select'):
+            if route in BOUNDARIES:
                 return None
             if route!=AUTO and not route.startswith((VENUS,FREE)):
                 continue
@@ -335,10 +375,9 @@ def latest_open(cache,include_evolutions=False):
             z = chara(d)
             if not z:
                 continue
-            evolving = include_evolutions and route in GAIN and z.get('skill_point')==0
-            if (z.get('turn')==78 and (z.get('skill_point',0)>0 or evolving) and not d.get('unchecked_event_array')
-                 and (z.get('playing_state')==5 or route in (AUTO,*GAIN) and z.get('state')==3)):
-                return dict(career=fingerprint(identity(z))[:24],revision=fingerprint(t['file'])[:16],evolving=evolving)
+            phase = open_phase(route,d,z,include_evolutions)
+            if phase:
+                return dict(career=fingerprint(identity(z))[:24],revision=fingerprint(z)[:16],evolving=phase=='evolving')
             return None
         except INVALID:
             continue
@@ -349,8 +388,9 @@ def pending(cache,events,career,include_evolutions=False):
     # Each response is a snapshot. Only a post-finale state with a matching
     # race history can supply the career-win input without inventing it.
     latest = None
-    for t in reversed(events[-40:]):
-        if t['route'] in (*FINISH,VENUS+'start',FREE+'start',VENUS+'factor_select',FREE+'factor_select'):
+    # A legacy tail and a compact file are both bounded at 40 entries.
+    for t in reversed(events[-80:]):
+        if t['route'] in BOUNDARIES:
             break
         d = data(cache,t)
         z = chara(d)
@@ -359,14 +399,12 @@ def pending(cache,events,career,include_evolutions=False):
         if z.get('turn')!=78:
             break
         if latest is None:
-            if (z.get('playing_state')!=5 and not (t['route'] in (AUTO,*GAIN) and z.get('state')==3)
-                    or d.get('unchecked_event_array') or not (z.get('skill_point') or
-                        include_evolutions and t['route'] in GAIN and z.get('skill_point')==0)):
+            if not open_phase(t['route'],d,z,include_evolutions):
                 break
             latest = (t,z)
         if identity(z)!=identity(latest[1]):
             break
-        if t['route'] not in (VENUS+'race_end',FREE+'race_end',AUTO):
+        if t['route'] not in HISTORY or not d.get('race_history'):
             continue
         at,state = latest
         history = d['race_history']
@@ -398,8 +436,31 @@ def pending(cache,events,career,include_evolutions=False):
         shop = dict(at=at['at'],focal=focal,budget=state['skill_point'],fast=fast,choices=choices,
                     progress=progress,pending=True,evolving=evolving,counters=state.get('skill_upgrade_info_array',[]),
                     rank=state.get('talent_level'),scenario=state.get('scenario_id'),owned=[s['skill_id'] for s in state['skill_array']])
-        return dict(shop,key=fingerprint(shop)[:24])
+        # Capture time, endpoint and filenames can all change on reconnect.
+        # Only the career identity and effective Advisor inputs identify a build.
+        career_id = fingerprint(identity(state))[:24]
+        inputs = {k:v for k,v in shop.items() if k!='at'}
+        inputs['counters'] = sorted(inputs['counters'],key=lambda c:c['condition_id'])
+        return dict(shop,key=fingerprint([career_id,inputs])[:24],career=career_id)
     return None
+
+
+def matches_previous_key(cache, shop, key):
+    """Pre-upgrade comparisons hashed the entire shop, including capture time."""
+    if not shop.get('pending') or not shop.get('career') or not isinstance(key,str):
+        return False
+    snapshot = {k:v for k,v in shop.items() if k not in ('key','career')}
+    for t in reversed(shop_events(cache)[-80:]):
+        if t['route'] in BOUNDARIES:
+            break
+        z = chara(data(cache,t))
+        if not z:
+            continue
+        if fingerprint(identity(z))[:24]!=shop['career']:
+            break
+        if fingerprint(dict(snapshot,at=t['at']))[:24]==key:
+            return True
+    return False
 
 
 def recover(cache,career):

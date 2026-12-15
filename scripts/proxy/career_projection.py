@@ -16,6 +16,8 @@ FINAL = ('trained_chara_id','card_id','skill_array','speed','power','stamina','g
 
 
 SHOP = 'final-shop.json'
+LOAD = (ROUTE+'load', FREE+'load')
+HISTORY = (AUTO, ROUTE+'race_end', FREE+'race_end', *LOAD)
 MAX_SHOP = 2 * 1024 * 1024
 ITEMS = {'skill_array': ('skill_id','level'),
          'skill_tips_array': ('group_id','rarity','level'),
@@ -64,8 +66,10 @@ def compact(payload, route):
     projected = {'chara_info':project(chara,fields)}
     if isinstance(d.get('unchecked_event_array'),list):
         projected['unchecked_event_array'] = [True] if d['unchecked_event_array'] else []
-    if route in (AUTO, ROUTE+'race_end', FREE+'race_end') and isinstance(d.get('race_history'),list):
-        projected['race_history'] = [project(r,('result_rank',)) for r in d['race_history'] if isinstance(r,dict)]
+    history = d.get('race_history')
+    if route in HISTORY and isinstance(history,list) and history and all(
+            isinstance(r,dict) and type(r.get('result_rank')) is int and r['result_rank']>0 for r in history):
+        projected['race_history'] = [{'result_rank':r['result_rank']} for r in history]
     if route in (ROUTE+'finish', FREE+'finish'):
         key = finish.get('trained_chara_id')
         final = finish.get('trained_chara')
@@ -94,6 +98,18 @@ def career_id(body):
     return tuple(chara[k] for k in KEYS[:4])
 
 
+def bounded_rows(rows):
+    # A race_end can follow several turn-78 updates. Keep that history
+    # even after the user repeatedly leaves and reopens the shop.
+    if len(rows)<=40:
+        return rows
+    anchor = next((r for r in reversed(rows) if r.get('route') in HISTORY and
+                   r.get('body',{}).get('data',{}).get('race_history')),None)
+    if anchor and anchor not in rows[-40:]:
+        return [anchor]+rows[-39:]
+    return rows[-40:]
+
+
 def save_shop(folder, payload, route):
     body = compact(payload,route)
     if not body:
@@ -115,11 +131,15 @@ def save_shop(folder, payload, route):
     # Preserve the race history and the snapshots immediately before purchase
     # and evolution. Repeated check_event responses need only the latest state.
     if rows and rows[-1]['route']==route and route not in (ROUTE+'gain_skills', FREE+'gain_skills'):
+        if route in HISTORY and 'race_history' not in body['data']:
+            history = rows[-1]['body']['data'].get('race_history')
+            if history:
+                body['data']['race_history'] = history
         rows.pop()
     now = datetime.now(timezone.utc)
     name = now.strftime('%Y%m%dT%H%M%S') + '-' + uuid.uuid4().hex[:8] + '.json'
     rows.append(dict(route=route,at=now.isoformat(),file=name,status=200,body=body))
-    raw = json.dumps(rows[:1]+rows[1:][-39:],separators=(',',':'),allow_nan=False).encode()
+    raw = json.dumps(bounded_rows(rows),separators=(',',':'),allow_nan=False).encode()
     if len(raw)>MAX_SHOP:
         raise ValueError('Oversize final shop')
     folder.mkdir(parents=True,exist_ok=True)

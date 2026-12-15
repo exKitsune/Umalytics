@@ -129,6 +129,8 @@ def source_for(course_id, courses, kind, number=None):
     An older CM or a League preset can share a layout with an unrelated CM.
     The UI marks those selections as substitutes even on the exact same course.
     """
+    if kind in ('trials','custom'):
+        return None
     target = courses[str(course_id)]
     def score(key):
         cid = SOURCES[key][1]

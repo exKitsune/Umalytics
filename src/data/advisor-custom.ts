@@ -102,4 +102,7 @@ export function learned(d:SandboxRunner,ref:ReferenceData){
 // No screenshots or runner drafts are written to storage.
 export const advisorSession:{
   source?:'custom'|'career';revision?:string;draft?:SandboxRunner;runner?:SandboxRunner;
+  career?:{key:string;ids:number[];locked:number[];excluded:number[];keepGold:number[];allies:string[];
+    acePreferences:(number|null|undefined)[];edits:{stats?:Record<string,number>;budget?:number;fast?:boolean;
+      fans?:number;strategy?:number;aptitudes?:Record<string,string>}};
 }={};

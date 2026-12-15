@@ -14,6 +14,7 @@
   export let manual:Row|undefined;
   export let options:{id:number;gold:number}[];
   export let owned:number[];
+  export let inspect:(id:number)=>void;
   let against='';
   $: targets=numbered.map((row,i)=>({row,name:'Build '+(i+1)}))
     .concat(manual&&!numbered.includes(manual)?[{row:manual,name:'My Build'}]:[])
@@ -26,18 +27,18 @@
 </script>
 
 {#if target&&swaps}
-  <details class="swaps">
+  <details class="swaps" open>
     <summary>Compare with {target.name}
       <b>{swaps.added.length} in · {swaps.removed.length} out · {swaps.cost?(swaps.cost>0?'+':'−')+Math.abs(swaps.cost)+' SP':'Same SP'}</b>
     </summary>
     <div class="head">
-      {#if targets.length>1}
-        <label>Compare with
-          <select aria-label="Compare purchases with" value={target.row.label} onchange={e=>against=e.currentTarget.value}>
-            {#each targets as t}<option value={t.row.label}>{t.name}</option>{/each}
-          </select>
-        </label>
-      {/if}
+      <div class="targets" role="group" aria-label="Compare purchases with">
+        {#each targets as t (t.row.label)}
+          <button type="button" aria-pressed={target===t} onclick={()=>against=t.row.label}>
+            {t.name}
+          </button>
+        {/each}
+      </div>
       {#if changes}<span>{selection.samples.toLocaleString()} matched races</span>{/if}
     </div>
     <div class="pair">
@@ -45,10 +46,10 @@
         <div>
           <strong>{i?'Only in '+target.name:'Only in this build'}</strong>
           {#each skills as id}
-            <div class="skill" title={skillSummary(reference,id)}>
+            <button class="skill" aria-haspopup="dialog" onclick={()=>inspect(id)} title={skillSummary(reference,id)}>
               <GameIcon name={skillIconKey(reference,id)} size={23}/>
               <span>{skillName(reference,id)}</span>
-            </div>
+            </button>
           {:else}<small>None</small>{/each}
         </div>
       {/each}
@@ -87,12 +88,17 @@
   summary{cursor:pointer;line-height:1.65;color:var(--accent-text);font-weight:600}
   summary b{margin-left:8px;color:var(--text);font-weight:600}
   .swaps[open]{padding:8px 12px;background:var(--accent-soft);border-radius:8px}
-  label,.skill,.head{display:flex;align-items:center;gap:8px}
+  .targets,.skill,.head{display:flex;align-items:center;gap:8px}
   .head{justify-content:space-between;flex-wrap:wrap;margin:10px 0}
-  select{padding:4px 26px 4px 8px;font-size:inherit;width:auto;max-width:100%}
+  .targets{flex-wrap:wrap;gap:5px}
+  .targets button{padding:6px 14px;border-radius:7px;background:var(--panel);border:1px solid var(--border);font-size:inherit}
+  .targets button[aria-pressed=true]{background:var(--accent);color:#142009;border-color:var(--accent);font-weight:650}
+  .targets button:hover{border-color:var(--accent)}
   .pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:9px 0 2px}
   strong{font-weight:600;color:var(--text)}
-  .skill{margin:5px 0;min-height:23px;overflow-wrap:anywhere}
+  .skill{padding:2px 0;margin:3px 0;min-height:23px;max-width:100%;text-align:left;white-space:normal;overflow-wrap:anywhere;
+    font:inherit;color:var(--text);border:none;background:none}
+  .skill:hover span{text-decoration:underline;text-underline-offset:3px}
   small{display:block;margin:6px 0;font-size:inherit}
   table{width:100%;border-collapse:collapse;margin:8px 0;font-size:inherit}
   td,th{text-align:right;border-bottom:1px solid var(--border);font-weight:500;padding:6px 3px}

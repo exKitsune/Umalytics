@@ -58,14 +58,24 @@ Drafts last for this app session and stay separate from career captures.
 **Advisor → Career** opens once when a Grandmasters or auto-career final shop arrives.
 This happens automatically while collection is enabled. No debug setting is needed.
 Pausing collection also pauses new career captures and automatic opening.
-The shop requires the matching final race history. It includes stats, aptitudes,
-available points, Fast Learner, hints and outfit skills unlocked by awakening.
+The shop requires matching final race history. If reopening the game sends
+only the skill screen, the Advisor can use the same career’s earlier race
+results, including those captured by an older version. It checks the career
+ID, start time, outfit and turn. Reloading the same shop or switching tabs
+keeps untested skill edits in this window. Restarting Umalytics restores the
+last compared selection when it matches. A simulator or dataset change can
+require a fresh run before scores are shown.
+
+The shop includes stats, aptitudes, available points, Fast Learner, hints
+and outfit skills unlocked by awakening.
 The last reconciled checkout is available after completion. In **My Build**,
-select an evolvable gold and expand **Requirements**
-to see which counters each evolution needs. The Advisor checks the captured
-rank, race history and counters again for each proposed inventory. **Evolve**
-is the default when requirements are met. **Keep gold** opts out of an
-evolution for the current selection and future searches. Previously tested
+evolutions sit above gold with their requirements always visible. A count
+like **1 → 2 / 2** includes the effect of buying that tier. Gray evolutions
+are unavailable until the requirements and SP budget are met. Pick an
+evolution directly to buy the chain once, or click gold to downgrade for
+free. Choosing gold also keeps that form in future searches until you
+select the evolution. Each build is checked against the captured rank,
+race history and counters. Previously tested
 builds keep their original forms and scores. The controls remain available
 at zero SP. Changes in Advisor never make purchases in the game.
 
@@ -75,22 +85,20 @@ gold and evolved forms on identical draws. Choose up to 16,384 pairs or one
 pass through all eligible teams. Each metric has a paired 95% range. Usage
 counts cover the same outfit across the loaded dataset before rival filters.
 
-Choose an event and strategy for Champions Meeting or League of Heroes, or a
-distance category and strategy for Team Trials. Champions Meeting and custom
-races default to **Runner wins**. Reopening a saved comparison restores its
-objective. Custom race exposes all conditions.
+Choose an event and strategy for Champions Meeting. It defaults to **Runner
+wins**. Team Trials uses a distance category and strategy to maximize runner
+points. Custom race uses solo timing with your course, conditions, mood and
+optional HP drain. League of Heroes is disabled for now.
 For model maintenance, see [Retraining Advisor after a Champions Meeting](docs/advisor-retraining.md).
 
 Advisor matches opponents to the selected event. Where an event has no
 &#72;akuraku snapshot, the source is marked as a stand-in. Course matching
 prefers the same layout, then surface, distance category and distance.
-**Filters** narrows rival ranks and strategies. Custom also lets you pick
-a source and set mood. CM uses Great mood. League and Team Trials draw
-a random mood per runner. Builds in a comparison share opponents, course
-conditions, gates, mood and seed. **Compare My Build** has its own race
-count. It does not set the optimization budget.
+**Filters** narrows rival ranks and strategies. CM uses Great mood. Team Trials
+draws a random mood per runner. Builds in a comparison share opponents, course
+conditions, gates, mood and seed. **Compare My Build** has its own race count.
 
-In CM, League and custom races with a dataset, both teammates are optional.
+In CM, both teammates are optional.
 Open slots draw from a single event team each race. Competing builds share
 the same lineup. Team win rate includes wins by those rotating teammates.
 Choose a veteran or guest to hold a slot fixed, or use × to release it.
@@ -106,6 +114,17 @@ racing style for the simulation. A guest missing from a new dataset is redrawn
 by role where possible. Their original teams are excluded from the opponents.
 
 Use **Edit runner** for what-if stats, aptitudes, SP or Fast Learner.
+The skill shop shows the highest tier first. Choosing an upgrade highlights
+its prerequisites below it. Only the selected tier’s total counts toward SP.
+Select **Downgrade** to refund the difference. Learned skills stay locked.
+**Reset all skills to optional** removes locks and exclusions while preserving
+your picks. **Clear optional skills** removes only unlocked purchases.
+The SP bar counts affordable purchases and upgrades and shows how many fit
+this race. Click the count to see them, with compatible skills first.
+Grayed-out prices show the SP shortfall. **Details** shows condition code,
+effects and duration. **Compare My Build** runs your current selection
+alongside available recommendations on the same race draws.
+
 Hints come from the captured shop and are read-only. The lock cycles through
 **Optional**, **Locked** and **Excluded**. A lock reserves SP and requires
 that tier in every proposal. Select a build for its full shopping list and
@@ -127,12 +146,12 @@ the same and recalculates affected skill tiers and evolutions. Hover over a
 score to see its uncertainty and how many builds contributed. An ≈ marks a
 range that includes zero or fewer than 30 matched races.
 
-**Check this build** measures the contribution of each purchase in the
+**Test skills in this build** measures the contribution of each purchase in the
 selected build. Choose the total number of additional races. The complete
 build and every version missing one purchase share a fresh set of opponents
 and conditions. The freed SP stays unspent. Removing a trigger can affect
-other skills, so the estimates can overlap. **Show averages** restores the
-search estimates. The skill shop always keeps the original search scores.
+other skills, so the estimates can overlap. **Across builds** restores the
+search estimates. **This build only** returns to the saved test. The skill shop always keeps the original search scores.
 
 A grouped knapsack search and randomized purchases seed a tournament.
 Accelerated CM win searches at 20,000 races and above also test recovery
@@ -150,9 +169,7 @@ The comparison preserves the original list numbers and search skill estimates.
 The matchup table reports full-race outcomes when a given rival trio appears.
 Two different rival trios can count in one CM race. Identical trios count once.
 
-CM and custom modes score team or individual wins. League sums points for the
-three placements, varying weather and going together for the preset season.
-It uses one rival trio and six Career NPCs, without Hero Skills.
+CM scores team or individual wins.
 
 Team Trials estimates runner points from skill activations, starts, positioning
 and rush penalties. It assumes one award per learned skill per race. Ordinary
@@ -168,11 +185,11 @@ The five categories use the 83 Team Race layouts in the Global master. The model
 weights layouts equally within a category and the five season entries equally.
 Spring and Sakura together account for 40%. Weather and going use the joint
 seasonal rates in the master. The solver enumerates fixed eligibility and
-simulates conditional triggers, including applicable Wit checks. With no cached
-dataset, Team Trials fills missing positions with Career NPCs. Simulation
+simulates conditional triggers, including applicable Wit checks. Team Trials uses local veterans and fills remaining
+positions with Career NPCs. Simulation
 results depend on the lineup and may differ from live matchmaking.
 
-For races with opponents, **Optimize** checks the selected &#72;akuraku dataset
+For CM win rates, **Optimize** checks the selected &#72;akuraku dataset
 automatically. On the first run, a popup shows progress and estimated time remaining.
 A full CM23 download on the test machine took about 3½ minutes. Hide the
 popup to keep the download running in Advisor, or cancel to stop before
@@ -188,13 +205,11 @@ Repeated checks share a manifest for one minute. **Download now** loads teams
 before choosing guest aces or comparing builds. &#72;akuraku receives ordinary network information
 such as your IP address. Local builds stay on your computer.
 
-In its win-rate modes, Custom runs the selected course and conditions against
-intact teams from the closest supported course. Borrowed runners retain the race grades
-from their original event. **Filters → Opponent source** selects a different
-event. If a refresh fails, you can use saved teams or import a snapshot.
-Team Trials can also practice against Career NPCs.
+Team Trials and Custom race run offline without loading CM opponents.
+Switching back to CM reuses the last validated snapshot when the file contents,
+event, layout and simulator catalog still match.
 
-Choose **Solo time trial** under **Objective** in Custom or Champions Meeting
+Choose **Custom race** or **Solo time trial** under the CM objective
 to optimize offline. Advisor ranks builds by average finish time and shows
 how often skills activate and when they first trigger. The runner starts
 alone in gate 1 with first popularity and a fixed mood. There is no traffic,

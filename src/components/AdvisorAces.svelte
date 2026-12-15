@@ -161,6 +161,12 @@
   }
 </script>
 
+{#snippet aptitudes(ace:Ace)}
+  {#each [[role(ace),ace.aptitude],[distance,ace.distance],[surface,ace.surface]] as [label,grade]}
+    <span>{label} <GameIcon name={'rank-'+grade} label={grade} size={17}/></span>
+  {/each}
+{/snippet}
+
 <section class="aces">
   <div class="line"><h3>{rotating?'Teammates':'Team aces'}</h3>
     {#if rotating}
@@ -174,9 +180,7 @@
         <div class="portrait"><Portrait uma={ace} size={54}/>{#if ace.marker&&veteranMarkers[ace.marker]}<img class="marker" src={'./veterans/marker-'+ace.marker+'.png'} alt={favorite(ace)}/>{:else}<span class="position">{i+1}</span>{/if}</div>
         <div class="copy"><b title={name(ace)}>{name(ace)}</b><small>{origin(ace)}</small>
           <div class="traits slot-grades">
-            <span>{role(ace)} <em>{ace.aptitude}</em></span>
-            <span>{ace.team==null?distance:'Dist.'} <em>{ace.distance}</em></span>
-            <span>{ace.team==null?surface:'Surface'} <em>{ace.surface}</em></span>
+            {@render aptitudes(ace)}
           </div>
         </div>
       {:else if rotating}
@@ -197,7 +201,7 @@
     <div class="line"><h2>Choose ace {slot+1}</h2><button aria-label="Close picker" onclick={()=>dialog.close()}>✕</button></div>
     <div class="tabs">
       <button aria-pressed={source==='mine'} class:chosen={source==='mine'} onclick={()=>switchSource('mine')}>My veterans · {roster.length}</button>
-      <button aria-pressed={source==='guest'} class:chosen={source==='guest'} onclick={()=>switchSource('guest')}>Random · {local?'Local import':opponentProvider}</button>
+      {#if rotating}<button aria-pressed={source==='guest'} class:chosen={source==='guest'} onclick={()=>switchSource('guest')}>Random · {local?'Local import':opponentProvider}</button>{/if}
       {#if source==='mine'}
         <button class="sync" disabled={checking} onclick={checkRoster} aria-label="Refresh local roster" title="Open Veterans in game with collection enabled, then check the local copy.">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 7M20 4v7h-7"/></svg>
@@ -308,7 +312,7 @@
           <div class="feature">
             <Portrait uma={v} size={100}/>
             <div class="copy"><small>{outfit(v)}</small><h2>{name(v)}</h2>
-              <div class="traits">{role(v)} <em>{v.aptitude}</em> · Distance <em>{v.distance}</em> · Surface <em>{v.surface}</em> · {v.skills} skills</div>
+              <div class="traits slot-grades">{@render aptitudes(v)}<span>{v.skills} skills</span></div>
               {#if v.races}
                 <div class="record"><b>{rate(v.wins,v.races)} runner</b><b>{rate(v.teamWins,v.races)} team</b><small>{v.races.toLocaleString()} races</small></div>
               {/if}
@@ -354,12 +358,11 @@
   .unpin{padding:5px 7px;color:var(--subtle);background:transparent}
   .unpin:hover{color:var(--text);background:var(--accent-soft)}
   .portrait{position:relative;line-height:0}.portrait .position{position:absolute;bottom:0;left:0;background:var(--accent);color:#152005;border-radius:6px;font:700 11px/18px system-ui;width:18px;height:18px;text-align:center}
-  .slot-grades{display:flex;gap:2px 7px;flex-wrap:wrap}.slot-grades span{white-space:nowrap}
+  .slot-grades{display:flex;gap:2px 7px;flex-wrap:wrap}.slot-grades span{display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
   .arrow{margin-left:auto;color:var(--subtle,var(--muted));width:15px;flex:none}
   .empty{width:46px;line-height:46px;text-align:center;border:1px dashed var(--border);border-radius:50%;color:var(--accent-text);font-size:22px}
   .copy{min-width:0;flex:1}.copy b{font-size:var(--font-13);display:block;overflow-wrap:anywhere}
   .copy small{margin:2px 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  em{color:var(--accent-text);font-style:normal;font-weight:650}
   button.chosen{border-color:var(--accent);background:var(--accent-soft);color:var(--accent-text)}
   button:hover:enabled{border-color:var(--accent)}
   dialog{width:min(1390px,95vw);height:min(980px,91dvh);max-height:91dvh;max-width:95vw;overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain;padding:0;border-radius:14px;background:var(--bg);border:1px solid var(--border);box-shadow:0 20px 90px #0007}

@@ -12,6 +12,9 @@
   import AdvisorOpponents, {type FieldReport,type OpponentSample} from './AdvisorOpponents.svelte';
   import GameIcon from './GameIcon.svelte';
   import SimSymbol from './SimSymbol.svelte';
+  import {skillFamilies,shopView,type ShopScope,type ShopStatus,selectTier,selectForm,buildForms,shopBudget,raceFitFirst,type Choice,type Evolution,type SkillFamily} from '../data/advisor-shop';
+  import AdvisorSkills from './AdvisorSkills.svelte';
+  import SkillDefinitionPopover from './SkillDefinitionPopover.svelte';
   import AdvisorChanges from './AdvisorChanges.svelte';
   import AdvisorImpact from './AdvisorImpact.svelte';
   import {buildAverages,impactLabel,impactQuestions,uncertain,type Estimate,type SearchScore as Score} from '../data/advisor-impact';
@@ -24,8 +27,7 @@
   let mounted=false,loadedRevision='';
   type Edits={stats?:Record<string,number>;budget?:number;fast?:boolean;fans?:number;strategy?:number;aptitudes?:Record<string,string>};
   type Uma={fans:number;aptitudes?:Record<string,string>;cardId:number;charaId:number;stats:Record<string,number>;skills:{id:number}[]};
-  type Choice={extra?:boolean;coverage?:number;fixed?:boolean;award?:number;display:number;native:boolean;id:number;group:number;base:number;price:number;hint:number;gold:boolean;evo:number|null;recorded:boolean;conflict:string|null};
-  type Shop={initialGold?:number[];sandbox?:boolean;modified?:boolean;owned:number[];evolving?:boolean;options:Evolution[];pending?:boolean;progress:{id:number;gold:number;met:boolean|null}[];key:string;at:string;budget:number;fast:boolean;choices:Choice[];focal:{uma:Uma;distance:string;surface:string;strategy:number;strategyAptitude:string}};
+  type Shop={career?:string;initialGold?:number[];sandbox?:boolean;modified?:boolean;owned:number[];evolving?:boolean;options:Evolution[];pending?:boolean;progress:{id:number;gold:number;met:boolean|null}[];key:string;at:string;budget:number;fast:boolean;choices:Choice[];focal:{uma:Uma;distance:string;surface:string;strategy:number;strategyAptitude:string}};
   import AdvisorDownload, {type Transfer} from './AdvisorDownload.svelte';
   import AdvisorAces,{type Ace} from './AdvisorAces.svelte';
   import AdvisorRole,{roleOrder,roleColors} from './AdvisorRole.svelte';
@@ -36,10 +38,10 @@
   import {balancedAce, type ComparisonStats, type WinChanges} from '../data/advisor-changes';
   type Gap={changes?:WinChanges;gained?:number;lost?:number;leader:string;delta:number;margin:number;bounds?:Bounds};
   type Row={against?:Record<string,ComparisonStats>;traffic?:TrafficSwap;fastDecile?:number;normalTime?:number;normalEmpty?:number;triggerTime?:Record<number,number>;gap?:Gap;personal?:{gained:number;lost:number;interval:Bounds};finishTime?:number;fullSpurt?:number;lineup:number[];matchups:Matchup[];breakdown?:Record<string,number>;expectedActivations?:number;maximum?:number;rates?:Record<number,number>;value:number;se:number;delta:number;samples:number;evolved:number[];panels:{delta:number;interval:[number,number]|null}[];label:string;team:number;solo:number;cost:number;ids:number[];interval:[number,number]|null;gained:number;lost:number;mean:number;activations:Record<number,number>|null;empty:number|null};
-  type State={event:string;evolutionUsage:Record<number,{total:number;gold:number;evolved:number}>;events:{cached:boolean;key:string;name:string;courseId:number}[];compatible:{total:number;new:number;changed:number;unsupported:number[];bundled:boolean};shop:Shop|null;roster:Ace[];rosterAt?:string|null;guests:Ace[];trials:Record<string,number[]>;pool:Field|null;engine:string;status:Job};
+  type SavedSelection=Pick<Options,'shop'|'ids'|'allies'|'edits'|'locked'|'excluded'|'keepGold'|'style'|'acePreferences'|'n'|'fullField'|'optimize'|'fieldMode'|'role'|'goal'|'kind'|'stress'|'mood'|'randomMood'|'searchMode'|'budget'>;
+  type State={selection?:SavedSelection|null;incomplete?:boolean;event:string;evolutionUsage:Record<number,{total:number;gold:number;evolved:number}>;events:{cached:boolean;key:string;name:string;courseId:number}[];compatible:{total:number;new:number;changed:number;unsupported:number[];bundled:boolean};shop:Shop|null;roster:Ace[];rosterAt?:string|null;guests:Ace[];trials:Record<string,number[]>;pool:Field|null;engine:string;status:Job};
   import presets from '../sandbox/event-presets.json';
   type Course={courseId:number;weather:number;ground:number;season:number;time:number;grade:number};
-  type Evolution={id:number;gold:number;active:boolean;owned:boolean;met:boolean|null;requirements:{description:string;total_count:number;current_count:number}[][]};
   type Check={opponents?:FieldReport;full:number;n:number;teams?:number;items:{bounds?:Bounds;gained?:number;lost?:number;id:number;form:number;changed:number[];value:number;se:number;without:number;active:number}[]};
   let checks:Record<string,Check>={},openCheck='',impactBudget=20000;
   function checkKey(row:Row,budget:number,identity?:string){return identity+'-'+row.label+'-'+budget}
@@ -99,7 +101,7 @@
     const changed=(goal==='time')!==(value==='time');
     goal=value;
     if(!changed)return;
-    if(goal==='time'){randomMood=false;role='ace';if(!n)n=4096;}
+    if(goal==='time'){randomMood=false;role='ace';style=0;fieldMode='mixed';if(!n)n=4096;}
     void load(false,undefined,true);
   }
   let role:'ace'|'debuffer'='ace';
@@ -127,10 +129,14 @@
     finally{testingForm=0;busy=''}
   }
   function chooseForm(evo:Evolution,evolve:boolean){
-    if(disabled||!evo.met||evolve===!keepGold.includes(evo.id))return;
-    const next=keepGold.filter(i=>i!==evo.id);
-    if(!evolve)next.push(evo.id);
-    void configure(edits,next.sort((a,b)=>a-b));
+    if(disabled||!shop||evolve&&(!previewReady||!(evo.owned?evo.met:evo.afterPurchase)))return;
+    const {selection,forms}=selectForm(shop.choices,ids,keepGold,evo,evolve);
+    void applySelection(selection,forms);
+  }
+  function applySelection(selection:number[],forms:number[]){
+    if(!same(forms,keepGold))return configure(edits,forms,selection);
+    void keepShopPosition();
+    ids=selection;
   }
   const crossesZero=([low,high]:Bounds)=>low<=0&&high>=0;
   const closeGap=(g:Gap)=>g.bounds?crossesZero(g.bounds):Math.abs(g.delta)<=g.margin;
@@ -160,6 +166,18 @@
     acePreferences[slot]=style;
   }
   let category='Medium',filtersOpen=false;
+  // Keep the event lineup and filters separate from local Trials autofill.
+  let cmSetup:{preset:string;goal:string;role:'ace'|'debuffer';allies:string[];acePreferences:typeof acePreferences;
+    style:number;fieldMode:string;preferSaved:boolean;shop?:string}|undefined;
+  let customSetup:{course:Course;mood:number}|undefined;
+  function localSettings(){
+    if(kind==='cm')return;
+    role='ace';style=0;fieldMode='mixed';
+    goal=kind==='trials'?'trials':'time';
+    randomMood=kind==='trials';
+    if(randomMood)mood=5;
+    if(!n)n=4096;
+  }
   const conditions=[
     ['season','Season',['','Spring','Summer','Fall','Winter','Sakura']],
     ['weather','Weather',['','Sunny','Cloudy','Rain','Snow']],
@@ -172,16 +190,22 @@
   const statNames=['speed','stamina','power','guts','wisdom'];
   const colors=['#58b6ec','#fa8581','#eab65e','#e78bce','#80ce94','#ab97fa'];
   let state:State|undefined, shop:Shop|undefined,job:Job={phase:'idle'};
-  let auto=true,style=0,editing=false,sort='impact',resultOrder='impact';
+  let style=0,editing=false,sort='impact',resultOrder='impact';
   let edits:Edits={}, draft:Edits={},locked:number[]=[],excluded:number[]=[];
   const grades=['S','A','B','C','D','E','F','G'];
   const aptitudeLabels:Record<string,string>={turf:'Turf',dirt:'Dirt',short:'Sprint',mile:'Mile',middle:'Medium',long:'Long',front:'Front',pace:'Pace',late:'Late',end:'End'};
   let displayIndex=-1,earlyIndex=0;
-  let reportSource='main',expandSelection=false;
+  let reportSource='main';
+  let definition:number|null=null;
+  const inspect=(id:number)=>definition=id;
+  let preparingComparison=false;
+  let comparisonError='';
+  let verdict:HTMLDivElement|undefined;
   const same=(a:unknown,b:unknown)=>JSON.stringify(a)===JSON.stringify(b);
   let fieldMode='mixed',randomMood=false;
   const comparisonSizes=[32,64,128,256,512,1024,2048,4096,8192];
-  let ids:number[]=[],allies:string[]=[],n=4096,query='',filter='fits',busy='',error='',timer:number,alive=true;
+  let scope:ShopScope='fits',filter:ShopStatus='any';
+  let ids:number[]=[],allies:string[]=[],n=4096,query='',busy='',error='',timer:number,alive=true;
   const name=(u:Pick<Uma,'charaId'>)=>reference.metadata.characters[u.charaId]??String(u.charaId);
   const when=(at:string)=>new Date(at).toLocaleString(undefined,{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});
   const evoCount=(row:Row)=>row.evolved.length+(row.evolved.length===1?' evolution':' evolutions');
@@ -228,9 +252,17 @@
     await tick();
     document.querySelector('.source-bar')?.scrollIntoView({block:'start'});
   }
+  // Keep untested changes in this window only. A new career, purchase or
+  // hint set changes the key and can never inherit this draft.
+  function rememberCareer(){
+    if(!shop?.career||sourceMode!=='career')return;
+    advisorSession.career={key:shop.key,ids:[...ids],locked:[...locked],excluded:[...excluded],
+      keepGold:[...keepGold],edits:structuredClone(edits),allies:[...allies],acePreferences:[...acePreferences]};
+  }
   function switchSource(next:'custom'|'career'){
     scanOpen=false;editing=false;error='';
     if(next!==sourceMode){
+      rememberCareer();
       sourceMode=next;
       shop=undefined;finished=undefined;ids=[];keepGold=[];locked=[];excluded=[];edits={};allies=[];acePreferences=[];
       job={phase:'idle'};previewVersion++;progress=[];
@@ -240,10 +272,12 @@
   }
   function select(s:Shop,restore=true){
     checks={};openCheck='';
-    displayIndex=-1;reportSource='main';expandSelection=false;editing=false;edits={};locked=[];excluded=[];shop=s;query='';filter='fits';error='';progress=s.options;
+    displayIndex=-1;reportSource='main';definition=null;comparisonError='';editing=false;edits={};locked=[];excluded=[];shop=s;resetFilters();error='';progress=s.options;
     acePreferences=[];keepGold=s.initialGold??[];formTests={};formError='';
-    const old=job.params;
-    if(restore&&old?.shop===s.key&&(!old.kind||kind===old.kind)&&old.field===(state?.pool?.digest??null)&&state&&old.engine.startsWith(state.engine)){
+    const validJob=job.params&&state&&job.params.field===(state.pool?.digest??null)&&job.params.engine.startsWith(state.engine);
+    const old=validJob?job.params:state?.selection;
+    ids=[];allies=[];
+    if(restore&&old?.shop===s.key&&(!old.kind||kind===old.kind)){
       keepGold=old.keepGold??[];locked=old.locked??[];excluded=old.excluded??[];style=old.style??0;edits=old.edits??{};
       // Restored legacy autofills are fixed in the saved results. Empty
       // positions keep their index even with only the second slot pinned.
@@ -254,14 +288,19 @@
       });
       ids=old.ids;allies=old.allies;n=old.fullField?0:old.optimize?4096:old.n;fieldMode=old.fieldMode;
       role=old.role??'ace';goal=old.goal;stress=old.stress??0;
-      if(kind==='custom'){mood=old.mood;randomMood=old.randomMood;}
+      if(kind==='custom')mood=old.mood;
       if(old.searchMode==='custom'||old.searchMode==='fixed'){
         searchMode='custom';customRaces=old.budget.toLocaleString('en-US');
       }else searchMode=old.searchMode==='quick'?'quick':'thorough';
-      return;
     }
-    ids=[];
-    allies=[];
+    if(s.career){
+      const saved=advisorSession.career;
+      if(saved?.key===s.key&&job.phase!=='running'){
+        ({ids,locked,excluded,keepGold,edits,allies,acePreferences}=saved);
+      }
+      advisorSession.career=undefined;
+    }
+    localSettings();
   }
   function fillAces(s:Shop,source:string[]){
     const roster=state?.roster??[],guests=state?.guests??[];
@@ -293,7 +332,7 @@
       }
     }
     if(kind==='trials'){
-      for(let i=0;i<2;i++)if(!result[i])take(i,roster.find(eligible)??guests.find(eligible));
+      for(let i=0;i<2;i++)if(!result[i])take(i,roster.find(eligible));
     }
     return result;
   }
@@ -309,15 +348,13 @@
     busy='Reading career…';
     try{
       const last=await api<Partial<Options>>('advisor/resume',{sourceMode:initialMode},token);
-      if(last.course&&last.event&&last.goal&&reference.courses[last.course.courseId]){
+      if(last.course&&last.event&&last.goal&&last.kind!=='loh'&&last.goal!=='loh'&&reference.courses[last.course.courseId]){
         // select() restores Team wins only for a matching saved or running comparison.
         course=last.course;event=last.event;goal=last.goal==='team'?defaultGoal:last.goal;role=last.role??'ace';stress=last.stress??0;
-        const found=presets.events.find(p=>p.courseId===course.courseId&&p.kind===(goal==='loh'?'loh':'cm')&&
+        const found=presets.events.find(p=>p.courseId===course.courseId&&p.kind==='cm'&&
           (p.season==null||p.season===course.season)&&(p.weather==null||p.weather===course.weather)&&(p.ground==null||p.ground===course.ground));
-        kind=goal==='trials'?'trials':goal==='loh'?'loh':found?'cm':'custom';
-        if(last.kind)kind=last.kind;
-        auto=kind!=='custom'||(last.auto??true);
-        randomMood=kind==='loh'||kind==='trials';
+        kind=last.kind??(goal==='trials'?'trials':found?'cm':'custom');
+        localSettings();
         if(kind==='trials'){
           category=last.category??Object.keys(groups).find(k=>groups[k]===course.courseId)??'Medium';
           course={courseId:groups[category],weather:1,season:1,ground:1,time:2,grade:100};
@@ -330,7 +367,7 @@
       sourceMode='custom';
       startCustom();
     }else{
-      if(revision&&goal==='time'&&revision!==advisorSession.revision)goal=defaultGoal;
+      if(revision&&kind==='cm'&&goal==='time'&&revision!==advisorSession.revision)goal=defaultGoal;
       advisorSession.revision=revision;
       await load();
     }
@@ -374,39 +411,45 @@
     }
   }
   async function load(refresh=false,document?:unknown,changed=false,search=false){
+    if((refresh||document)&&(kind!=='cm'||goal==='time'))return;
     const seq=++requestId;
     const previousPool=state?.pool;
     refreshFailed=false;updateMessage='';
-    if(changed||refresh||document)preferSaved=false;
+    if(refresh||document)preferSaved=false;
     if(refresh){
       transfer={id:crypto.randomUUID(),started:performance.now(),search,stopping:false};
       const id=transfer.id;
       pollTimer=window.setTimeout(()=>void downloadProgress(id),350);
     }
-    busy=refresh?'Downloading teams…':changed?'Updating opponents…':sourceMode==='custom'?'Preparing runner…':'Reading career…';error='';
+    busy=refresh?'Downloading teams…':changed?'Loading race settings…':sourceMode==='custom'?'Preparing runner…':'Reading career…';error='';
     let received=false;
     try{
       const result=await api<State>(document?'advisor/import':refresh?'advisor/refresh':'advisor/load',{
-        sourceMode,sandbox:sourceMode==='custom'?customRunnerData:undefined,course,event,document,kind,goal,auto,manual:refresh&&!search,id:transfer?.id,number:presets.events.find(e=>e.id===preset)?.number,
-        allies,category:kind==='trials'?category:null
+        sourceMode,sandbox:sourceMode==='custom'?customRunnerData:undefined,course,event:kind==='cm'?event:kind,document,kind,goal,auto:true,manual:refresh&&!search,id:transfer?.id,number:presets.events.find(e=>e.id===preset)?.number,
+        allies:kind!=='cm'||goal==='time'?[]:sourceMode==='career'&&!shop&&advisorSession.career?advisorSession.career.allies:allies,category:kind==='trials'?category:null
       },token);
       if(!alive||seq!==requestId)return;
       received=true;state=result;event=result.event;job=state.status;now=Date.now();
       if(refresh&&!search&&result.pool)updateMessage=result.pool.source===previousPool?.source&&result.pool.digest===previousPool?.digest?'Up to date':'Teams updated';
       finished=job.phase==='complete'?job:undefined;
       const target=state.shop;
-      if(!target){shop=undefined;editing=false;ids=[];locked=[];excluded=[];edits={};}
+      if(!target){
+        rememberCareer();
+        shop=undefined;editing=false;ids=[];locked=[];excluded=[];edits={};keepGold=[];allies=[];acePreferences=[];
+        previewVersion++;progress=[];
+      }
       else{
         if(target.key!==shop?.key){
-          const keepMates=shop?.pending&&!job.params&&(shop.focal.uma.cardId===target.focal.uma.cardId);
+          const sameCareer=!!shop?.career&&shop.career===target.career&&!job.params&&!state.selection;
           const prior={allies,acePreferences,keepGold};
-          const sameCareer=shop?.pending&&target.pending&&!shop.sandbox&&!target.sandbox&&
-            shop.focal.uma.cardId===target.focal.uma.cardId&&target.evolving&&!job.params;
           select(target,!changed);
-          if(sameCareer)keepGold=prior.keepGold.filter(id=>target.options.some(e=>e.id===id));
-          if(keepMates){allies=prior.allies;acePreferences=prior.acePreferences;}
+          if(sameCareer){
+            allies=prior.allies;acePreferences=prior.acePreferences;
+            if(target.evolving)keepGold=prior.keepGold.filter(id=>target.options.some(e=>e.id===id));
+          }
         }
         if(goal!=='time')allies=fillAces(target,allies);
+        else if(kind==='custom'){allies=[];acePreferences=[];}
         const adjusted=Object.keys(edits).length||keepGold.length||target.initialGold?.length?await api<Shop>('advisor/configure',{shop:target.key,edits,keepGold},token):target;
         if(!alive||seq!==requestId)return;
         shop=adjusted;
@@ -421,8 +464,7 @@
       refreshFailed=refresh&&!received&&!transfer?.stopping;
       error=transfer?.stopping?'':refreshFailed
         ?'Could not update '+sourceName+' teams. '+(state?.pool?'Your saved teams are still available.':
-          kind==='custom'?'Choose a saved source or import teams under Filters.':
-          kind==='trials'?'You can practice with Career NPCs.':'Retry or import matching teams under Filters.')
+          'Retry or import matching teams under Filters.')
         :String(e);
       if(transfer?.useSaved&&!received&&state?.pool===previousPool&&canUseSavedTeams(previousPool,event)){
         preferSaved=true;
@@ -439,8 +481,8 @@
     const before=revision;
     const requestedEvent=event;
     const saved=canUseSavedTeams(field,requestedEvent)&&state.event===requestedEvent;
-    const skipUpdate=useSaved&&support||saved&&(useSaved||preferSaved);
-    if(!timeTrial&&!skipUpdate&&needsOpponentUpdate(field,Date.now())){
+    const skipUpdate=saved&&(useSaved||preferSaved);
+    if(usesOpponents&&!skipUpdate&&needsOpponentUpdate(field,Date.now())){
       const chosen=allies.slice();
       const loaded=await load(true,undefined,false,true);
       // Wait for the refreshed guest slots, filters and request digest before
@@ -456,21 +498,30 @@
         return;
       }
     }
-    if(!ready||(!timeTrial&&!support&&teamCount<32)){
+    if(!ready||(usesOpponents&&teamCount<32)){
       error=!ready?'Load event teams before optimizing.':'At least 32 teams required. Broaden the opponent filters.';
       return;
     }
     await action('run',!asBuilt);
   }
   function changeMode(next:string){
-    if(next===kind)return;
-    preferSaved=false;
-    filtersOpen=false;auto=true;kind=next;mood=5;goal=next==='loh'||next==='trials'?next:defaultGoal;randomMood=next==='loh'||next==='trials';
-    if(next==='loh'||next==='cm')applyPreset(presets.events.find(p=>p.kind===next&&p.number===(next==='cm'?23:1))?.id??'');
+    if(next===kind||next==='loh')return;
+    if(kind==='cm')cmSetup={preset,goal,role,allies,acePreferences,style,fieldMode,preferSaved,shop:shop?.key};
+    if(kind==='custom')customSetup={course:{...course},mood};
+    filtersOpen=false;preferSaved=false;kind=next;mood=5;randomMood=false;
+    role='ace';goal=defaultGoal;allies=[];acePreferences=[];
+    if(kind==='cm'){
+      if(cmSetup&&cmSetup.shop===shop?.key){
+        ({role,goal,allies,acePreferences,style,fieldMode,preferSaved}=cmSetup);
+      }
+      applyPreset(cmSetup?.preset||presets.events.find(p=>p.kind==='cm'&&p.number===23)?.id||'',true);
+      return;
+    }
+    preset='';localSettings();
+    if(kind==='trials')chooseCategory(category);
     else{
-      preset='';
-      if(next==='trials')chooseCategory(category);
-      else void load(false,undefined,true);
+      if(customSetup)({course,mood}=customSetup);
+      void load(false,undefined,true);
     }
   }
   function chooseCategory(value:string){
@@ -484,16 +535,12 @@
     else next.strategy=value;
     void configure(next);
   }
-  function applyPreset(id:string){
+  function applyPreset(id:string,restoring=false){
     const p=presets.events.find(p=>p.id===id);
     if(!p?.courseId)return;
+    if(!restoring)preferSaved=false;
     preset=id;
     course={courseId:p.courseId,season:p.season??1,weather:p.weather??1,ground:p.ground??1,time:p.time??2,grade:100};
-    void load(false,undefined,true);
-  }
-  function dataset(value:string){
-    auto=value==='auto';
-    if(!auto)event=value;
     void load(false,undefined,true);
   }
   function editRunner(s:Shop){
@@ -502,7 +549,7 @@
     if(u.aptitudes){draft.aptitudes={...u.aptitudes};draft.strategy=s.focal.strategy;}
     editing=true;
   }
-  async function configure(next:Edits,forms=keepGold){
+  async function configure(next:Edits,forms=keepGold,selection=ids){
     const original=state?.shop;
     if(!original)return;
     const seq=++requestId;
@@ -511,15 +558,16 @@
       const adjusted=Object.keys(next).length||forms.length||original.initialGold?.length?await api<Shop>('advisor/configure',{shop:original.key,edits:next,keepGold:forms},token):original;
       if(!alive||seq!==requestId)return;
       const cost=(list:number[])=>adjusted.choices.reduce((total,c)=>total+(list.includes(c.id)?c.price:0),0);
-      if(cost(ids)>adjusted.budget){
+      if(cost(selection)>adjusted.budget){
         const keep:number[]=[];
-        for(const id of [...locked,...ids.filter(i=>!locked.includes(i))]){
+        for(const id of [...locked,...selection.filter(i=>!locked.includes(i))]){
           if(cost([...keep,id])<=adjusted.budget)keep.push(id);
         }
-        error='Removed over-budget skills · '+ids.filter(id=>!keep.includes(id)).map(id=>skillName(reference,id)).join(', ');
-        locked=locked.filter(id=>keep.includes(id));ids=keep;filter='fits';
+        error='Removed over-budget skills · '+selection.filter(id=>!keep.includes(id)).map(id=>skillName(reference,id)).join(', ');
+        locked=locked.filter(id=>keep.includes(id));selection=keep;resetFilters();
       }
-      edits=next;keepGold=forms;shop=adjusted;editing=false;
+      void keepShopPosition();
+      ids=selection;edits=next;keepGold=forms;shop=adjusted;editing=false;
     }catch(e){error=String(e)}finally{if(seq===requestId)busy=''}
   }
   function applyRunner(){
@@ -540,7 +588,11 @@
     if(alive&&job.phase==='running')timer=window.setTimeout(()=>action('status'),90);
   }
   async function action(mode:'run'|'cancel'|'status',optimize=false){
-    if(mode==='run')earlyIndex=0;
+    if(mode==='run'){
+      earlyIndex=0;
+      preparingComparison=!optimize&&!asBuilt;
+      comparisonError='';
+    }
     if(mode!=='status')busy=mode==='run'?'Preparing…':'Stopping…';
     error='';
     try{
@@ -552,20 +604,43 @@
         finished=job;checks={};openCheck='';displayIndex=-1;reportSource='main';
         if(!job.params?.optimize){
           await tick();
-          document.querySelector('.comparison')?.scrollIntoView({block:'start'});
+          verdict?.focus({preventScroll:true});
+          verdict?.scrollIntoView({block:'start'});
         }
       }
+      if(job.phase==='error'&&(preparingComparison||comparing))comparisonError=job.message??'Comparison failed.';
+      else comparisonError='';
       watch();
-    }catch(e){error=String(e);if(mode==='status')watch()}finally{busy=''}
+    }catch(e){
+      error=String(e);
+      if(preparingComparison||comparing)comparisonError=error;
+      if(mode==='status')watch();
+    }finally{preparingComparison=false;busy=''}
+  }
+  // A purchase can switch the results above the shop between a tested
+  // build and an untested one. Keep the visible rows under the pointer.
+  let shopList:HTMLElement|undefined;
+  async function keepShopPosition(){
+    const list=shopList;
+    if(!list)return;
+    const {top,bottom}=list.getBoundingClientRect();
+    if(top>=window.innerHeight||bottom<=0)return;
+    await tick();
+    if(list!==shopList||!list.isConnected)return;
+    const shift=list.getBoundingClientRect().top-top;
+    if(Math.abs(shift)>=1)window.scrollBy(0,shift);
   }
   function toggle(c:Choice){
-    if(locked.includes(c.id)||excluded.includes(c.id))return;
-    ids=ids.includes(c.id)?ids.filter(id=>id!==c.id):[...ids.filter(id=>shop?.choices.find(o=>o.id===id)?.group!==c.group),c.id];
+    if(!shop||!sp.actions.get(c.id)?.canPick)return;
+    void keepShopPosition();
+    ids=selectTier(shop.choices,ids,c);
   }
   function rule(c:Choice,mode:string){
+    void keepShopPosition();
     locked=locked.filter(id=>id!==c.id);
     excluded=excluded.filter(id=>id!==c.id);
     if(mode==='lock'){
+      if(!sp.actions.get(c.id)?.canPick)return;
       if(!ids.includes(c.id))toggle(c);
       locked=[...locked,c.id];
     }
@@ -582,11 +657,29 @@
     if(!selection.length||!s.options.length){progress=s.options;previewReady=true;return;}
     try{
       const result=await api<{changes:Evolution[]}>('advisor/preview',{shop:s.key,ids:selection,edits:overrides,keepGold:forms},token);
-      if(seq===previewVersion){progress=result.changes;previewReady=true;}
+      if(seq===previewVersion){
+        void keepShopPosition();
+        progress=result.changes;previewReady=true;
+      }
     }catch(e){if(seq===previewVersion)error=String(e)}
   }
-  function pick(row:Pick<Row,'ids'>){
-    ids=[...row.ids];filter='fits';query='';
+  function resetFilters(){
+    scope='fits';filter='any';query='';
+  }
+  async function toggleAffordable(){
+    if(showingAffordable)resetFilters();
+    else{scope='all';filter='affordable';query='';}
+    await tick();
+    shopList?.scrollIntoView({block:'start'});
+  }
+  async function pick(row:Pick<Row,'ids'>&Partial<Pick<Row,'evolved'>>){
+    if(!shop)return;
+    if(!sameList(ids,row.ids)){
+      const forms=row.evolved?buildForms(shop.options,shop.owned,row.ids,row.evolved,keepGold):keepGold;
+      await applySelection([...row.ids],forms);
+    }
+    resetFilters();
+    await tick();
     document.querySelector('.shoplist')?.scrollIntoView({block:'start'});
   }
   let now=Date.now();
@@ -597,6 +690,7 @@
   onMount(()=>{
     loadedRevision=revision;mounted=true;void resume();
     return ()=>{
+      rememberCareer();
       alive=false;
       if(transfer)stopTransfer();
       window.clearTimeout(pollTimer);window.clearTimeout(spaceTimer);window.clearTimeout(timer);
@@ -606,19 +700,21 @@
   $: if(mounted&&revision!==loadedRevision&&!busy&&!running){
     loadedRevision=revision;
     advisorSession.revision=revision;
-    if(revision&&goal==='time')goal=defaultGoal;
-    if(revision||sourceMode==='career')switchSource('career');
+    if(!revision||sourceMode!=='career'||revision!==shop?.key){
+      if(revision&&kind==='cm'&&goal==='time')goal=defaultGoal;
+      if(revision||sourceMode==='career')switchSource('career');
+    }
   }
 
   $: disabled=!!busy||running||editing;
-  $: field=state?.pool;
+  $: usesOpponents=kind==='cm'&&!timeTrial;
+  $: field=usesOpponents?state?.pool:null;
   $: checkedAt=field?.checkedAt??field?.retrieved;
-  $: dueUpdate=!timeTrial&&needsOpponentUpdate(field,now);
+  $: dueUpdate=usesOpponents&&needsOpponentUpdate(field,now);
   $: canSkip=dueUpdate&&state?.event===event&&canUseSavedTeams(field,event);
   $: pendingUpdate=dueUpdate&&!(canSkip&&preferSaved);
   $: eventPreset=presets.events.find(e=>e.id===preset);
-  $: substitute=eventPreset?event.split('-')[0]!==eventPreset.kind+eventPreset.number:
-    kind==='custom'&&!!source&&source.courseId!==course.courseId;
+  $: substitute=!!eventPreset&&event.split('-')[0]!==eventPreset.kind+eventPreset.number;
   $: sourceName=event.split('-')[0].toUpperCase();
   $: filtered=style!==0||fieldMode!=='mixed';
   $: track=reference.courses[course.courseId];
@@ -631,14 +727,18 @@
   $: picked=shop?.choices.filter(c=>ids.includes(c.id))??[];
   $: remaining=(shop?.budget??0)-picked.reduce((sum,c)=>sum+c.price,0);
   $: saving=picked.reduce((sum,c)=>sum+c.base-c.price,0);
-  $: fixedGroups=new Set(picked.filter(c=>locked.includes(c.id)).map(c=>c.group));
-  $: affordable=(c:Choice)=>(!fixedGroups.has(c.group)||locked.includes(c.id))&&c.price<=remaining+(picked.find(o=>o.group===c.group)?.price??0);
+  $: sp=shopBudget(shop?.choices??[],picked,remaining,locked,excluded);
+  $: buyCount=sp.affordable.size;
+  $: showingAffordable=filter==='affordable'&&scope==='all'&&!query.trim();
+  $: evolutionNote=sp.otherEvolutions?
+    'Race + evolutions includes '+sp.otherEvolutions+' more affordable '+(sp.otherEvolutions===1?'skill':'skills')+' with an evolution path despite a race mismatch.':'';
+  $: buyHint=showingAffordable?'Return to the default skill list':
+    'Show all affordable purchases and upgrades, with race fits first. '+evolutionNote;
   $: seats=timeTrial?[]:kind==='trials'?allies.filter(Boolean):[allies[0]??'',allies[1]??''];
   $: mates=allies.map(id=>state?.roster.find(v=>v.key===id)??state?.guests.find(v=>v.key===id));
   $: trialMode=kind==='trials';
   $: raceCount=state?.trials[category]?.length??0;
   $: guestTeams=new Set(mates.map(v=>v?.team).filter((v):v is number=>v!=null));
-  $: support=trialMode&&!field;
   $: circuit=({2:'Inner',3:'Outer',4:'Outer to inner'} as Record<number,string>)[track?.course];
   $: params=finished?.params;
   $: current=params&&params.snapshot===(field?.snapshot??null)&&params.source===(field?.source??null)
@@ -657,11 +757,12 @@
   const sameList=(a:number[],b:number[])=>a.length===b.length&&a.every(i=>b.includes(i));
 
   function evidence(score:Score){
-    if(timeTrial)return score.pairs.toLocaleString()+' matched runs across '+score.pairedBuilds+' builds · Average time saved · Standard error '+(score.se*1000).toFixed(1)+' ms';
+    const note=formsChanged?'Scores use original forms · ':'';
+    if(timeTrial)return note+score.pairs.toLocaleString()+' matched runs across '+score.pairedBuilds+' builds · Average time saved · Standard error '+(score.se*1000).toFixed(1)+' ms';
     const estimate=score.bounds?
       `${score.gained} ${score.gained===1?'win':'wins'} gained · ${score.lost} lost · Exploratory 95% range ${signed(score.bounds[0])} to ${signed(score.bounds[1])} pp`:
       `Standard error ${score.se.toFixed(1)} ${unit}`;
-    return `${uncertain(score)?'Uncertain · ':''}${score.pairs.toLocaleString()} races repeated without this skill across ${score.pairedBuilds} builds · ${estimate} · Used in ${score.tournamentBuilds} of ${score.builds} competing builds`;
+    return note+`${uncertain(score)?'Uncertain · ':''}${score.pairs.toLocaleString()} races repeated without this skill across ${score.pairedBuilds} builds · ${estimate} · Used in ${score.tournamentBuilds} of ${score.builds} competing builds`;
   }
   // A check is conditional on this exact list. Never replace the search
   // evidence for other builds or the shop with these conditional scores.
@@ -680,17 +781,32 @@
     return (a:Choice,b:Choice)=>(mode==='expected'||mode==='efficient'?expected(b)-expected(a):mode==='impact'?(impact?.[b.id]?.score??-Infinity)-(impact?.[a.id]?.score??-Infinity)
       :mode==='price'?a.price-b.price:mode==='hint'?b.hint-a.hint:0)||a.display-b.display||a.id-b.id;
   }
-  $: choices=(shop?.choices??[]).filter(c=>(filter==='all'||filter==='rules'&&(locked.includes(c.id)||excluded.includes(c.id))
-    ||filter==='plan'&&ids.includes(c.id)||filter==='fits'&&!c.conflict||filter==='recorded'&&c.recorded||filter==='scores'&&scores?.[c.id])
-    &&(!query||[c.id,c.evo].some(id=>id&&skillName(reference,id).toLowerCase().includes(query.toLowerCase()))))
-    .sort(orderBy(sort,measuredScores));
+  $: families=skillFamilies(shop?.owned??[],shop?.evolving?[]:shop?.choices??[],shop?.options);
+  $: evolutionFamilies=families.filter(f=>f.evolution||f.steps.some(s=>shop?.options.some(e=>e.id===s.id)));
+  $: shopOrder=orderBy(sort,measuredScores);
+  $: view=shopView(families,reference,query,scope,filter,sp,
+    filter==='affordable'?raceFitFirst(shopOrder,sort==='price'?sp:undefined):shopOrder);
+  $: scopes=[
+    {key:'all',label:'All skills',title:'Include skills that don’t fit this race'},
+    {key:'fits',label:families.some(f=>f.evolution)?'Race + evolutions':'Fits this race',
+      title:evolutionNote||'Show skills that fit this race and all evolution paths'},
+    {key:'recorded',label:'In-game picks',title:'Show the purchases from this career without changing My Build',
+      hidden:!recorded.length||shop?.pending||shop?.sandbox}
+  ] as const;
+  const statuses=[
+    ['any','Any status'],['affordable','Affordable'],['selected','Selected'],
+    ['learned','Learned'],['locked','Locked'],['excluded','Excluded']
+  ] as const;
+  $: detailOffer=shop?.choices.find(c=>c.id===definition||definition!==null&&c.evo===definition);
+  $: detailCost=customDraft?undefined:definition!==null&&shop?.owned.includes(definition)?'Already learned':
+    detailOffer?detailOffer.price+' SP · Hint Lv. '+detailOffer.hint:undefined;
   $: manual=(ids.length||shop?.sandbox)&&(!shop?.options.length||previewReady)
     ?rows?.find(row=>row.label!=='Keep SP'&&sameList(row.ids,ids)&&formMatches(row,progress,keepGold)):undefined;
   $: numbered=params?.buildOrder?.length
     ?params.buildOrder.flatMap(label=>ranked.filter(r=>r.label===label))
     :ranked.filter(r=>r.label.startsWith('Build '));
   $: recommendations=hasSearch&&numbered.length?numbered:ranked.filter(row=>row.label!=='Your plan');
-  $: compared=manual?[...recommendations,manual]:recommendations;
+  $: compared=manual&&!recommendations.includes(manual)?[...recommendations,manual]:recommendations;
   $: closeRunner=params?.optimize&&goal==='solo'?params.search?.closeRunner:undefined;
   $: fasterIndex=closeRunner?numbered.findIndex(r=>r.label===closeRunner?.label):-1;
   $: personalBest=params?.optimize&&params.search?.sharedFinalists&&goal==='team'&&numbered.length
@@ -710,7 +826,7 @@
   $: report=Object.values(scores??{})[0];
   $: previewIds=ids;
   $: if(shop)void preview(shop,previewIds,edits,keepGold);
-  $: raceOptions={shop:shop?.key,snapshot:field?.snapshot,source:field?.source,allies:seats,stress:trialStress,fieldMode,randomMood,auto,kind,preset,edits,style,
+  $: raceOptions={shop:shop?.key,snapshot:field?.snapshot,source:field?.source,allies:seats,stress:trialStress,fieldMode,randomMood,auto:true,kind,preset,edits,style,
     category:trialMode?category:null,role,goal,course,event,mood,field:field?.digest};
   // Only offer samples that belong to this runner and the current race settings.
   $: opponentSamples=[
@@ -748,7 +864,7 @@
   $: distribution=countStrategies(selectedTeams);
   $: teamsByStrategy=countStrategies(band,true);
   $: unlockedBudget=(shop?.budget??0)-picked.filter(c=>locked.includes(c.id)).reduce((sum,c)=>sum+c.price,0);
-  $: toScore=shop?.choices.filter(c=>!c.conflict&&!excluded.includes(c.id)&&!fixedGroups.has(c.group)&&c.price<=unlockedBudget).length??0;
+  $: toScore=shop?.choices.filter(c=>!c.conflict&&!excluded.includes(c.id)&&!sp.fixedGroups.has(c.group)&&c.price<=unlockedBudget).length??0;
   $: if(mounted)countSpace(shop,edits,locked,excluded,keepGold,goal,!!busy||running);
   $: minRaces=space?.minRaces??2000;
   $: maxRaces=space?.maxRaces??2147483647;
@@ -768,11 +884,13 @@
   $: ready=timeTrial||trialMode||!!field;
   $: learnedCount=shop?.owned.length===1?'1 learned skill':`${shop?.owned.length??0} learned skills`;
   $: asBuilt=!!shop?.sandbox&&!toScore&&!ids.length;
-  $: canOptimize=!!state&&(asBuilt||!!toScore&&!invalidBudget)&&(timeTrial||pendingUpdate||(ready&&(support||teamCount>=32)));
+  $: comparing=!asBuilt&&(preparingComparison||running&&!job.params?.optimize);
+  $: comparisonBlocked=!ready?'No opponents available':usesOpponents&&teamCount<32?'At least 32 teams required':
+    !n&&!canSweep?'Choose a comparison size':!ids.length&&!shop?.sandbox&&(shop?.pending||shop?.modified)?'Select a skill to compare':'';
+  $: canOptimize=!!state&&(asBuilt||!!toScore&&!invalidBudget)&&(!usesOpponents||pendingUpdate||teamCount>=32);
   $: if(!busy&&state&&n===0&&!canSweep)n=4096;
   $: if(!busy&&state&&formPairs===0&&!canSweep)formPairs=4096;
   $: if(!Object.keys(scores??{}).length){
-    if(filter==='scores')filter='fits';
     if(['expected','efficient'].includes(sort))sort='impact';
   }
 </script>
@@ -791,15 +909,6 @@
   {/if}
 {/snippet}
 
-{#snippet formControl(evo:Evolution)}
-  <div class="form-control" role="group" aria-label={skillName(reference,evo.gold)+' evolution'}>
-    <button disabled={disabled||!evo.met} class:chosen={keepGold.includes(evo.id)&&!!evo.met}
-      aria-pressed={keepGold.includes(evo.id)&&!!evo.met} onclick={()=>chooseForm(evo,false)}>Keep gold</button>
-    <button disabled={disabled||!evo.met} class:chosen={!keepGold.includes(evo.id)&&!!evo.met}
-      aria-pressed={!keepGold.includes(evo.id)&&!!evo.met} onclick={()=>chooseForm(evo,true)}>Evolve</button>
-  </div>
-{/snippet}
-
 {#snippet formComparison(evo:Evolution)}
   {@const test=formTests[evo.id]}
   {@const match=test&&test.context===contextKey(raceOptions,previewIds,keepGold,evo.id)}
@@ -809,7 +918,7 @@
         {#each [512,2048,4096,8192,16384] as size}<option value={size}>{size.toLocaleString()} races each</option>{/each}
         {#if canSweep}<option value={0}>All eligible teams</option>{/if}
       </select>
-      <button disabled={disabled} title="Run the gold and evolved versions against the same opponents under the same conditions."
+      <button disabled={disabled||!previewReady} title="Run the gold and evolved versions against the same opponents under the same conditions."
         onclick={()=>testForms(evo.id)}>{testingForm===evo.id?'Racing…':match?'Retest forms':'Compare forms'}</button>
     </div>
     {#if failedForm===evo.id&&formError}<small class="warn" role="alert">{formError}</small>{/if}
@@ -838,18 +947,65 @@
   {/if}
 {/snippet}
 
+{#snippet skillScore(c:Choice,evolved:boolean)}
+    {@const measured=scores?.[c.id]}
+    {#if measured&&evolved===(!!c.evo&&measured.evolvedPairs===measured.pairs)}
+      {@const score=measured}
+      {#if trialMode&&score.expected!=null}
+        <small class="impact" title={evidence(score)}>{percent(score.rate??0,1)} active · {score.expected.toFixed(1)} pts</small>
+        <small title="Impact on the entire build, including replaced tiers and other skills"><b class:good={score.score>0}>{signed(score.score)} build pts</b> · {((score.net??score.expected)/Math.max(1,c.price)).toFixed(2)} net pts/SP</small>
+      {:else if timeTrial&&score.activated===0}
+        <small class="impact" title="This skill never triggered during solo testing. Other runners can change that.">No solo activations</small>
+      {:else}
+        <small class="impact" title={evidence(score)}><b class:good={!uncertain(score)&&score.score>0}>{impactLabel(score,unit)}</b> · {percent(score.activated,score.pairs)} active</small>
+        {#if c.evo&&!evolved}<small class="form-label" title={evidence(score)}>{testedForm(score,c.evo)}</small>
+        {:else if score.seconds!=null}<small title={evidence(score)}>{Math.abs(score.seconds).toFixed(2)} s {score.seconds>=0?'faster':'slower'}</small>{/if}
+      {/if}
+    {:else if !measured&&!evolved&&trialMode&&c.award&&c.coverage!=null}
+      <small>{c.fixed?percent(c.coverage,1)+' active · '+(c.coverage*c.award).toFixed(1)+' pts':c.award.toLocaleString()+' pts per activation'}</small>
+    {/if}
+{/snippet}
+
+{#snippet skillEvolution(evo:Evolution)}
+  {@const usage=state?.evolutionUsage?.[evo.id]}
+  {#if usage?.total||(!timeTrial&&evo.met&&evo.owned&&ready)}
+    <div class="evo-choice">
+      {#if usage?.total}
+        <small class="adoption" title={`Same outfit in the selected dataset · ${usage.total-usage.gold-usage.evolved} had neither form`}>
+          <b>{usage.evolved} / {usage.total}</b> evolved · {usage.gold} kept gold
+        </small>
+      {/if}
+      {@render formComparison(evo)}
+    </div>
+  {/if}
+{/snippet}
+
+{#snippet skillRows(list:SkillFamily[])}
+  <AdvisorSkills {reference} families={list} budget={sp} {locked} {excluded} {disabled} sandbox={!!shop?.sandbox}
+    {progress} {previewReady} {chooseForm} {toggle} {rule} {inspect} {skillScore} {skillEvolution}/>
+{/snippet}
+
+{#snippet buildGap(row:Row)}
+  {@const leader=row.gap?.leader??row.label}
+  {@const group=compared.filter(other=>other.gap?.leader===leader)}
+  {@const tied=group.some(other=>other.gap?.delta===0)}
+  {#if showGaps&&group.length}
+    <small class="gap" class:good={!row.gap&&!tied} title={row.gap?gapHint(row.gap,points):undefined}>
+      {#if tied&&(!row.gap||row.gap.delta===0)}Tied for best
+      {:else if row.gap}{closeGap(row.gap)?'Too close to call':signed(row.gap.delta*(timeTrial?1000:points?1:100))+' '+unit}
+      {:else}{timeTrial?'Fastest':'Highest estimate'}{/if}
+    </small>
+  {/if}
+{/snippet}
+
 {#snippet myBuildTab(preliminary=false)}
   <button class="my-build" class:chosen={!preliminary&&showManual} aria-pressed={!preliminary&&showManual}
     onclick={()=>{if(!preliminary&&manual){displayIndex=-2;reportSource='main'}
-      else document.querySelector('.basket')?.scrollIntoView({block:'center'})}}>
+      else document.querySelector('.shoplist')?.scrollIntoView({block:'start'})}}>
     <small>My Build</small>
     {#if !preliminary&&manual}
       {@render buildStats(manual)}
-      {#if showGaps&&(manual.gap||compared.some(r=>r.gap?.leader===manual?.label))}
-        <small class="gap" title={manual.gap?gapHint(manual.gap,points):undefined}>
-          {manual.gap?closeGap(manual.gap)?'Too close to call':signed(manual.gap.delta*(timeTrial?1000:points?1:100))+' '+unit:timeTrial?'Fastest':'Highest estimate'}
-        </small>
-      {/if}
+      {@render buildGap(manual)}
       {#if tradeoff||manual.evolved.length}
         <small class="role">{tradeoff?styles[manual.lineup[0]]:''}{tradeoff&&manual.evolved.length?' · ':''}{manual.evolved.length?evoCount(manual):''}</small>
       {/if}
@@ -887,18 +1043,22 @@
     </div>
     {#if sourceMode==='career'}
       <span class:good={shop?.pending}>{busy||(!captureEnabled?'Capture off':shop?.pending?'Final selection':shop?'Saved career':'Waiting for final selection')}</span>
+      {#if state?.selection&&shop&&job.phase==='idle'}<span>Build restored · Run again for current results</span>{/if}
       {#if !captureEnabled}<button class="settings-link" disabled={!!busy} onclick={openCollection}>Collection settings</button>{/if}
     {:else if customDraft}<span>Draft · This session</span>{/if}
   </div>
   {#if sourceMode==='custom'&&customDraft}
     {#key customDraft.uma.id+'-'+importVersion}
-    <AdvisorCustom {reference} bind:draft={customDraft} busy={!!busy} {error} onApply={applyCustom}
+    <AdvisorCustom {reference} {inspect} bind:draft={customDraft} busy={!!busy} {error} onApply={applyCustom}
       onCancel={customRunnerData?cancelCustom:undefined} onScan={()=>scanOpen=true}/>
     {/key}
   {:else if !shop&&!running}
     <section class="waiting">
       {#if busy}<h2 role="status">{busy}</h2>
       {:else if error}<p role="alert" class="warn">{error}</p>
+      {:else if captureEnabled&&state?.incomplete}
+        <h2>Final selection detected</h2>
+        <p>The capture is missing race history or skill data for this career. Your last comparison is still saved.</p>
       {:else if sourceMode==='career'}
         <h2>{captureEnabled?'No final selection captured':'Career capture is off'}</h2>
         <p>{!captureEnabled?'Enable collection in Settings.':
@@ -960,22 +1120,22 @@
       <section class="setup">
         <div class="line">
           <div class="controls modes">{#each modes as mode,i}
-            <button disabled={disabled} class:chosen={kind===mode[0]} aria-pressed={kind===mode[0]} onclick={()=>changeMode(mode[0])}>
+            <button disabled={disabled||mode[0]==='loh'} title={mode[0]==='loh'?'Not yet available':undefined} class:chosen={kind===mode[0]} aria-pressed={kind===mode[0]} onclick={()=>changeMode(mode[0])}>
               <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.8">
                 <path d={['M6 3h12v6a6 6 0 0 1-12 0ZM6 5H2q0 7 5 7M18 5h4q0 7-5 7M12 15v5M8 21h8','M12 2 3 5v6q0 6 9 11 9-5 9-11V5ZM8 12l3 3 5-6','M2 20v-9h6v9M8 20V4h8v16M16 20v-6h6v6ZM2 20h20','M3 6h4m4 0h10M3 12h10m4 0h4M3 18h4m4 0h10M7 4v4h4V4ZM13 10v4h4v-4ZM7 16v4h4v-4Z'][i]}/>
               </svg>{mode[1]}
             </button>
           {/each}</div>
         </div>
-        <div class="controls course" class:three={kind==='trials'||kind==='loh'}>
+        <div class="controls course" class:three={kind==='custom'} class:trials={trialMode}>
           {#if trialMode}
             <label>Distance<select disabled={disabled} aria-label="Distance" value={category} onchange={e=>chooseCategory(e.currentTarget.value)}>
               {#each Object.keys(groups) as group}<option>{group}</option>{/each}
             </select></label>
-          {:else if kind==='cm'||kind==='loh'}
+          {:else if kind==='cm'}
             <label class="event">Event<select aria-label="Event preset" disabled={disabled} value={preset} onchange={e=>applyPreset(e.currentTarget.value)}>
               {#each presets.events.filter(p=>p.kind===kind).reverse() as p}
-                <option value={p.id} disabled={!p.courseId||!reference.courses[p.courseId]}>{kind==='cm'?'CM':'LoH'} {p.number} · {p.name} · {p.date}{p.predicted?' *':''}</option>
+                <option value={p.id} disabled={!p.courseId||!reference.courses[p.courseId]}>CM {p.number} · {p.name} · {p.date}{p.predicted?' *':''}</option>
               {/each}
             </select></label>
           {:else}
@@ -993,7 +1153,7 @@
                 disabled={!!(disabled||!uma?.aptitudes||shop?.evolving)} pick={()=>chooseStrategy(i+1)} {grade}/>
             {/each}</div>
           </div>
-          {#if !timeTrial}
+          {#if usesOpponents}
           <div class="strategy" role="group" aria-label="Role">
             <span>Role</span>
             <div>
@@ -1002,12 +1162,13 @@
             </div>
           </div>
           {/if}
-          {#if kind==='cm'||kind==='custom'}
+          {#if kind==='cm'}
             <label>Objective<select aria-label="Objective" disabled={disabled} value={goal} onchange={e=>objectiveMode(e.currentTarget.value)}>
               <option value="solo">Runner wins</option><option value="team">Team wins</option>
               {#if timeTrial||!shop?.evolving}<option value="time">Solo time trial</option>{/if}
             </select></label>
-            {#if timeTrial}
+          {/if}
+          {#if timeTrial}
               <label class="hp-drain"><span>HP drain <span class="hp-info" aria-hidden="true">?</span></span>
                 <select aria-label="HP drain" aria-describedby="hp-drain-help" disabled={disabled} value={trialStress} onchange={e=>stress=+e.currentTarget.value}>
                   <option value={0}>None</option>
@@ -1017,7 +1178,6 @@
                 </select>
                 <span id="hp-drain-help" role="tooltip">{drainHint}</span>
               </label>
-            {/if}
           {/if}
         </div>
         {#if kind==='custom'}
@@ -1039,6 +1199,7 @@
             {#if trialMode}
               <span class="parameter venue"><SimSymbol name="track" size={18}/>{category} · {raceCount} layouts</span>
               <span class="parameter"><SimSymbol name="trophy" size={17}/>Skill, start and positioning points</span>
+              <span>Career NPCs</span>
             {:else}
               <div class="course-facts">
                 <span class="parameter venue"><SimSymbol name="track" size={19}/>{track.trackName}</span>
@@ -1053,10 +1214,7 @@
               </div>
             {/if}
             <div class="course-facts">
-              {#if kind==='loh'}
-                <span class="parameter"><SimSymbol name="shuffle" size={17}/>Variable weather and going</span>
-                <span class="parameter"><SimSymbol name="trophy" size={17}/>Team placement points</span>
-              {:else if !trialMode}
+              {#if !trialMode}
                 {#each conditions as item}
                   <span class="parameter" title={item[1]}>
                     {@render conditionIcon(item[0],course[item[0]])}{item[2][course[item[0]]]}
@@ -1074,13 +1232,13 @@
         {/if}
         {#if timeTrial}
           <div class="solo-context">
-            <b>Solo · Offline</b><small>Solo runs miss traffic skills such as Nimble Navigator. Use Runner wins or Team wins to test them.</small>
+            <b>Solo time trial</b><small>Ranks builds by finish time. Skills that need other runners may not activate.</small>
           </div>
-        {:else}
+        {:else if usesOpponents}
         <div class="line opponents">
           <div class="controls opponent-info">
             <strong>Opponents</strong>
-            {#if busy==='Updating opponents…'||!state}
+            {#if busy==='Loading race settings…'||!state}
               <small role="status">{busy}</small>
             {:else}
               <span class="dataset-name" title={source?.name}>
@@ -1112,19 +1270,11 @@
             </button>
           </div>
         </div>
-        {#if substitute&&source&&state&&busy!=='Updating opponents…'}
-          <small class="stand-in">{kind==='custom'?'Racing on your course.':'No matching event data.'} {sourceName} teams keep their grades from {source.name}.</small>
+        {#if substitute&&source&&state&&busy!=='Loading race settings…'}
+          <small class="stand-in">No matching event data. {sourceName} teams keep their grades from {source.name}.</small>
         {/if}
         <section class="dataset" id="advisor-filters" hidden={!filtersOpen}>
           <div class="dataset-grid">
-            {#if kind==='custom'}
-              <label class="dataset-pick">Opponent source
-                <select disabled={disabled||!state} value={auto?'auto':event} onchange={e=>dataset(e.currentTarget.value)}>
-                  <option value="auto">Closest course{auto?' · '+sourceName:''}</option>
-                  {#each state?.events??[] as option}<option value={option.key}>{option.key.toUpperCase()} · {option.name}{option.cached?'':' · Download'}</option>{/each}
-                </select>
-              </label>
-            {/if}
             <label>Rank
               <select disabled={disabled||!field} bind:value={fieldMode}><option value="mixed">All ranks</option><option value="strong">Upper half</option><option value="reserve">Lower half</option></select>
             </label>
@@ -1145,7 +1295,7 @@
           </div>
         </section>
         {#if field&&teamCount<32}<small class="warn">At least 32 teams required. Broaden the opponent filters.</small>{/if}
-        {#if state&&!shop?.evolving&&(kind==='custom'||kind==='cm')&&(substitute||refreshFailed||!field)}
+        {#if state&&!shop?.evolving&&(substitute||refreshFailed||!field)}
           <button class="offline" disabled={disabled} onclick={()=>objectiveMode('time')}>Try a solo time trial</button>
         {/if}
         {/if}
@@ -1162,19 +1312,8 @@
         {/if}
         {#if shop.evolving}
           <section><h3>Evolution selection</h3>
-            {#each progress.filter(e=>e.owned) as evo}
-            <div class="mate"><GameIcon name={skillIconKey(reference,evo.id)} size={34}/>
-              <div><b>{skillName(reference,evo.gold)} → {skillName(reference,evo.id)}</b>
-                <small class:good={evo.active}>{evo.active?'Evolving':evo.met===false?'Requirements unmet':evo.met===null?'Unknown':'Keeping gold'}</small>
-                <p>{skillSummary(reference,evo.id)}</p>
-                {@render formControl(evo)}
-                {@render formComparison(evo)}
-              <details class="checks"><summary>Requirements</summary>
-              {#each evo.requirements as group}
-                <small class:good={group.some(c=>c.current_count>=c.total_count)}>{group.map(c=>c.description+' ('+c.current_count+'/'+c.total_count+')').join(' or ')||'Unknown'}</small>
-              {/each}</details></div>
-            </div>
-            {:else}<p>No eligible gold skills in this build.</p>{/each}
+            {#if evolutionFamilies.length}{@render skillRows(evolutionFamilies)}
+            {:else}<p>No gold skills to evolve in this build.</p>{/if}
           </section>
         {:else}
         <section class="comparison">
@@ -1221,8 +1360,8 @@
             {#if running}<button class="stop" onclick={()=>action('cancel')}>Stop</button>
             {:else}
               <div class="controls">
-                {#if refreshFailed&&ready&&(support||teamCount>=32)}
-                  <button disabled={disabled||!canOptimize} onclick={()=>optimize(true,asBuilt)}>{asBuilt?'Test with saved teams':support?'Practice with NPCs':'Optimize with saved teams'}</button>
+                {#if refreshFailed&&ready&&teamCount>=32}
+                  <button disabled={disabled||!canOptimize} onclick={()=>optimize(true,asBuilt)}>{asBuilt?'Test with saved teams':'Optimize with saved teams'}</button>
                 {/if}
                 <button class="run" disabled={disabled||!canOptimize}
                   title={asBuilt?'Run with the current learned skills':!toScore?'No more skills fit. Compare your selection or adjust the rules.':pendingUpdate?'Check '+opponentProvider+' for '+sourceName+' teams before racing':undefined}
@@ -1230,7 +1369,7 @@
               </div>
             {/if}
           </div>
-          {#if running&&(timeTrial||job.params?.optimize||!rows)}
+          {#if running&&(!comparing||!rows)}
             <div class="progress"><progress value={job.done} max={job.total}></progress><small>{job.done?.toLocaleString()} / {job.total?.toLocaleString()}</small></div>
             <small role="status">{job.recovered?'Retrying on CPU':job.stage??'Simulating'}{job.count?' · '+job.scored+'/'+job.count+' skills':''}</small>
             {#if early}
@@ -1256,7 +1395,7 @@
             {@const purchases=shop.choices.filter(c=>best.ids.includes(c.id)).sort(orderBy(resultOrder,estimates))}
             {@const scale=Math.max(0.01,...purchases.map(c=>Math.abs(estimates?.[c.id]?.score??0)))}
             {@const objective=timeTrial?(trialStress?'Average under stress':'Average finish time'):goal==='loh'?'League points':trialMode?'Runner points':goal==='solo'?'Personal win rate':'Team win rate'}
-            <div class="verdict">
+            <div class="verdict" bind:this={verdict} tabindex="-1" role="group" aria-label={buildName+' results'}>
               <div class="headline">
                 <strong>{timeTrial?timeLabel(-best.value):points?best.value.toFixed(1):percent(best.value,1)}</strong>
                 <div><b>{buildName} · {objective}</b>
@@ -1265,7 +1404,7 @@
               </div>
               <div class="right">
                 <small title={engineDetail(finished)}>{finished?.done?.toLocaleString()} races · {finished?.seconds?.toFixed(2)} s</small>
-                {#if report}<button onclick={()=>{filter='scores';sort='impact';query='';document.querySelector('.shoplist')?.scrollIntoView({block:'start'})}}>View {Object.keys(scores??{}).length} tested skills ↓</button>{/if}
+                {#if report}<button onclick={()=>{resetFilters();sort='impact';shopList?.scrollIntoView({block:'start'})}}>View skill impact ↓</button>{/if}
               </div>
             </div>
             {#if !timeTrial&&!points&&ranked.every(r=>r.value===0)}<small>No wins against these teams. Try a weaker rank band.</small>{/if}
@@ -1318,11 +1457,7 @@
                     {#if conflict}<span class="conflict-mark" title="Conflicts with locked or excluded skills" aria-label="Rule conflict"> ⚠</span>{/if}
                   </small>
                   {@render buildStats(row)}
-                  {#if showGaps}
-                    <small class="gap" class:good={!row.gap} title={row.gap?gapHint(row.gap,points):timeTrial?'Lowest average finish time':'Highest observed score on these draws'}>
-                      {row.gap?closeGap(row.gap)?'Too close to call':signed(row.gap.delta*(timeTrial?1000:points?1:100))+' '+unit:timeTrial?'Fastest':'Highest estimate'}
-                    </small>
-                  {/if}
+                  {@render buildGap(row)}
                   {#if tradeoff||row.evolved.length}
                     <small class="role">{tradeoff?styles[row.lineup[0]]:''}{tradeoff&&row.evolved.length?' · ':''}{row.evolved.length?evoCount(row):''}</small>
                   {/if}
@@ -1347,9 +1482,9 @@
               </div>
             {/if}
             {#if hasSearch&&numbered.length}
-              <AdvisorChanges {reference} {numbered} {manual} selection={best} options={shop.options} owned={shop.owned}/>
+              <AdvisorChanges {reference} {inspect} {numbered} {manual} selection={best} options={shop.options} owned={shop.owned}/>
             {/if}
-            {#if timeTrial&&best.traffic&&!formsChanged&&respectsRules(best.traffic,locked,excluded)}
+            {#if kind==='cm'&&timeTrial&&best.traffic&&!formsChanged&&respectsRules(best.traffic,locked,excluded)}
               {@const swap=best.traffic}
               <div class="traffic-swap">
                 <div>
@@ -1396,8 +1531,8 @@
                         <b>{objective} · This build · {check.full.toFixed(1)}{points?' pts':'%'}</b>
                         <small title={check.teams?check.teams.toLocaleString()+' teams':undefined}>{check.n.toLocaleString()} fresh races per version · ≈ uncertain</small>
                       {:else}
-                        <b>{report?objective+' · Across builds':'Skill impact'}</b>
-                        <small>{report?'≈ uncertain · ':''}Replay with one purchase removed at a time.</small>
+                        <b>{report?objective+' · Average across builds':'Skill impact in this build'}</b>
+                        <small>{report?'≈ uncertain · ':''}Each test removes one purchase and replays the race.</small>
                       {/if}
                     </div>
                     <div class="controls">
@@ -1408,10 +1543,17 @@
                           <option value={budget}>{((1+best.ids.length)*(budget===4096?Math.min(128,size):size)).toLocaleString()} races</option>
                         {/each}
                       </select>
-                      <button class="test-list" disabled={disabled} class:chosen={!!check} aria-pressed={!!check}
-                        title={check?'Return to the original results':'Freed SP stays unspent. Other purchases can lose their evolution or stop activating.'} onclick={()=>checkList(best)}>
-                        {busy==='Checking purchases…'?'Checking…':check?(report?'Show averages':'Back to build'):impact?'Show impact':'Check this build'}
-                      </button>
+                      {#if impact&&report}
+                        <div class="score-switch" role="group" aria-label="Skill impact estimates">
+                          <button disabled={disabled} aria-pressed={!check} class:chosen={!check} onclick={()=>{if(check)void checkList(best)}}>Across builds</button>
+                          <button disabled={disabled} aria-pressed={!!check} class:chosen={!!check} onclick={()=>{if(!check)void checkList(best)}}>This build only</button>
+                        </div>
+                      {:else}
+                        <button class="test-list" disabled={disabled}
+                          title={check?'Return to the original results':impact?'View the skill tests already run for this build':'Freed SP stays unspent. Other purchases can lose their evolution or stop activating.'} onclick={()=>checkList(best)}>
+                          {busy==='Checking purchases…'?'Testing skills…':check?'Back to build':impact?'Impact in this build':'Test skills in this build'}
+                        </button>
+                      {/if}
                     </div>
                   </div>
                 {/if}
@@ -1426,14 +1568,16 @@
                     {@const score=estimates?.[c.id]}
                     {@const rate=item?item.active/item.pairs:best.rates?.[form]??((best.activations?.[form]??0)/best.samples)}
                     <li title={skillSummary(reference,form)}>
-                      <div class="icon"><GameIcon name={skillIconKey(reference,form)} size={30}/></div>
-                      <div class="purchase-name">
+                      <button type="button" class="purchase-info" aria-haspopup="dialog" aria-label={'Details for '+skillName(reference,form)} onclick={()=>inspect(form)}>
+                      <span class="icon"><GameIcon name={skillIconKey(reference,form)} size={30}/></span>
+                      <span class="purchase-name">
                         <b class:gold={c.gold}>{skillName(reference,c.id)}</b>
                         {#if evo}<small class="good">→ {skillName(reference,form)}</small>{:else if c.evo}<small>Gold</small>{/if}
                         <small>{c.price} SP{#if item||best.activations||best.rates} · {percent(rate,1)} active{/if}</small>
                         {#if timeTrial&&best.triggerTime?.[form]!=null}<small title="Mean time of first activation in runs where it fired">First activation · {best.triggerTime[form].toFixed(1)} s</small>{/if}
                         {#if item?.changed.length}<small>Also loses {item.changed.map(i=>skillName(reference,i)).join(', ')}</small>{/if}
-                      </div>
+                      </span>
+                      </button>
                       {#if check||report}
                         {@const searchScore=scores?.[c.id]}
                         {#if !check&&timeTrial&&searchScore?.activated===0}<small class="form-label">No solo activations</small>
@@ -1496,133 +1640,114 @@
             {#if excluded.length}<span><b>{excluded.length}</b> excluded</span>{/if}
           </div>
           {/if}
-          {#if running&&(timeTrial||job.params?.optimize||!rows)?!early:!rows||!selectedResult}
+          {#if running&&(!comparing||!rows)?!early:!rows||!selectedResult}
             <div class="build-tabs empty-build">{@render myBuildTab(true)}</div>
           {/if}
         </section>
-        <section class="shoplist">
-          <div class="basket">
-            {#if !asBuilt}
-            <div class="line">
-              <button class="expand-selection" disabled={!picked.length&&!expandSelection} aria-expanded={expandSelection}
-                title={expandSelection?'Collapse selection':'Expand selection'} onclick={()=>expandSelection=!expandSelection}>
-                My Build <span>{picked.length}</span>
-                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16"><path d="m3 6 5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              </button>
-              <strong>{shop.budget-remaining} / {shop.budget} SP</strong>
-            </div>
-            <div class="bar"><i style:width={percent(shop.budget-remaining,shop.budget)}></i></div>
-            <div class="chips" class:expanded={expandSelection}>
-                {#each picked.slice().sort(orderBy(resultOrder,measuredScores)) as c}
-                  {@const isLocked=locked.includes(c.id)}
-                  {@const evo=progress.find(e=>e.active&&e.gold===c.id)}
-                  <button disabled={disabled||isLocked} aria-label={(isLocked?'Locked · ':'Remove ')+skillName(reference,c.id)} title={skillSummary(reference,evo?.id??c.id)} onclick={()=>toggle(c)}>
-                    <GameIcon name={skillIconKey(reference,evo?.id??c.id)} size={20}/>
-                    <span class:gold={c.gold}>{skillName(reference,c.id)}</span>
-                    <b>{c.price}</b>
-                    {#if isLocked}<small>Locked</small>{:else}<span aria-hidden="true">×</span>{/if}
+        <section class="shoplist" bind:this={shopList}>
+          {#if !asBuilt||shop.choices.length}
+            <div class="basket" class:comparing>
+              <div class="sp-meter">
+                <div class="sp-summary">
+                  <h3>My Build <span>{picked.length}</span></h3>
+                  <strong>{remaining.toLocaleString()} SP left</strong>
+                </div>
+                <div class="bar"><i style:width={shop.budget?percent(shop.budget-remaining,shop.budget):'0%'}></i></div>
+                <div class="sp-foot">
+                  <small>{(shop.budget-remaining).toLocaleString()} / {shop.budget.toLocaleString()} SP<span class="used">{' used'}</span></small>
+                  <span aria-live="polite" aria-atomic="true">
+                    {#if buyCount||showingAffordable}
+                      <button class="affordable" type="button" aria-pressed={showingAffordable}
+                        title={buyHint} onclick={toggleAffordable}>
+                        {#if showingAffordable}
+                          <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8m0-8-8 8"/></svg>
+                        {:else}
+                          <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 3h13l-5 5.5v4L6.5 14V8.5Z"/></svg>
+                        {/if}
+                        {#if buyCount}
+                          <span>{buyCount} affordable{#if sp.fitsRace!==buyCount}{' · '}{sp.fitsRace} {sp.fitsRace===1?'fits':'fit'}<span class="race-scope">{' this race'}</span>{/if}</span>
+                        {:else}None affordable{/if}
+                      </button>
+                    {:else}
+                      <small>None affordable</small>
+                    {/if}
+                  </span>
+                </div>
+              </div>
+              {#if !asBuilt&&comparing}
+                <div class="comparison-live" role="status">
+                  <div><b>{busy==='Stopping…'?'Stopping…':preparingComparison?'Preparing comparison…':job.recovered?'Retrying on CPU':'Comparing My Build'}</b>
+                    {#if !preparingComparison&&job.total}<small>{(job.done??0).toLocaleString()} / {job.total.toLocaleString()} races</small>{/if}
+                  </div>
+                  <progress aria-label="My Build comparison progress" value={preparingComparison?undefined:job.done} max={job.total||1}></progress>
+                </div>
+                <button class="stop" disabled={!!busy} onclick={()=>action('cancel')}>Stop</button>
+              {:else if !asBuilt}
+                <div class="compare-actions">
+                  <div class="comparison-count">
+                    <select class="compare-size" aria-label="Comparison size" aria-describedby="comparison-hint" disabled={disabled} bind:value={n}>
+                      {#each comparisonSizes as count}<option value={count}>{count.toLocaleString()} / {trialStress?'condition':'build'}</option>{/each}
+                      {#if canSweep}<option value={0}>All · {sweepSize.toLocaleString()} / build</option>{/if}
+                    </select>
+                    <span class="hp-info" aria-hidden="true">?</span>
+                    <span role="tooltip" id="comparison-hint">{comparisonHint}</span>
+                  </div>
+                  <button class="run compare" disabled={disabled||!!comparisonBlocked} onclick={()=>action('run')}>
+                    <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20h18M6 16V9m6 7V4m6 12v-5"/></svg>
+                    Compare My Build
                   </button>
-                {:else}
-                  <small>No skills selected</small>
-                {/each}
+                </div>
+              {/if}
+              {#if !asBuilt&&!comparing&&(comparisonBlocked||comparisonError)}
+                <small class="unavailable" role="status">{comparisonError||comparisonBlocked}</small>
+              {/if}
             </div>
-            {/if}
-            <div class="evo-grid">
-            {#each progress.filter(e=>e.owned) as evo}
-              {@const usage=state.evolutionUsage?.[evo.id]}
-              <div class="evo-choice">
-              <div class="mate" title={skillSummary(reference,evo.id)}><GameIcon name={skillIconKey(reference,evo.id)} size={28}/>
-                <div><b>{skillName(reference,evo.id)}</b><small>{skillName(reference,evo.gold)} · {evo.active?'Evolves':evo.met===null?'Unknown':!evo.met?'Unmet':keepGold.includes(evo.id)?'Keeping gold':'Eligible'}</small></div>
-                {#if evo.active}<b class="good">✓</b>{/if}
-              </div>
-                {@render formControl(evo)}
-                {#if usage?.total}
-                  <small class="adoption" title={`Same outfit in the selected dataset · ${usage.gold} kept gold · ${usage.total-usage.gold-usage.evolved} had neither form`}>
-                    <b>{usage.evolved} / {usage.total}</b> evolved · {usage.gold} kept gold
-                  </small>
+          {/if}
+          <div class="line shop-head">
+            <h3>{asBuilt?'Skills':'Skill shop'}</h3>
+            {#if shop.sandbox}<button disabled={disabled} onclick={editCustom}>{shop.choices.length?'Edit offers':'Add skill offers'}</button>{/if}
+          </div>
+          <div class="shop-search">
+            <input type="search" aria-label="Search skills" placeholder="Search skills" bind:value={query}/>
+            <div class="shop-scope" role="group" aria-label="Skill list">
+              {#each scopes as option}
+                {#if !('hidden' in option&&option.hidden)}
+                  <label title={option.title}>
+                    <input type="radio" name="shop-scope" bind:group={scope} value={option.key}/>
+                    <span>{option.label}</span>
+                  </label>
                 {/if}
-                {@render formComparison(evo)}
-              {#if shop.sandbox&&shop.owned.includes(evo.id)}<small>Already evolved</small>{:else}
-              <details class="checks"><summary>Requirements</summary>
-              {#each evo.requirements as group}
-                <small class:good={group.some(c=>c.current_count>=c.total_count)}>{group.map(c=>c.description+' ('+c.current_count+'/'+c.total_count+')').join(' or ')||'Unknown'}</small>
-              {/each}</details>{/if}
-              </div>
-            {/each}
-          </div>
-            {#if !asBuilt}
-            <div class="controls options">
-              <button class="run" disabled={disabled||!ready||(!timeTrial&&!support&&teamCount<32)||(!n&&!canSweep)||!ids.length&&!shop.sandbox&&!!(shop.pending||shop.modified)} onclick={()=>action('run')}>
-                {running&&!job.params?.optimize?'Comparing…':'Compare My Build'}
-              </button>
-              <div class="comparison-count">
-                <select class="compare-size" aria-label="Comparison size" aria-describedby="comparison-hint" disabled={disabled} bind:value={n}>
-                  {#each comparisonSizes as count}<option value={count}>{count.toLocaleString()} / {trialStress?'condition':'build'}</option>{/each}
-                  {#if canSweep}<option value={0}>All · {sweepSize.toLocaleString()} / build</option>{/if}
-                </select>
-                <span class="hp-info" aria-hidden="true">?</span>
-                <span role="tooltip" id="comparison-hint">{comparisonHint}</span>
-              </div>
+              {/each}
             </div>
-            {/if}
-            <details class="owned" open={asBuilt}><summary>Already learned · {shop.owned.length}</summary>
-              {#each shop.owned as id}<div title={skillSummary(reference,id)}><GameIcon name={skillIconKey(reference,id)} size={20}/>{skillName(reference,id)}</div>{/each}
-            </details>
-          </div>
-          {#if shop.sandbox&&!shop.choices.length}
-            <button disabled={disabled} onclick={editCustom}>Add skill offers</button>
-          {:else}
-          <div class="line"><h3>Skill shop · {remaining} SP left</h3><div class="controls">{#if shop.sandbox}<button disabled={disabled} onclick={editCustom}>Edit offers</button>{/if}{#if !shop.pending&&!shop.modified}<button disabled={disabled||!!locked.length||!!excluded.length} onclick={()=>ids=recorded.map(c=>c.id)}>Use recorded</button>{/if}
-            <button disabled={disabled||!locked.length&&!excluded.length} onclick={()=>{locked=[];excluded=[];if(filter==='rules')filter='fits'}}>Reset rules</button>
-            <button disabled={disabled||ids.length===locked.length} onclick={()=>ids=[...locked]}>Clear optional</button></div></div>
-          <div class="controls search"><input aria-label="Search skills" placeholder="Search skills" bind:value={query}/>
-            <select aria-label="Skill filter" bind:value={filter}><option value="fits">Fits this race</option>{#if Object.keys(scores??{}).length}<option value="scores">Tested skills</option>{/if}<option value="all">All offers ({shop.choices.length})</option><option value="plan">Selected ({picked.length})</option><option value="rules">Locked ({locked.length}) / Excluded ({excluded.length})</option>{#if !shop.pending}<option value="recorded">Recorded ({recorded.length})</option>{/if}</select>
             <select aria-label="Sort skills" value={!report&&sort==='impact'?'display':sort} onchange={e=>sort=e.currentTarget.value}><option value="display">Shop order</option>
             {#if Object.keys(scores??{}).length}<option value="impact">Skill impact</option>{#if trialMode}<option value="expected">Expected points</option><option value="efficient">Points per SP</option>{/if}{/if}
-            <option value="price">Lowest SP</option><option value="hint">Highest hint</option></select></div>
-          {#if report&&timeTrial}<small class="scorehelp">Average time saved across builds · ≈ uncertain{formsChanged?' · Scores use original forms':''}</small>
-          {:else if report}<small class="scorehelp" title="We replay races with one purchase removed at a time, then average the differences across builds.">Average change in {points?'points':goal==='team'?'team win rate':'personal win rate'} across builds{points?'':' in percentage points'} · ≈ uncertain{formsChanged?' · Scores use original forms':''}</small>{/if}
-          <div class="choices">{#each choices as c (c.id)}
-            {@const title=skillName(reference,c.id)}
-            {@const evolution=progress.find(e=>e.gold===c.id)}
-            {@const shown=evolution?.active?evolution.id:c.id}
-            {@const stateName=locked.includes(c.id)?'Locked':excluded.includes(c.id)?'Excluded':'Optional'}
-            {@const next=stateName==='Locked'?'exclude':stateName==='Excluded'?'auto':affordable(c)&&c.conflict!=='Unsupported'?'lock':'exclude'}
-            <div class="offer" class:chosen={ids.includes(c.id)} class:excluded={excluded.includes(c.id)}>
-            <button aria-pressed={ids.includes(c.id)} disabled={disabled||locked.includes(c.id)||excluded.includes(c.id)||!affordable(c)||c.conflict==='Unsupported'} title={skillSummary(reference,shown)} onclick={()=>toggle(c)}>
-              <GameIcon name={skillIconKey(reference,shown)} size={27}/>
-              <span><b class:gold={c.gold}>{skillName(reference,c.id)}</b>{#if shown!==c.id}<small class="good evolution" title={skillName(reference,shown)}>→ {skillName(reference,shown)}</small>{:else}<small>{c.recorded?'Recorded':c.native?'Outfit':c.gold?'Gold':'Standard'}{c.conflict?' · '+c.conflict+' mismatch':''}</small>{/if}
-              {#if scores?.[c.id]}
-                {@const score=scores[c.id]}
-                {#if trialMode&&score.expected!=null}
-                  <small class="impact" title={evidence(score)}>{percent(score.rate??0,1)} active · {score.expected.toFixed(1)} pts</small>
-                  <small title="Impact on the entire build, including replaced tiers and other skills"><b class:good={score.score>0}>{signed(score.score)} build pts</b> · {((score.net??score.expected)/Math.max(1,c.price)).toFixed(2)} net pts/SP</small>
-                {:else if timeTrial&&score.activated===0}
-                  <small class="impact" title="This skill never triggered during solo testing. Other runners can change that.">No solo activations</small>
-                {:else}
-                  <small class="impact" title={evidence(score)}><b class:good={!uncertain(score)&&score.score>0}>{impactLabel(score,unit)}</b> · {percent(score.activated,score.pairs)} active</small>
-                  {#if c.evo}<small class="form-label" title={evidence(score)}>{testedForm(score,c.evo)}</small>
-                  {:else if score.seconds!=null}<small title={evidence(score)}>{Math.abs(score.seconds).toFixed(2)} s {score.seconds>=0?'faster':'slower'}</small>{/if}
-                {/if}
-              {:else if trialMode&&c.award&&c.coverage!=null}
-                <small>{c.fixed?percent(c.coverage,1)+' active · '+(c.coverage*c.award).toFixed(1)+' pts':c.award.toLocaleString()+' pts per activation'}</small>
-              {/if}</span>
-              <strong><span aria-hidden="true">{ids.includes(c.id)?'✓ ':''}</span>{c.price}</strong></button>
-            <div class="rules">
-              <span class="hint" title={shop.sandbox?'Custom hint':'From career data'}>Hint Lv. {c.hint}</span>
-              <button class="lock" class:locked={stateName==='Locked'} class:blocked={stateName==='Excluded'}
-                disabled={disabled} aria-label={title+' · '+stateName} title={next==='auto'?'Allow in builds':next==='lock'?'Require this purchase':'Exclude from builds'}
-                onclick={()=>rule(c,next)}>
-                <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-                  {#if stateName==='Excluded'}<circle cx="10" cy="10" r="7.5"/><path d="m5 5 10 10"/>
-                  {:else}<rect x="4" y="8" width="12" height="10" rx="2"/><path d={stateName==='Locked'?'M6 8V6a4 4 0 018 0v2':'M6 8V6a4 4 0 018-1'}/><path d="M10 12v2"/>{/if}
-                </svg>
-                {stateName}
-              </button>
+            <option value="price">Lowest SP</option><option value="hint">Highest hint</option></select>
+          </div>
+          {#if shop.choices.length}
+            <div class="shop-status" role="group" aria-label="Skill status">
+              {#each statuses as [key,label]}
+                <label title={key==='affordable'&&scope==='fits'&&!query&&evolutionNote?evolutionNote:undefined}>
+                  <input type="radio" name="shop-status" bind:group={filter} value={key}
+                    disabled={key!=='any'&&key!==filter&&!view.counts[key]}/>
+                  <span>{label}<b>{view.counts[key]}</b></span>
+                </label>
+              {/each}
             </div>
-            </div>
-          {:else}<small>No matches. Try All offers.</small>{/each}</div>
           {/if}
+          {#if shop.choices.length}
+            <div class="controls shop-actions">
+              <button disabled={disabled||!locked.length&&!excluded.length}
+                title="Remove locks and exclusions without changing My Build"
+                onclick={()=>{locked=[];excluded=[];if(filter==='locked'||filter==='excluded')filter='any'}}>Reset all skills to optional</button>
+              <button disabled={disabled||ids.length===locked.length} title="Keep locked purchases and learned skills"
+                onclick={()=>{ids=[...locked];if(filter==='selected'&&!ids.length)filter='any'}}>Clear optional skills</button>
+            </div>
+          {/if}
+          {#if view.visible.length}
+            {@render skillRows(view.visible)}
+          {:else if query||filter!=='any'||scope!=='all'}
+            <div class="empty-shop" role="status">No matching skills. <button onclick={()=>{scope='all';filter='any';query=''}}>Show all skills</button></div>
+          {:else}<small>No skills available.</small>{/if}
         </section>
         {/if}
       {/if}
@@ -1648,7 +1773,7 @@
             <p>GlobalSim rolls skill timing, Wit checks and start delay on your course.</p>
             {#if trialStress}<p>Each finalist also runs without the drain on the same seeds. Actual debuff timing varies.</p>{/if}
           </section>
-        {:else if !shop.evolving}
+        {:else if !shop.evolving&&usesOpponents}
         <section>
           <div class="line"><h3>Opponent teams</h3>{#if field}<small>{sourceName} · {field.snapshot.replace(event+'-','')}</small>{/if}</div>
           {#if field}
@@ -1662,7 +1787,7 @@
             {#each Object.entries(field.rejected) as [reason,count]}<small>{count.toLocaleString()} {reason} teams skipped</small>{/each}
             {#each Object.entries(field.missing) as [key,count]}<small>{skillName(reference,Number(key))} · {count} trios</small>{/each}
             {#if field.local||field.sample!==field.available}<small>{field.local?'Imported':'Sample'} · {field.sample.toLocaleString()} of {field.available.toLocaleString()} teams</small>{/if}
-          {:else}<p>{support?'Career NPCs are available for offline practice.':opponentProvider+' supplies the teams. Your builds stay on this device.'}</p>{/if}
+          {:else}<p>{opponentProvider} supplies the teams. Your builds stay on this device.</p>{/if}
         </section>
         {/if}
           {#if trialMode}
@@ -1686,15 +1811,20 @@
           {#if shop.sandbox}
             <p>Custom runner · SP covers new purchases. Evolutions use the milestones you marked, stats and each build’s skills.</p>
           {:else}<p>{shop.pending?'Live career':'Last career'} · {when(shop.at)}. Hints, awakening and prerequisites are priced together. Evolution counters for edited builds are estimates.</p>{/if}
-          {#if timeTrial}<p>Solo learns from timed runs on this course with your runner. Fresh runs decide the ranking by average finish time{trialStress?' under stress':''}. Traffic suggestions use past races separately.</p>
+          {#if timeTrial}<p>Solo learns from timed runs on this course with your runner. Fresh runs decide the ranking by average finish time{trialStress?' under stress':''}. {#if kind==='cm'}Traffic suggestions use past races separately.{/if}</p>
           {:else}<p>{#if current&&params?.search?.conditioned}The model suggests builds using your runner, teammates, course and a sample of current rivals. Fresh races decide the ranking.{:else}{trialMode?'Course coverage and activation awards':'Skill use by similar runners in the training sample'} help propose lists. The top builds then race on fresh draws.{/if}</p>
-          <p>{#if trialMode}Team Trials weights each layout and season equally, using weather and track conditions from Global data. Race-dependent activation rates use {field?'a rival trio and Career NPCs':'Career NPCs'}. The ace bonus adds 10% to positive awards.{:else if kind==='loh'}Weather and going vary by season. League uses one rival team and six Career NPCs, without Hero Skills.{:else}Opponents and guest aces retain their original race grades.{/if}</p>{/if}
+          <p>{#if trialMode}Team Trials weights each layout and season equally, using weather and track conditions from Global data. Career NPCs fill the remaining slots. The ace bonus adds 10% to positive awards.{:else if kind==='loh'}Weather and going vary by season. League uses one rival team and six Career NPCs, without Hero Skills.{:else}Opponents and guest aces retain their original race grades.{/if}</p>{/if}
           <p>{state.compatible.bundled?'Offline':'Installed'} Global · {state.compatible.total-state.compatible.unsupported.length}/{state.compatible.total} skill IDs supported · {state.compatible.new} new, {state.compatible.changed} changed since the offline snapshot.</p>
           {#each state.compatible.unsupported as id}<small>Unsupported · {skillName(reference,id)}</small>{/each}
           <p>v77 · {state.engine}{field?' · '+field.digest.slice(0,12):''}</p></details></section>
       {/if}
     </aside>
   </div>
+  {/if}
+  {#if definition!==null}
+    <SkillDefinitionPopover skillId={definition} {reference} purchase={detailCost}
+      distance={trialMode||customDraft?0:track?.distance??0} fieldSize={customDraft?undefined:timeTrial?1:points?12:9}
+      onClose={()=>definition=null}/>
   {/if}
   <UmaScreenshotImport advisor runner={customDraft??customRunnerData} onShop={reviewCustom} bind:this={importDialog} {reference} visible={scanOpen} onClose={()=>scanOpen=false} onImport={importCustom}/>
 </div>
@@ -1740,6 +1870,10 @@
   .impact-panel select{min-width:10.5em}
   .impact-panel .test-list{min-width:10em}
   .score-basis{flex:1 1 17em}
+  .score-switch{display:flex;gap:3px;padding:3px;background:var(--bg);border-radius:9px}
+  .score-switch button{background:transparent;color:var(--subtle);border-color:transparent;font-weight:600}
+  .score-switch button.chosen{background:var(--accent-soft);color:var(--accent-text);border-color:var(--accent)}
+  .impact-panel .controls .score-switch button{flex:auto;white-space:nowrap;padding:6px 9px}
   .score-basis small{margin-top:2px}
   @container optimizer (max-width:36em){
     .search-modes{width:100%}
@@ -1749,14 +1883,10 @@
     .search-plan .run,.search-plan .stop{min-width:7em}
   }
   .advisor{width:100%;max-width:1450px;margin:0 auto;padding:20px 24px;container:advisor-layout / inline-size}
-  .line,.controls,.profile,.hero,.mate,.progress,.pool{display:flex;align-items:center;gap:10px}
+  .line,.controls,.profile,.hero,.progress,.pool{display:flex;align-items:center;gap:10px}
   .line,.hero{justify-content:space-between}
   .line,.controls,.hero{flex-wrap:wrap}
-  .choices button{width:100%;min-width:0;background:transparent;justify-content:flex-start;text-align:left;padding:8px;white-space:normal}
-  .choices button span{flex:1;min-width:0;overflow-wrap:anywhere}
   small{display:block;color:var(--subtle);font-size:var(--font-11);font-weight:400}
-  .choices .evolution{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .choices strong{width:5ch;white-space:nowrap;text-align:right;font-size:var(--font-12);color:var(--accent-text)}
   button.chosen{border-color:var(--accent);background:var(--accent-soft)}
   button:hover:enabled{border-color:var(--accent)}
   h2,h3,p{margin:0}
@@ -1798,9 +1928,7 @@
   .line.style{display:grid;gap:10px;grid-template-columns:minmax(0,1fr) auto 6ch;padding:3px 0}
   .style small{font-variant-numeric:tabular-nums;font-size:var(--font-12)}
   .style span{display:flex;align-items:center}
-  .evo-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(265px,100%),1fr));gap:14px}
-  .evo-grid:not(:empty){margin-bottom:12px}
-  .evo-choice{min-width:0;border-top:1px solid var(--border);margin-top:10px}
+  .evo-choice{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:7px 12px;border-top:1px solid var(--border);background:var(--panel);border-radius:0 0 10px 10px}
   .grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(280px,29%);align-items:start;gap:16px}
   .stack{display:grid;gap:14px;min-width:0;grid-template-columns:minmax(0,1fr)}
   .advisor input:not([type=checkbox]),.advisor select{color:var(--text);background:var(--bg);max-width:100%;min-width:0;border:1px solid var(--border);border-radius:6px;padding:7px;font-size:var(--font-12)}
@@ -1813,33 +1941,56 @@
   .advisor input[type=checkbox]{accent-color:var(--accent)}
   .run{background:var(--accent);color:#142009;border:0;padding:9px 16px}
 
-  .basket{border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:14px;background:var(--panel-raised)}
-  .expand-selection{background:transparent;border:0;padding:0;font-size:var(--font-15);font-weight:650}
-  .expand-selection:disabled{opacity:1}
-  .expand-selection[aria-expanded=true] svg{transform:rotate(180deg)}
-  .expand-selection span{color:var(--accent-text);min-width:2ch}
-  .basket .chips.expanded{height:168px;flex-wrap:wrap;align-content:flex-start;overflow:hidden auto}
-  .basket .bar{height:6px;margin:10px 0}
-  .basket .bar i{transition:width .15s}
-  .chips{display:flex;align-items:center;gap:6px;overflow:auto hidden;height:50px;scrollbar-width:thin}
-  .chips button span{overflow:hidden;text-overflow:ellipsis}
-  .shoplist>.line h3{min-width:19ch}
-  .basket strong{min-width:14ch;text-align:right}
-  .basket .options button{min-width:154px}
+  .shoplist{container:shop / inline-size}
+  .basket{display:flex;align-items:center;gap:12px 18px;flex-wrap:wrap;position:sticky;top:8px;z-index:6;
+    padding:12px 14px;margin:0 0 18px;border-radius:12px;background:var(--panel-raised);
+    border:1px solid color-mix(in srgb,var(--accent) 35%,var(--border));box-shadow:0 5px 18px #0002,0 -8px var(--panel)}
+  .sp-meter{flex:1 1 18em;min-width:0;container:meter / inline-size}
+  @container meter (max-width:23em){.sp-foot .used{display:none}}
+  @container meter (max-width:21em){.sp-foot .race-scope{display:none}}
+  .sp-foot{display:flex;align-items:center;justify-content:space-between;gap:4px 10px;flex-wrap:wrap;min-height:1.45em}
+  .sp-foot>span{display:flex;align-items:center;margin-left:auto}
+  .sp-foot small{white-space:nowrap}
+  .sp-foot .affordable{border:0;padding:2px 0 2px 4px;background:transparent;gap:5px;font-size:var(--font-11);
+    font-weight:600;color:var(--text);border-radius:4px}
+  .affordable svg{fill:none;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round}
+  .sp-foot .affordable:is(:hover,[aria-pressed=true]){color:var(--accent-text);text-decoration:underline;text-underline-offset:3px}
+  .sp-summary,.compare-actions,.comparison-live>div{display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .sp-summary{flex-wrap:wrap;gap:3px 8px}
+  .sp-summary strong{color:var(--accent-text);white-space:nowrap}
+  .sp-summary h3 span{padding:1px 6px;border-radius:5px;color:var(--subtle);font-size:var(--font-11);background:var(--bg)}
+  .basket .bar{height:6px;margin:6px 0;background:color-mix(in srgb,var(--subtle) 24%,transparent)}
+  .basket .bar i{border-radius:4px;transition:width .15s}
+  .basket .compare{padding:12px 16px;border-radius:8px;font-weight:700;justify-content:center;gap:8px;white-space:nowrap}
+  .basket .compare:enabled:hover{filter:brightness(1.09)}
+  .basket .compare:disabled{opacity:.62}
+  .compare-actions{gap:12px}
+  .comparison-live{flex:1 1 310px;min-width:0}
+  .comparison-live>div{flex-wrap:wrap;gap:0 8px}
+  .comparison-live progress{display:block;width:100%;margin-top:7px;height:9px;accent-color:var(--accent)}
+  .comparison-live progress::-webkit-progress-bar{background:var(--border);border-radius:5px;overflow:hidden}
+  .comparison-live progress::-webkit-progress-value{background:var(--accent);border-radius:5px}
+  .basket.comparing{border-color:var(--accent)}
+  .unavailable{flex:1 0 100%;text-align:right;margin-top:-6px}
+  .shop-actions{justify-content:flex-end;gap:8px;margin:0 0 10px}
+  .shop-actions button,.shop-head button{font-size:var(--font-12);padding:6px 10px}
+  @container shop (max-width:45em){
+    .sp-meter{flex-basis:100%}
+    .basket{padding:10px 12px;gap:8px}
+    .sp-meter{display:grid;grid-template-columns:1fr;gap:0}
+    .basket .bar{margin:5px 0 2px}
+    .compare-actions{width:100%}
+    .basket .compare{flex:1;padding:10px}
+    .comparison-live{flex-basis:240px}
+    .unavailable{margin-top:0}
+  }
   .comparison-count{display:inline-flex;align-items:center;gap:7px;position:relative;max-width:100%}
   .basket .compare-size{min-width:0;font-size:var(--font-12);min-height:34px}
   .comparison-count .hp-info{color:var(--subtle);flex:none}
-  #comparison-hint{display:none;position:absolute;bottom:calc(100% + 7px);right:0;z-index:5;
+  #comparison-hint{display:none;position:absolute;top:calc(100% + 7px);left:0;z-index:5;
     width:min(270px,65vw);background:var(--panel);border:1px solid var(--border);border-radius:9px;
     padding:10px 12px;box-shadow:0 5px 16px #0003;color:var(--text);font-size:var(--font-12);line-height:1.45;pointer-events:none}
   .comparison-count:hover #comparison-hint,.comparison-count:focus-within #comparison-hint{display:block}
-  .basket .options{gap:6px}
-  .chips button{flex:none;white-space:nowrap;min-width:0;max-width:100%;padding:5px 8px;font-size:var(--font-12);border-radius:7px;gap:6px;text-align:left;background:var(--panel)}
-  .chips button:disabled{opacity:.85}
-  .chips b{font-size:var(--font-11);color:var(--accent-text)}
-  .owned div{display:inline-flex;align-items:center;gap:6px;margin-right:10px}
-  .owned{margin-top:10px;color:var(--subtle);font-size:var(--font-12)}
-  .owned div{margin-top:9px}.owned summary{font-weight:600}
   .opponents{margin-top:14px;padding-top:13px;border-top:1px solid var(--border);font-size:var(--font-12);gap:8px 14px}
   .opponent-info{min-width:0}
   .opponents .dataset-name{background:var(--accent-soft);padding:3px 7px;border-radius:6px}
@@ -1875,23 +2026,12 @@
   .dataset-grid,.inputs{display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap}
   label{font-size:var(--font-11);color:var(--subtle);font-weight:550}
   .inputs label,.dataset-grid label{display:grid;gap:4px}
-  .dataset-grid .dataset-pick{flex:1 1 270px;min-width:0}
   .editor{border:1px solid var(--accent);padding:16px;background:var(--panel);border-radius:10px;margin:0 0 16px}
   .inputs{margin:12px 0}.inputs label{flex:1 0 105px;min-width:0}
   .inputs.five label{flex-basis:80px;text-transform:capitalize}
   .inputs.grades label{flex-basis:66px}
   .inputs .fast{display:flex;align-items:center;height:32px}
   .edit-actions{display:flex;flex-wrap:wrap;gap:6px}
-  .offer{border:1px solid var(--border);border-radius:8px;display:flex;flex-direction:column;justify-content:space-between}
-  .offer.chosen{border-color:var(--accent);background:var(--accent-soft)}
-  .offer button{border-color:transparent;flex:1}
-  .offer.excluded button{opacity:.52}
-  .offer.chosen button:disabled{opacity:.9}
-  .offer .rules{display:flex;align-items:center;justify-content:space-between;gap:4px;padding:3px 8px 7px;color:var(--subtle);font-size:var(--font-11)}
-  .rules .lock{width:8.75em;justify-content:center;flex:none;gap:5px;font-size:var(--font-11);border:1px solid var(--border);color:var(--subtle);padding:4px 7px}
-  .rules .lock.locked{color:var(--accent-text);border-color:var(--accent)}
-  .offer.excluded .lock.blocked{opacity:1;color:#f2a181;border-color:currentColor}
-  .hint{padding:3px 6px;border-radius:4px;background:var(--panel-raised)}
   .use-list{min-width:140px}
   .comparison{scroll-margin-top:12px;container:optimizer / inline-size}
   .result-controls .controls{gap:8px;max-width:100%}
@@ -1924,15 +2064,11 @@
   .search-info summary{cursor:pointer;color:var(--accent-text);font-weight:600}
   .search-info[open]{display:grid;gap:6px}
   .evidence{padding:4px 0}
-  .options{margin-top:12px}
-  .mate{margin-top:12px}.mate div{flex:1;min-width:0}.mate small{margin-top:4px}
   .pool{margin-top:8px;align-items:baseline;flex-wrap:wrap;gap:2px 6px}.pool span{color:var(--subtle);font-size:var(--font-12)}
   .ribbon,.bar{display:flex;overflow:hidden;border-radius:6px;margin:6px 0;height:8px;background:var(--border)}
   .bar i,.ribbon i{border-radius:0;transform:none}.bar{height:4px}.bar i{background:var(--accent)}
   .style{margin:6px 0}.style b{text-align:right;color:var(--text)}
   .style i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:8px}
-  .search{margin:14px 0}.search input{flex:1}
-  .choices{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(245px,100%),1fr));gap:6px}
   .gold{color:color-mix(in srgb,#f2aa2c 70%,var(--text))}
   .warn{color:var(--text);padding:8px;border-left:3px solid #ea936e}
   .setup{container:race-setup / inline-size}
@@ -1946,7 +2082,7 @@
   .strategy>span,.course label{font-size:var(--font-12);font-weight:600;color:var(--subtle)}
   .course select{font-weight:600}
   .build-tabs button{position:relative;border-radius:9px;background:var(--panel-raised)}
-  .build-tabs button.chosen,.offer.chosen{box-shadow:inset 0 0 0 1px var(--accent)}
+  .build-tabs button.chosen{box-shadow:inset 0 0 0 1px var(--accent)}
   .build-tabs button.chosen{background:var(--accent-soft)}
   .build-tabs button:after{content:'';position:absolute;right:9px;top:10px;width:13px;height:13px;border:1px solid var(--border);border-radius:50%}
   .build-tabs button.chosen:after{content:'✓';display:grid;place-items:center;line-height:1;font-size:11px;font-weight:900;color:#142009;background:var(--accent);border-color:var(--accent)}
@@ -1957,8 +2093,40 @@
   .build-tabs button:has(.conflict-mark)>small:first-child{padding-right:35px}
   .build-tabs button.chosen>small:first-child{color:var(--accent-text)}
   .shoplist{scroll-margin-top:10px}
-  .shoplist .search{background:transparent;padding:0}
-  .shoplist .search select[aria-label="Skill filter"]{width:15em}
+  .shop-search{display:grid;grid-template-columns:minmax(9em,1fr) auto auto;gap:10px;margin:14px 0 10px;align-items:stretch}
+  .shop-search input[type=search]{width:100%;padding-inline:11px;border-radius:9px}
+  .shop-search select{border-radius:9px}
+  .shop-scope,.shop-status{display:flex;gap:3px;font-size:var(--font-12);font-weight:600;color:var(--subtle)}
+  .shop-scope{background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:3px}
+  .shop-status{margin-bottom:10px;gap:6px}
+  .shop-scope label,.shop-status label{position:relative;display:flex;min-width:0;flex:1 0 auto}
+  .shoplist :is(input,select),.shop-scope label,.shop-status label{scroll-margin-block:155px 16px}
+  .shoplist input[type=radio]{position:absolute;inset:0;margin:0;opacity:0;width:100%;height:100%;padding:0;cursor:pointer}
+  .shoplist input[type=radio]:disabled{cursor:default}
+  .shop-scope span,.shop-status span{display:flex;flex:1;align-items:center;justify-content:center;gap:5px;
+    cursor:pointer;white-space:nowrap;border-radius:7px;border:1px solid transparent;padding:5px 8px}
+  .shop-status span{border-color:var(--border);padding:6px 5px;border-radius:9px}
+  .shop-status b{font-size:var(--font-11);line-height:1.55;min-width:2em;text-align:center;padding:0 4px;border-radius:6px;background:var(--bg)}
+  .shoplist input:enabled:not(:checked):hover+span{background:var(--panel-raised);color:var(--text)}
+  .shoplist input:checked+span{color:var(--accent-text);background:var(--accent-soft);border-color:color-mix(in srgb,var(--accent) 55%,transparent)}
+  .shop-status input:checked+span b{background:var(--accent);color:#142009}
+  .shoplist input:disabled+span{opacity:.53;cursor:default}
+  .shoplist input:focus-visible+span{outline:2px solid var(--accent);outline-offset:2px}
+  .empty-shop{display:flex;align-items:center;justify-content:center;gap:12px;min-height:88px;color:var(--subtle)}
+  .empty-shop button{font-size:var(--font-12)}
+  @container shop (max-width:47em){
+    .shop-search{grid-template-columns:minmax(0,1fr) auto}
+    .shop-scope{grid-column:1/-1;grid-row:2}
+    .shop-scope span{padding-inline:5px}
+    .shop-status span{padding-inline:4px;gap:4px}
+  }
+  @container shop (max-width:46em){
+    .shop-status{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
+  }
+  @container shop (max-width:26em){
+    .shop-status{grid-template-columns:repeat(2,minmax(0,1fr))}
+    .shop-scope span,.shop-status span{white-space:normal;text-align:center}
+  }
   .course,.conditions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:end;gap:12px 16px;margin-top:16px}
   .conditions{grid-template-columns:repeat(3,minmax(0,1fr));margin-top:12px}
   .conditions label{display:grid;gap:4px;color:var(--subtle);font-size:var(--font-12);font-weight:600;min-width:0}
@@ -1971,9 +2139,8 @@
   @container race-setup (min-width:59em){
     .course.three{grid-template-columns:minmax(16em,1.3fr) minmax(22em,1.65fr) minmax(18em,1.35fr);gap:10px}
   }
-  @container race-setup (max-width:59em){
-    .course.three .strategy[aria-label="Role"]{grid-column:1/-1}
-  }
+  .course.trials{grid-template-columns:minmax(0,1fr) minmax(0,1.65fr)}
+  .modes button[disabled][title]{filter:grayscale(1);color:var(--muted);cursor:not-allowed}
   @container race-setup (max-width:52em){
     .modes button{padding:9px 4px;font-size:var(--font-12);gap:5px}
   }
@@ -1982,7 +2149,7 @@
     .modes{grid-template-columns:1fr 1fr}
     .course,.conditions{gap:10px}
     .course>:is(.event,.strategy[aria-label="Strategy"]){grid-column:1/-1}
-    .course.three>label:first-child{grid-column:1/-1}
+    .course.trials>label:first-child,.course.three>label:first-child{grid-column:1/-1}
   }
   @container race-setup (max-width:38em){
     .course{grid-template-columns:minmax(18em,1.5fr) minmax(0,1fr)}
@@ -1993,24 +2160,23 @@
     .modes button svg{display:none}
     .opponents .controls{flex:1}
   }
-  .form-control,.test-forms{display:flex;gap:5px;margin-top:8px}
-  .form-control{border-radius:8px;background:var(--bg);padding:3px}
-  .form-control button,.test-forms button{justify-content:center;flex:1;min-width:0;font-size:var(--font-11);padding:5px 6px;text-align:center}
-  .form-control button{background:transparent;border-color:transparent}
-  .offer .form-control button.chosen,.form-control button.chosen{border-color:var(--accent);background:var(--accent-soft);color:var(--accent-text)}
+  .test-forms{display:flex;gap:5px;flex-wrap:wrap;align-items:center}
+  .test-forms button{justify-content:center;min-width:0;font-size:var(--font-11);padding:5px 10px}
   .advisor .test-forms select{font-size:var(--font-11);max-width:52%;padding-block:5px}
 
   .form-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .adoption{margin:6px 0}
+  .adoption{flex:1 0 13em}
+  .evo-choice .form-stats{flex-basis:100%}
   .adoption b{color:var(--text)}
   .form-stats{margin-top:9px;padding-block:8px;border-block:1px solid var(--border)}
   .form-stats div{display:grid;grid-template-columns:1.5fr 1fr 1fr 1.15fr;gap:3px;margin:5px 0;text-align:right;font-size:var(--font-11)}
   .form-stats div>:first-child{text-align:left}
-  .checks{margin:8px 0 0;font-size:var(--font-11);color:var(--subtle)}
-  .checks small{margin-top:4px}.scorehelp{margin-bottom:12px}
+  .scorehelp{margin-bottom:12px}
   .buy-list{list-style:none;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 18px;padding:0;margin:12px 0}
   .buy-list li{display:flex;gap:9px;align-items:center;padding:9px 4px;border-top:1px solid var(--border);color:var(--text)}
   .buy-list li:hover{background:var(--panel-raised)}
+  .purchase-info{flex:1;min-width:0;text-align:left;white-space:normal;padding:0;border:none;background:none;font-weight:400;justify-content:flex-start;gap:9px}
+  .purchase-info:hover b{text-decoration:underline;text-underline-offset:3px}
   .buy-list .icon{width:34px;flex:none;display:grid;place-items:center}
   .purchase-name{min-width:0;overflow-wrap:anywhere}
   .purchase-name b{font-size:var(--font-13);font-weight:600}
@@ -2030,7 +2196,7 @@
   .purchase{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(205px,100%),1fr));gap:6px 14px;margin:10px 0}
   .purchase>span{display:flex;padding:4px 0;align-items:center;gap:6px;font-size:var(--font-12);color:var(--text)}
   .purchase b{margin-left:auto;color:var(--subtle)}.impact{margin-top:2px}
-  .verdict{margin-top:12px;padding-top:14px;border-top:1px solid var(--border)}
+  .verdict{scroll-margin:18px;outline:none;margin-top:12px;padding-top:14px;border-top:1px solid var(--border)}
   summary{cursor:pointer}
   .good{color:var(--accent-text)}
   .detail{border-radius:8px;padding:12px;background:var(--panel-raised)}

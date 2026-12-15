@@ -452,9 +452,78 @@ class SamplingTests(unittest.TestCase):
             self.assertEqual(source_for(1,courses,'cm',16),'cm16-post')
             self.assertEqual(source_for(1,courses,'cm',23),'cm23')
             self.assertEqual(source_for(1,courses,'cm',22),'cm23')
-            self.assertEqual(source_for(3,courses,'trials'),'cm22')
+            self.assertIsNone(source_for(3,courses,'trials'))
             self.assertEqual(source_for(4,courses,'loh',1),'cm19')
-            self.assertEqual(source_for(4,courses,'custom'),'cm19')
+            self.assertIsNone(source_for(4,courses,'custom'))
+
+    def test_switching_to_local_modes_keeps_only_validated_cm_data(self):
+        import os
+        from tempfile import TemporaryDirectory
+        import career_advisor as ca
+        from advisor_field import CONDITIONS
+        course = CONDITIONS
+        track = str(course['courseId'])
+        refs = SimpleNamespace(fingerprint='catalog',skill_data={},course_data={track:dict(distance=2000,distanceType=3,surface=1)})
+        runtime = SimpleNamespace(skill_catalog={})
+        master = dict(skills={},career=dict(evolutions={'1':{}}))
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root/'cache').mkdir()
+            service = SimpleNamespace(data_dir=root,closed=threading.Event(),
+                sandbox=SimpleNamespace(installed=lambda:({'profile':'v77','artifact_sha256':'engine'},runtime)),
+                veterans=SimpleNamespace(get=lambda:{}),
+                game_race_data=SimpleNamespace(offline=master,read=lambda:master))
+            advisor = ca.Advisor(service)
+            cm = dict(kind='cm',goal='solo',number=23,course=course)
+            path = advisor.dataset_path('cm23')
+            meta = dict(event='cm23',count=0,digest=ca.fingerprint([]),snapshot='one')
+            path.write_bytes(json.dumps(dict(meta=meta,teams=[])).encode())
+            with (patch.object(ca,'references',return_value=refs),patch.object(ca,'recover',return_value=None),
+                  patch.object(ca,'latest_open',return_value=None),patch.object(ca,'advisor_reference',return_value={'trials':{}}),
+                  patch.object(ca,'schedules',return_value=[]),patch.dict(ca.advisor_field.SOURCES,{'cm23':(1,course['courseId'],'race')},clear=True),
+                  patch.object(ca.advisor_field,'refresh',side_effect=AssertionError('Unexpected network access'))):
+                state = advisor.load(False,request=cm)
+                self.assertEqual(state['pool']['snapshot'],'one')
+                compiled = advisor.templates
+                self.assertIsNotNone(compiled)
+                with patch.object(advisor,'dataset_path',side_effect=AssertionError('Unexpected CM cache lookup')):
+                    for mode in [dict(kind='trials',goal='trials',category='Medium'),
+                                 dict(kind='custom',goal='time'),dict(kind='custom',goal='team',auto=False)]:
+                        body = dict(mode,course=course,event='cm23')
+                        state = advisor.load(False,request=body)
+                        self.assertEqual(state['event'],mode['kind'])
+                        self.assertIsNone(state['pool'])
+                        self.assertIsNone(advisor.templates)
+                        self.assertIsNone(advisor.field)
+                        self.assertEqual(state['guests'],[])
+                        self.assertEqual(state['events'],[])
+                        with self.assertRaises(ValueError):
+                            advisor.load(True,request=body)
+                        with self.assertRaises(ValueError):
+                            advisor.load(False,document={},request=body)
+                        with self.assertRaises(ValueError):
+                            advisor.start(dict(body,n=32,role='debuffer'))
+                advisor.load(False,request=cm)
+                self.assertIs(advisor.templates,compiled)
+                refs.fingerprint='updated'
+                advisor.load(False,request=cm)
+                self.assertIsNot(advisor.templates,compiled)
+                stamp = path.stat()
+                path.write_bytes(path.read_bytes().replace(b'one',b'two'))
+                os.utime(path,ns=(stamp.st_atime_ns,stamp.st_mtime_ns))
+                self.assertEqual(advisor.load(False,request=cm)['pool']['snapshot'],'two')
+                path.write_bytes(b'invalid')
+                self.assertIsNone(advisor.load(False,request=cm)['pool'])
+                self.assertIsNone(advisor.prepared_field)
+
+    def test_local_modes_keep_separate_search_histories(self):
+        from career_advisor import Advisor,comparison_key
+        advisor = Advisor(SimpleNamespace(data_dir='.',closed=threading.Event()))
+        for kind,goal in [('cm','team'),('cm','time'),('trials','trials'),('custom','time')]:
+            advisor.remember(dict(params=dict(shop='same',kind=kind,goal=goal)))
+        self.assertEqual(len(advisor.recent),4)
+        self.assertEqual(advisor.recent[comparison_key('same','team','cm')]['params']['goal'],'team')
+        self.assertEqual(advisor.recent[comparison_key('same','time','custom')]['params']['kind'],'custom')
 
     def test_snapshot_budget_and_cancel_between_pages(self):
         manifest = dict(cmId='cm23',snapshotId='cm23-2026-12-12',raceInstanceId=800005,sourceSha256='a'*64,

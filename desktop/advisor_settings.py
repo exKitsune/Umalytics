@@ -56,7 +56,7 @@ def configure(original, edits, career, metadata, definitions, course, track, kee
             if c['id'] in original_offers:
                 original_offers[c['id']].update(price=c['price'],hint=c['hint'])
     focal.update(race_aptitudes(focal,track))
-    _,shop['options'] = evolution_plan(shop,[],career,metadata)
+    _,shop['options'] = evolution_plan(shop,[],career,metadata,preview=True)
     order = advisor_reference()['display']
     for c in shop['choices']:
         c['display'] = order.get(str(c['id']),99999)
