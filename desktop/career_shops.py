@@ -8,6 +8,10 @@ from sandbox_inputs import build, integer
 from pathlib import Path
 from functools import lru_cache
 
+if not getattr(sys,'frozen',False):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts/proxy'))
+from career_projection import SHOP, read_shop
+
 
 @lru_cache(maxsize=1)
 def advisor_reference():
@@ -272,12 +276,21 @@ def traces(cache):
             try:
                 t = json.loads(line)
                 if t['status']==200 and FILE.fullmatch(t['file']) and (t['route'].startswith((VENUS,FREE)) or t['route']==AUTO):
-                    yield t
+                    yield {k:t[k] for k in ('at','route','status','file')}
             except INVALID:
                 continue
 
 
+def shop_events(cache):
+    path = cache/SHOP
+    if path.exists():
+        return read_shop(path)
+    return list(traces(cache))
+
+
 def data(cache,t):
+    if 'body' in t:
+        return t['body']['data']
     path = cache/'responses'/t['file']
     if path.is_symlink() or path.stat().st_size>32*1024*1024:
         raise ValueError('Invalid response')
@@ -300,14 +313,17 @@ def identity(z):
 
 
 def latest_open(cache,include_evolutions=False):
-    # Health polls read a bounded tail only when the trace grows. No roster, master or worker needed.
-    path = cache/'api-trace.jsonl'
-    with path.open('rb') as stream:
-        stream.seek(max(0,path.stat().st_size-128*1024))
-        lines = stream.readlines()
-    for line in reversed(lines):
+    # Older versions wrote one file per response. The current shop supersedes them.
+    if (cache/SHOP).exists():
+        rows = read_shop(cache/SHOP)
+    else:
+        path = cache/'api-trace.jsonl'
+        with path.open('rb') as stream:
+            stream.seek(max(0,path.stat().st_size-128*1024))
+            rows = stream.readlines()
+    for row in reversed(rows):
         try:
-            t = json.loads(line)
+            t = row if isinstance(row,dict) else json.loads(row)
             route = t['route']
             if t.get('status')!=200 or not FILE.fullmatch(t['file']):
                 continue
@@ -389,7 +405,7 @@ def pending(cache,events,career,include_evolutions=False):
 def recover(cache,career):
     # Prefer the live purchase or evolution window. Never substitute a
     # previous runner for an open career with incomplete capture data.
-    events = list(traces(cache))
+    events = shop_events(cache)
     if not events:
         return None
     try:
@@ -403,7 +419,7 @@ def recover(cache,career):
     for idx in range(len(events)-1,-1,-1):
         t = events[idx]
         try:
-            if t['route'] not in (*FINISH,*GAIN) or not (cache/'responses'/t['file']).is_file():
+            if t['route'] not in (*FINISH,*GAIN) or ('body' not in t and not (cache/'responses'/t['file']).is_file()):
                 continue
             if t['route'] in FINISH:
                 d = data(cache,t)['single_mode_finish_common']

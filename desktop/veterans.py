@@ -31,6 +31,53 @@ def timestamp(value):
         return None
 
 
+# Keep the inputs used by the library's career, legacy and spark panels
+# and the simulator. Never copy arbitrary profile or nested response fields.
+PROFILE = ('card_id','rank','rarity','talent_level','nickname_id','chara_grade','scenario_id',
+           'speed','stamina','power','guts','wiz','wins','fans','rank_score','running_style','succession_num',
+           'proper_ground_turf','proper_ground_dirt','proper_distance_short','proper_distance_mile',
+           'proper_distance_middle','proper_distance_long','proper_running_style_nige','proper_running_style_senko',
+           'proper_running_style_sashi','proper_running_style_oikomi')
+DETAILS = {'skill_array': ('skill_id','level'),
+           'factor_info_array': ('factor_id','level'), 'factor_extend_array': ('factor_id','level'),
+           'support_card_list': ('position','support_card_id','exp','level','limit_break_count','is_friend'),
+           'race_result_list': ('turn','program_id','weather','ground_condition','running_style','popularity',
+                                'result_rank','result_time','prize_money')}
+
+
+def project_veteran(row, ancestor=False):
+    keep = {k:row[k] for k in PROFILE if type(row.get(k)) is int}
+    if ancestor:
+        if type(row.get('position_id')) is int:
+            keep['position_id'] = row['position_id']
+    else:
+        keep['trained_chara_id'] = row['trained_chara_id']
+        if isinstance(row.get('create_time'),str):
+            keep['create_time'] = row['create_time'][:48]
+        if isinstance(row.get('succession_chara_array'),list):
+            keep['succession_chara_array'] = [project_veteran(v,True) for v in row['succession_chara_array']
+                                               if isinstance(v,dict)]
+    for key in ('win_saddle_id_array','nickname_id_array'):
+        if isinstance(row.get(key),list):
+            keep[key] = [i for i in row[key] if type(i) is int]
+    for key, fields in DETAILS.items():
+        if isinstance(row.get(key),list):
+            keep[key] = [{k:item[k] for k in fields if type(item.get(k)) in (int,bool,float)}
+                         for item in row[key] if isinstance(item,dict)]
+    return keep
+
+
+def borrowed(row):
+    # The game includes a borrowed legacy alongside the player's veterans.
+    # Only inspect top-level ownership, never the parents of a veteran.
+    def present(key):
+        return row.get(key) not in (None, 0, '0', '')
+    foreign = present('owner_viewer_id') and str(row['owner_viewer_id']) != str(row.get('viewer_id'))
+    return (foreign and present('owner_trained_chara_id') or
+            str(row.get('use_type'))=='1' and not present('single_mode_chara_id') and
+            (foreign or present('owner_trained_chara_id')))
+
+
 def snapshot(payload, route, captured_at):
     field = ROUTES.get(route)
     data = payload.get('data') if isinstance(payload, dict) else None
@@ -45,10 +92,14 @@ def snapshot(payload, route, captured_at):
     rows = data.get(field)
     if not isinstance(rows, list) or len(rows) > 10000:
         return None
+    if not all(isinstance(row,dict) for row in rows):
+        return None
+    owned = [row for row in rows if not borrowed(row)]
+    if rows and not owned:
+        return None  # Never let a borrowed-only update wipe a valid roster.
+    rows = owned
     ids = set()
     for row in rows:
-        if not isinstance(row, dict):
-            return None
         ident = row.get('trained_chara_id')
         if type(ident) not in (str, int) or not str(ident).isdigit() or int(ident) <= 0 or str(ident) in ids:
             return None
@@ -61,10 +112,12 @@ def snapshot(payload, route, captured_at):
     if favorites is not None:
         if not isinstance(favorites, list) or len(favorites) > 10000:
             return None
-        favorites = [item for item in favorites if isinstance(item, dict)
-                     and str(item.get('trained_chara_id')) in ids]
+        favorites = [dict(trained_chara_id=item['trained_chara_id'],
+                          icon_type=item.get('icon_type') if type(item.get('icon_type')) is int else None,
+                          memo=item['memo'][:2000] if isinstance(item.get('memo'),str) else '')
+                     for item in favorites if isinstance(item, dict) and str(item.get('trained_chara_id')) in ids]
     return {'schemaVersion': 2, 'capturedAt': captured_at, 'sourceRoute': route,
-            'count': len(rows), 'veterans': rows, 'favorites': favorites}
+            'count': len(rows), 'veterans': [project_veteran(row) for row in rows], 'favorites': favorites}
 
 
 def record_veterans(data_dir, payload, route, captured_at):
@@ -146,7 +199,12 @@ class VeteranStore:
                         current = read(path)
                         break
                 if current and current.get('schemaVersion') in (1, 2) and isinstance(current.get('veterans'), list):
-                    self.value = current
+                    # Project older local files on read without rewriting them.
+                    route = current.get('sourceRoute') or next(iter(ROUTES))
+                    if route in ROUTES:
+                        data = {ROUTES[route]: current['veterans'],
+                                'trained_chara_favorite_array': current.get('favorites')}
+                        self.value = snapshot({'data':data}, route, current.get('capturedAt')) or self.value
                 self.signature = self.stamp(path), self.stamp(trace)
             metadata = {k: v for k, v in self.value.items() if k not in ('veterans', 'favorites')}
             if after and after == self.value.get('capturedAt'):

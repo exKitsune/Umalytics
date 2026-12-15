@@ -1,6 +1,6 @@
 """Read-only mitmproxy addon. Probe tunnels TLS; inspect decodes selected responses.
 
-No login, request replay, or header/body editing. Normal archives redact credentials.
+No login, request replay, or header/body editing. Routine career capture stores only final-shop fields.
 An explicit development flag additionally retains local raw API exchanges.
 """
 from concurrent.futures import ThreadPoolExecutor
@@ -19,12 +19,12 @@ import zlib
 from mitmproxy import ctx, exceptions
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from race_extract import api_route, apply_race_times, apply_room_bindings, collect_race_times, collect_room_bindings, extract_races, remember_race_times, remember_room_bindings, saved_replay_route, stamp_race_clocks, trace_api_payload, classify_race
+from race_extract import api_route, apply_race_times, apply_room_bindings, collect_race_times, collect_room_bindings, extract_races, remember_race_times, remember_room_bindings, saved_replay_route, stamp_race_clocks, classify_race
 from uma_envelope import extract_request_context, decode_response_body, EnvelopeDecodeError
 from development_capture import DevelopmentCapture
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'desktop'))
 from veterans import ROUTES as VETERAN_ROUTES, record_veterans
-from career_projection import compact
+from career_projection import AUTO, save_shop
 
 API_HOST = 'api.games.\x75mamusume.com'
 PREFIXES = ('/\x75mamusume/',)
@@ -45,6 +45,22 @@ def decode_http_body(raw, encoding):
     if len(data) > MAX_BODY or decoder.unconsumed_tail or not decoder.eof or decoder.unused_data:
         raise ValueError('http_encoding_invalid')
     return data
+
+
+def collection_route(path):
+    """Ignore unrelated POST bodies before buffering or decoding them."""
+    route = path.partition('?')[0]
+    if not route.startswith(PREFIXES) or route in IGNORED_RACE_ROUTES:
+        return False
+    if route in VETERAN_ROUTES or route==AUTO:
+        return True
+    # Keep existing race families (including room and saved-race metadata)
+    # and race endpoints from unclassified events that use the Other category.
+    if classify_race(route)[1]=='endpoint':
+        return True
+    group, _, action = route.split('/',2)[-1].partition('/')
+    return (group.startswith('single_mode_') or group in ('challenge_match','daily_race','daily_legend_race')
+            or 'race' in action or saved_replay_route(route))
 
 
 class RaceObserver:
@@ -214,8 +230,7 @@ class RaceObserver:
     def _eligible(self, flow):
         request = flow.request
         return (self._api_flow(flow) and request.method == 'POST'
-                and request.path.split('?', 1)[0].startswith(PREFIXES)
-                and request.path.split('?', 1)[0] not in IGNORED_RACE_ROUTES)
+                and collection_route(request.path))
 
     def requestheaders(self, flow):
         if not self._eligible(flow) and not self._full_capture(flow):
@@ -263,22 +278,18 @@ class RaceObserver:
         self._count('eligible_responses')
         route = api_route(flow.request.path)
         if not 200 <= flow.response.status_code < 300:
-            self._trace(route, flow.response.status_code, None)
             self._write_status(force=True)
             return
         raw = flow.response.raw_content
         if not isinstance(raw, bytes) or len(raw) > MAX_BODY:
             self._count('decode_failed')
-            self._trace(route, flow.response.status_code, None, 'body_limit' if isinstance(raw, bytes) else 'body_unavailable')
             return
         self.pending = {f for f in self.pending if not f.done()}
         if len(self.pending) >= 8:
             self._count('backlog_dropped')
-            self._trace(route, flow.response.status_code, None, 'export_backlog')
             return
         category, category_source = classify_race(flow.request.path)
         captured_at = datetime.now(timezone.utc).isoformat()
-        # The race file still receives only a category. The local trace keeps the route.
         # No flow, headers, URL query, cookie, or auth objects leave the hook.
         self.pending.add(self.pool.submit(self._export, raw, flow.response.headers.get('content-encoding', '').lower(), context, category, category_source, captured_at, route))
 
@@ -296,53 +307,23 @@ class RaceObserver:
             # Atomic settings replacement may briefly leave no file. Default on.
             return {}
 
-    def _trace(self, route, status, payload, failure=None, archive="shops"):
-        """Veteran snapshots and decoded response retention are independent."""
+    def _capture(self, route, payload, captured_at):
         if not self.output_path or not route:
             return
-        captured = datetime.now(timezone.utc)
-        record = {'at': captured.isoformat(), 'route': route, 'status': status}
-        if failure:
-            record['failure'] = failure
-        folder = Path(self.output_path).parent / 'cache'
-        if payload is not None and route in VETERAN_ROUTES:
-            try:
-                record_veterans(folder.parent, trace_api_payload(payload)['body'], route, record['at'])
-            except (ValueError,TypeError,OSError):
-                self._count('write_failed')
-        if archive != 'full':
-            payload = compact(payload,route) if archive=='shops' else None
-            if payload is None:
-                return
-            record['compact'] = True
-        body_name = None
-        if payload is not None:
-            record.update(trace_api_payload(payload))
-            body_name = captured.strftime('%Y%m%dT%H%M%S') + '-' + uuid.uuid4().hex[:8] + '.json'
-        path = folder / 'api-trace.jsonl'
-        responses = folder / 'responses'
-        with self.lock:
-            try:
-                folder.mkdir(parents=True, exist_ok=True)
-                if body_name:
-                    responses.mkdir(parents=True, exist_ok=True)
-                    temporary = responses / (body_name + '.partial')
-                    temporary.write_text(json.dumps(record, ensure_ascii=False, allow_nan=False), encoding='utf-8')
-                    os.replace(temporary, responses / body_name)
-                    record = {'at': record['at'], 'route': route, 'status': status, 'file': body_name}
-                line = json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
-                with path.open('a', encoding='utf-8') as stream:
-                    stream.write(line + '\n')
-            except (OSError, TypeError, ValueError):
-                self.status['write_failed'] += 1
-                return
+        root = Path(self.output_path).parent
+        try:
+            if route in VETERAN_ROUTES:
+                record_veterans(root, payload, route, captured_at or datetime.now(timezone.utc).isoformat())
+            else:
+                save_shop(root / 'cache', payload, route)
+        except (ValueError, TypeError, OSError, KeyError, AttributeError):
+            self._count('write_failed')
 
     def _export(self, raw, encoding, context, category='other', category_source='unknown', captured_at=None, route=None):
         settings = self._settings()
         if settings.get('collectionEnabled') is False:
             self._count('collection_paused')
             return
-        traced = False
         try:
             body = decode_http_body(raw, encoding)
             if body.lstrip().startswith(b'{'):
@@ -354,8 +335,9 @@ class RaceObserver:
             groups = {'career': 'single_mode', 'team-trials': 'team_stadium',
                       'practice': 'room_match', 'champions-meeting': 'champions', 'league-of-heroes': 'heroes'}
             endpoint = route or '/\x75mamusume/' + groups.get(category, 'unknown') + '/'
-            self._trace(route, 200, payload, archive=settings.get('responseArchive','shops'))
-            traced = True
+            self._capture(route, payload, captured_at)
+            if route in VETERAN_ROUTES:
+                return
             races = extract_races(payload, endpoint=endpoint, captured_at=captured_at)
             bindings = collect_room_bindings(payload)
             remember_room_bindings(self.room_bindings, bindings)
@@ -380,10 +362,8 @@ class RaceObserver:
             documents = [json.dumps(race, ensure_ascii=False, allow_nan=False).encode('utf-8') for race in races]
             if sum(map(len, documents)) > MAX_BODY:
                 raise ValueError('output_limit')
-        except Exception as error:
+        except Exception:
             self._count('decode_failed')
-            if not traced:
-                self._trace(route, 200, None, error.code if isinstance(error, EnvelopeDecodeError) else 'decode_or_archive_failed')
             return
         folder = Path(self.output_path)
         for output in documents:

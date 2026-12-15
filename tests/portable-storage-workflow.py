@@ -227,8 +227,22 @@ def workflows(temporary):
     (data / 'licenses/Python-LICENSE.txt').write_bytes(b'fixture retained notice')
     (data / 'licenses/DEPENDENCIES.txt').write_bytes(b'Python fixture\n')
     (data / 'THIRD-PARTY-NOTICES.txt').write_bytes(notices)
+    (data/'settings.json').write_text(json.dumps(dict(responseArchive='full',autoAdvisor=False,collectionEnabled=False)))
     instance = Installation(data)
     try:
+        migrated=instance.request('/api/settings')[1]
+        assert not migrated['collectionEnabled'] and 'autoAdvisor' not in migrated and 'responseArchive' not in migrated
+        assert instance.request('/api/settings', {'responseArchive':'full'})[0]==400
+        assert instance.request('/api/settings', {'collectionEnabled':True})[0]==200
+        proxy=dict(state='running',listening=True,gameConnected=False)
+        with patch.object(instance.service,'proxy_status',side_effect=lambda:dict(proxy)), patch('processes.process_names',return_value=['\x55mamusume.exe']) as inventory:
+            instance.service._display_process=(-10,None)
+            assert instance.service.collector_health()['gameRunning'] is True
+            assert instance.service.collector_health()['gameRunning'] is True
+            inventory.assert_called_once()
+            inventory.side_effect=OSError()
+            instance.service._display_process=(-10,None)
+            assert instance.service.collector_health()['gameRunning'] is None
         assert not old.exists()
         assert (unknown / 'personal.txt').read_bytes() == b'preserve unknown files'
         # Unknown hashed folders survive; only fully verified generated snapshots go.

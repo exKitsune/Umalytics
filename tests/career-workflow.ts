@@ -123,6 +123,14 @@ assert.equal(statRank(1210)?.label,'UG1');assert.equal(statRank(2000)?.label,'US
 assert.equal(parseCareer({...captured,support_card_list:[{position:6,support_card_id:30028}]})?.supports?.[0].borrowed,true);
 const health:Health={ok:true,mode:'desktop',analysisService:true,proxy:{state:'stopped',port:0}};
 const paused={...defaultSettings(),collectionEnabled:false};
+const trusted={trusted:true,exists:true};
+const listening={...health,proxy:{state:'running',port:0,gameRunning:true}};
+assert.equal(collectorStatus(listening,true,false,defaultSettings(),trusted),'Game running');
+assert.equal(collectorStatus({...listening,proxy:{...listening.proxy,gameConnected:true}},true,false,defaultSettings(),trusted),'Game connected');
+assert.equal(collectorStatus({...listening,proxy:{...listening.proxy,gameRunning:false}},true,false,defaultSettings(),trusted),'Waiting for game');
+assert.equal(collectorStatus({...listening,proxy:{...listening.proxy,gameRunning:null}},true,false,defaultSettings(),trusted),'Collector ready');
+assert.equal(collectorStatus(listening,true,false,defaultSettings(),null),'Certificate needed');
+assert.equal(collectorStatus({...health,proxy:{state:'disabled',port:0}},true,false,defaultSettings(),null),'Local viewer');
 assert.equal(collectorStatus(health,true,false,paused,null),'Collection paused');
 assert.equal(collectorStatus(health,true,true,paused,null),'Reconnecting to collector');
 assert.equal(collectorStatus(health,true,false,paused,null),'Collection paused');

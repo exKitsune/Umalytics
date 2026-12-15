@@ -7,7 +7,7 @@ from urllib.error import HTTPError
 from unittest.mock import patch
 ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT/'desktop'),str(ROOT/'scripts/proxy')]
-from observer import RaceObserver
+from observer import RaceObserver,collection_route
 from service import Service,LocalServer,make_handler
 import service as service_module
 from storage import atomic_json
@@ -22,9 +22,32 @@ def until(predicate,message,seconds=15):
 def port():
  with socket.socket() as s:s.bind(('127.0.0.1',0));return s.getsockname()[1]
 
+# Limit normal decoding to supported routes. Debug capture is a separate explicit mode.
+for suffix in ('load/index','trained_chara/load','single_mode_free/check_event','idle_single_mode/end',
+               'room_match/get_saved_race_result_list','challenge_match/race_start','new_event/race_replay'):
+ assert collection_route('/\x75mamusume/'+suffix+'?fixture=1')
+for suffix in ('payment/index','circle_chat/index','user/settings','champions/get_race_history_info'):
+ assert not collection_route('/\x75mamusume/'+suffix+'?fixture=race')
+with tempfile.TemporaryDirectory(prefix='shop-capture-') as name:
+ root=Path(name)
+ o=RaceObserver();o.output_path=str(root/'races');o.settings_path=str(root/'settings.json')
+ route='/\x75mamusume/single_mode_venus/check_event'
+ payload=json.dumps(dict(data=dict(chara_info=dict(turn=78,single_mode_chara_id=3,start_time=1,card_id=100101,
+                    viewer_id='private',skill_array=[dict(skill_id=99,level=1,unneeded='private')]),private='private'))).encode()
+ for mode in ('full','off'):
+  atomic_json(root/'settings.json',dict(collectionEnabled=True,responseArchive=mode))
+  o._export(payload,'',None,route=route)
+  assert 'private' not in (root/'cache/final-shop.json').read_text()
+  assert not (root/'cache/api-trace.jsonl').exists() and not (root/'cache/responses').exists()
+ atomic_json(root/'settings.json',dict(collectionEnabled=False))
+ before=(root/'cache/final-shop.json').read_bytes()
+ o._export(payload.replace(b'100101',b'100102'),'',None,route=route)
+ assert (root/'cache/final-shop.json').read_bytes()==before
+ o.done()
+
 # Exercise accepted response -> real extraction -> atomic race files -> graceful drain.
 with tempfile.TemporaryDirectory(prefix='capture-drain-') as name:
- o=RaceObserver();o.output_path=name;o._trace=lambda *args,**kwargs:None
+ o=RaceObserver();o.output_path=name
  started,release=threading.Event(),threading.Event();original=o._export
  def delayed(*args,**kwargs):started.set();assert release.wait(5);return original(*args,**kwargs)
  o._export=delayed

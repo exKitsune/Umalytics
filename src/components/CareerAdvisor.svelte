@@ -1,7 +1,7 @@
 <script lang="ts">
   import {onMount,tick} from 'svelte';
   import {api} from '../api';
-  import {needsOpponentUpdate,opponentProvider,type OpponentCache} from '../data/advisor-download';
+  import {canUseSavedTeams,needsOpponentUpdate,opponentProvider,type OpponentCache} from '../data/advisor-download';
   import {getSkillReference,skillName,skillSummary,type ReferenceData} from '../data/reference';
   import {skillIconKey} from '../data/game-icons';
   import AdvisorCustom from './AdvisorCustom.svelte';
@@ -11,6 +11,7 @@
   import Portrait from './SimulatorPortrait.svelte';
   import AdvisorOpponents, {type FieldReport,type OpponentSample} from './AdvisorOpponents.svelte';
   import GameIcon from './GameIcon.svelte';
+  import SimSymbol from './SimSymbol.svelte';
   import AdvisorChanges from './AdvisorChanges.svelte';
   import AdvisorImpact from './AdvisorImpact.svelte';
   import {buildAverages,impactLabel,impactQuestions,uncertain,type Estimate,type SearchScore as Score} from '../data/advisor-impact';
@@ -19,15 +20,15 @@
   export let token:string;
   export let revision:string;
   export let captureEnabled=true;
-  export let autoOpen=true;
-  export let openStorage:()=>void;
+  export let openCollection:()=>void;
   let mounted=false,loadedRevision='';
   type Edits={stats?:Record<string,number>;budget?:number;fast?:boolean;fans?:number;strategy?:number;aptitudes?:Record<string,string>};
   type Uma={fans:number;aptitudes?:Record<string,string>;cardId:number;charaId:number;stats:Record<string,number>;skills:{id:number}[]};
   type Choice={extra?:boolean;coverage?:number;fixed?:boolean;award?:number;display:number;native:boolean;id:number;group:number;base:number;price:number;hint:number;gold:boolean;evo:number|null;recorded:boolean;conflict:string|null};
-  type Shop={initialGold?:number[];sandbox?:boolean;modified?:boolean;owned:number[];evolving?:boolean;options:Evolution[];pending?:boolean;progress:{id:number;gold:number;met:boolean|null}[];key:string;at:string;budget:number;fast:boolean;choices:Choice[];focal:{uma:Uma;distance:string;surface:string;strategy:number}};
+  type Shop={initialGold?:number[];sandbox?:boolean;modified?:boolean;owned:number[];evolving?:boolean;options:Evolution[];pending?:boolean;progress:{id:number;gold:number;met:boolean|null}[];key:string;at:string;budget:number;fast:boolean;choices:Choice[];focal:{uma:Uma;distance:string;surface:string;strategy:number;strategyAptitude:string}};
   import AdvisorDownload, {type Transfer} from './AdvisorDownload.svelte';
   import AdvisorAces,{type Ace} from './AdvisorAces.svelte';
+  import AdvisorRole,{roleOrder,roleColors} from './AdvisorRole.svelte';
   type Field=OpponentCache&{skillIds:number[];hasRecords:boolean;roles?:boolean;teamStyles:number[][];source:string;count:number;available:number;sample:number;snapshot:string;styles:Record<number,number>;observed:Record<number,number>;digest:string;rejected:Record<string,number>;missing:Record<number,number>};
   type Matchup={styles:number[];team:number;solo:number;points:number;n:number};
   type Bounds=[number,number];
@@ -35,7 +36,7 @@
   import {balancedAce, type ComparisonStats, type WinChanges} from '../data/advisor-changes';
   type Gap={changes?:WinChanges;gained?:number;lost?:number;leader:string;delta:number;margin:number;bounds?:Bounds};
   type Row={against?:Record<string,ComparisonStats>;traffic?:TrafficSwap;fastDecile?:number;normalTime?:number;normalEmpty?:number;triggerTime?:Record<number,number>;gap?:Gap;personal?:{gained:number;lost:number;interval:Bounds};finishTime?:number;fullSpurt?:number;lineup:number[];matchups:Matchup[];breakdown?:Record<string,number>;expectedActivations?:number;maximum?:number;rates?:Record<number,number>;value:number;se:number;delta:number;samples:number;evolved:number[];panels:{delta:number;interval:[number,number]|null}[];label:string;team:number;solo:number;cost:number;ids:number[];interval:[number,number]|null;gained:number;lost:number;mean:number;activations:Record<number,number>|null;empty:number|null};
-  type State={event:string;evolutionUsage:Record<number,{total:number;gold:number;evolved:number}>;events:{cached:boolean;key:string;name:string;courseId:number}[];compatible:{total:number;new:number;changed:number;unsupported:number[];bundled:boolean};shop:Shop|null;roster:Ace[];guests:Ace[];trials:Record<string,number[]>;pool:Field|null;engine:string;status:Job};
+  type State={event:string;evolutionUsage:Record<number,{total:number;gold:number;evolved:number}>;events:{cached:boolean;key:string;name:string;courseId:number}[];compatible:{total:number;new:number;changed:number;unsupported:number[];bundled:boolean};shop:Shop|null;roster:Ace[];rosterAt?:string|null;guests:Ace[];trials:Record<string,number[]>;pool:Field|null;engine:string;status:Job};
   import presets from '../sandbox/event-presets.json';
   type Course={courseId:number;weather:number;ground:number;season:number;time:number;grade:number};
   type Evolution={id:number;gold:number;active:boolean;owned:boolean;met:boolean|null;requirements:{description:string;total_count:number;current_count:number}[][]};
@@ -87,7 +88,8 @@
     },120);
   }
   function legalCount(count:string){return BigInt(count).toLocaleString()}
-  let event='cm23',kind='cm',goal='team',preset='cm-2026-12-05',mood=5;
+  const defaultGoal='solo';
+  let event='cm23',kind='cm',goal=defaultGoal,preset='cm-2026-12-05',mood=5;
   let stress=0;
   $: timeTrial=goal==='time';
   const drainHint='One hit at halfway. White debuffs typically drain 1% of max HP and gold debuffs 3%. Some skills differ.';
@@ -308,7 +310,8 @@
     try{
       const last=await api<Partial<Options>>('advisor/resume',{sourceMode:initialMode},token);
       if(last.course&&last.event&&last.goal&&reference.courses[last.course.courseId]){
-        course=last.course;event=last.event;goal=last.goal;role=last.role??'ace';stress=last.stress??0;
+        // select() restores Team wins only for a matching saved or running comparison.
+        course=last.course;event=last.event;goal=last.goal==='team'?defaultGoal:last.goal;role=last.role??'ace';stress=last.stress??0;
         const found=presets.events.find(p=>p.courseId===course.courseId&&p.kind===(goal==='loh'?'loh':'cm')&&
           (p.season==null||p.season===course.season)&&(p.weather==null||p.weather===course.weather)&&(p.ground==null||p.ground===course.ground));
         kind=goal==='trials'?'trials':goal==='loh'?'loh':found?'cm':'custom';
@@ -327,19 +330,34 @@
       sourceMode='custom';
       startCustom();
     }else{
-      if(revision&&goal==='time'&&revision!==advisorSession.revision)goal='team';
+      if(revision&&goal==='time'&&revision!==advisorSession.revision)goal=defaultGoal;
       advisorSession.revision=revision;
       await load();
     }
   }
   let transfer:Transfer|undefined;
-  let refreshFailed=false;
+  let refreshFailed=false,preferSaved=false,updateMessage='';
+  async function refreshRoster(){
+    const initial=state;
+    if(!initial?.shop)return;
+    const result=await api<{roster?:Ace[];rosterAt?:string|null}>('advisor/roster',{
+      shop:initial.shop.key,course,after:initial.rosterAt
+    },token);
+    if(!alive||state!==initial||!result.roster)return;
+    state={...initial,roster:result.roster,rosterAt:result.rosterAt};
+    if(shop)allies=fillAces(shop,allies);
+  }
   let pollTimer:number;
   function stopTransfer(){
     if(!transfer||transfer.stopping)return;
     transfer.stopping=true;
     window.clearTimeout(pollTimer);
     void downloadProgress(transfer.id,true);
+  }
+  function useSavedDuringDownload(){
+    if(!canSkip||!transfer?.search||transfer.stopping)return;
+    transfer.useSaved=true;
+    stopTransfer();
   }
   async function downloadProgress(id:string,stop=false){
     try{
@@ -357,7 +375,9 @@
   }
   async function load(refresh=false,document?:unknown,changed=false,search=false){
     const seq=++requestId;
-    refreshFailed=false;
+    const previousPool=state?.pool;
+    refreshFailed=false;updateMessage='';
+    if(changed||refresh||document)preferSaved=false;
     if(refresh){
       transfer={id:crypto.randomUUID(),started:performance.now(),search,stopping:false};
       const id=transfer.id;
@@ -367,11 +387,12 @@
     let received=false;
     try{
       const result=await api<State>(document?'advisor/import':refresh?'advisor/refresh':'advisor/load',{
-        sourceMode,sandbox:sourceMode==='custom'?customRunnerData:undefined,course,event,document,kind,goal,auto,id:transfer?.id,number:presets.events.find(e=>e.id===preset)?.number,
+        sourceMode,sandbox:sourceMode==='custom'?customRunnerData:undefined,course,event,document,kind,goal,auto,manual:refresh&&!search,id:transfer?.id,number:presets.events.find(e=>e.id===preset)?.number,
         allies,category:kind==='trials'?category:null
       },token);
       if(!alive||seq!==requestId)return;
       received=true;state=result;event=result.event;job=state.status;now=Date.now();
+      if(refresh&&!search&&result.pool)updateMessage=result.pool.source===previousPool?.source&&result.pool.digest===previousPool?.digest?'Up to date':'Teams updated';
       finished=job.phase==='complete'?job:undefined;
       const target=state.shop;
       if(!target){shop=undefined;editing=false;ids=[];locked=[];excluded=[];edits={};}
@@ -391,6 +412,9 @@
         shop=adjusted;
       }
       watch();
+      if(transfer?.useSaved&&received){
+        error='Teams updated before the download stopped. Review your lineup before racing.';
+      }
       return !transfer?.stopping&&!error;
     }catch(e){
       if(!alive||seq!==requestId)return;
@@ -400,6 +424,10 @@
           kind==='custom'?'Choose a saved source or import teams under Filters.':
           kind==='trials'?'You can practice with Career NPCs.':'Retry or import matching teams under Filters.')
         :String(e);
+      if(transfer?.useSaved&&!received&&state?.pool===previousPool&&canUseSavedTeams(previousPool,event)){
+        preferSaved=true;
+        return true;
+      }
       if(changed)state=undefined;
     }finally{
       if(seq===requestId){window.clearTimeout(pollTimer);transfer=undefined;busy=''}
@@ -410,7 +438,9 @@
     const runner=shop.key;
     const before=revision;
     const requestedEvent=event;
-    if(!timeTrial&&!useSaved&&needsOpponentUpdate(field,Date.now())){
+    const saved=canUseSavedTeams(field,requestedEvent)&&state.event===requestedEvent;
+    const skipUpdate=useSaved&&support||saved&&(useSaved||preferSaved);
+    if(!timeTrial&&!skipUpdate&&needsOpponentUpdate(field,Date.now())){
       const chosen=allies.slice();
       const loaded=await load(true,undefined,false,true);
       // Wait for the refreshed guest slots, filters and request digest before
@@ -434,7 +464,8 @@
   }
   function changeMode(next:string){
     if(next===kind)return;
-    filtersOpen=false;auto=true;kind=next;mood=5;goal=next==='loh'||next==='trials'?next:'team';randomMood=next==='loh'||next==='trials';
+    preferSaved=false;
+    filtersOpen=false;auto=true;kind=next;mood=5;goal=next==='loh'||next==='trials'?next:defaultGoal;randomMood=next==='loh'||next==='trials';
     if(next==='loh'||next==='cm')applyPreset(presets.events.find(p=>p.kind===next&&p.number===(next==='cm'?23:1))?.id??'');
     else{
       preset='';
@@ -575,14 +606,16 @@
   $: if(mounted&&revision!==loadedRevision&&!busy&&!running){
     loadedRevision=revision;
     advisorSession.revision=revision;
-    if(revision&&goal==='time')goal='team';
+    if(revision&&goal==='time')goal=defaultGoal;
     if(revision||sourceMode==='career')switchSource('career');
   }
 
   $: disabled=!!busy||running||editing;
   $: field=state?.pool;
   $: checkedAt=field?.checkedAt??field?.retrieved;
-  $: pendingUpdate=!timeTrial&&needsOpponentUpdate(field,now);
+  $: dueUpdate=!timeTrial&&needsOpponentUpdate(field,now);
+  $: canSkip=dueUpdate&&state?.event===event&&canUseSavedTeams(field,event);
+  $: pendingUpdate=dueUpdate&&!(canSkip&&preferSaved);
   $: eventPreset=presets.events.find(e=>e.id===preset);
   $: substitute=eventPreset?event.split('-')[0]!==eventPreset.kind+eventPreset.number:
     kind==='custom'&&!!source&&source.courseId!==course.courseId;
@@ -606,7 +639,7 @@
   $: raceCount=state?.trials[category]?.length??0;
   $: guestTeams=new Set(mates.map(v=>v?.team).filter((v):v is number=>v!=null));
   $: support=trialMode&&!field;
-  $: summary=trialMode?category+' · '+raceCount+' layouts':track?.name??'';
+  $: circuit=({2:'Inner',3:'Outer',4:'Outer to inner'} as Record<number,string>)[track?.course];
   $: params=finished?.params;
   $: current=params&&params.snapshot===(field?.snapshot??null)&&params.source===(field?.source??null)
       &&(params.category??null)===(trialMode?category:null)
@@ -724,6 +757,14 @@
   $: estimatedTime=space?.rate&&!invalidBudget?duration(planned/space.rate):undefined;
   $: canSweep=!!field&&teamCount>=32;
   $: sweepSize=Math.ceil(teamCount/(points?1:2));
+  $: comparisonRaces=(n||sweepSize).toLocaleString();
+  $: comparisonHint=trialStress
+    ? `Each build runs ${comparisonRaces} races with HP drain and ${comparisonRaces} without it, using the same seeds.`
+    : `Each skill build runs ${comparisonRaces} races. `+
+      (timeTrial?'All builds use the same seeds.':
+        !field?'All builds face the same practice opponents.':
+        n===0?'All covers every eligible team.'+(!points&&teamCount%2?' One team repeats to fill the last race.':''):
+        'All builds face the same opponents in each race. Larger samples take longer.');
   $: ready=timeTrial||trialMode||!!field;
   $: learnedCount=shop?.owned.length===1?'1 learned skill':`${shop?.owned.length??0} learned skills`;
   $: asBuilt=!!shop?.sandbox&&!toScore&&!ids.length;
@@ -735,6 +776,20 @@
     if(['expected','efficient'].includes(sort))sort='impact';
   }
 </script>
+
+{#snippet conditionIcon(key:string,value:number)}
+  {#if key==='season'&&value===5}
+    <SimSymbol name="blossom" size={18}/>
+  {:else if key==='season'||key==='weather'}
+    <GameIcon name={key+'-'+value} size={20}/>
+  {:else if key==='time'&&value>=2&&value<=4}
+    <img class="time-icon" src={'./icons/time-'+value+'.png'} alt="" width="19" height="19"/>
+  {:else if key==='ground'}
+    <SimSymbol name={track?.surface===2?'dirt':'ground'} size={18}/>
+  {:else}
+    <SimSymbol name="dawn" size={18}/>
+  {/if}
+{/snippet}
 
 {#snippet formControl(evo:Evolution)}
   <div class="form-control" role="group" aria-label={skillName(reference,evo.gold)+' evolution'}>
@@ -831,8 +886,8 @@
       </button>
     </div>
     {#if sourceMode==='career'}
-      <span class:good={shop?.pending}>{busy||(!captureEnabled?'Capture off':shop?.pending?'Final selection':autoOpen?'Auto-open on':'Auto-open off')}</span>
-      <button class="settings-link" disabled={!!busy} onclick={openStorage}>Capture settings</button>
+      <span class:good={shop?.pending}>{busy||(!captureEnabled?'Capture off':shop?.pending?'Final selection':shop?'Saved career':'Waiting for final selection')}</span>
+      {#if !captureEnabled}<button class="settings-link" disabled={!!busy} onclick={openCollection}>Collection settings</button>{/if}
     {:else if customDraft}<span>Draft · This session</span>{/if}
   </div>
   {#if sourceMode==='custom'&&customDraft}
@@ -846,8 +901,7 @@
       {:else if error}<p role="alert" class="warn">{error}</p>
       {:else if sourceMode==='career'}
         <h2>{captureEnabled?'No final selection captured':'Career capture is off'}</h2>
-        <p>{!captureEnabled?'Enable collection and Final skill selection in Settings.':
-          !autoOpen?'Open Advisor at the end of a career and reload the capture.':
+        <p>{!captureEnabled?'Enable collection in Settings.':
           'Reach skill selection after the last race in game. Your runner and skill shop will appear here.'}</p>
       {/if}
       {#if !busy}<div class="controls">
@@ -862,9 +916,11 @@
     <div class="stack primary-flow">
       <section class="hero">
         {#if state&&shop&&uma}
-          <div class="profile"><Portrait {uma} size={54}/>
-            <div><small>{reference.metadata.outfits[uma.cardId]??'Grandmasters'}</small>
-              <h2>{name(uma)}</h2><small>{styles[shop.focal.strategy]} · {timeTrial?'Time trial':role==='ace'?'Ace':'Debuffer'} · {distanceBand(track?.distance)} {shop.focal.distance} · {surfaceLabel(track?.surface)} {shop.focal.surface}</small></div></div>
+          <div class="profile"><Portrait {uma} size={66}/>
+            <div><h2>{name(uma)}</h2><small>{reference.metadata.outfits[uma.cardId]??'Grandmasters'}</small>
+              <div class="profile-grades"><span>{styles[shop.focal.strategy]} <GameIcon name={'rank-'+shop.focal.strategyAptitude} label={shop.focal.strategyAptitude} size={16}/></span>
+                <span>{distanceBand(track?.distance)} <GameIcon name={'rank-'+shop.focal.distance} label={shop.focal.distance} size={16}/></span>
+                <span>{surfaceLabel(track?.surface)} <GameIcon name={'rank-'+shop.focal.surface} label={shop.focal.surface} size={16}/></span></div></div></div>
         {:else}<h2>Runner</h2>{/if}
         <div class="controls">
           {#if sourceMode==='custom'}
@@ -911,7 +967,7 @@
             </button>
           {/each}</div>
         </div>
-        <div class="controls course">
+        <div class="controls course" class:three={kind==='trials'||kind==='loh'}>
           {#if trialMode}
             <label>Distance<select disabled={disabled} aria-label="Distance" value={category} onchange={e=>chooseCategory(e.currentTarget.value)}>
               {#each Object.keys(groups) as group}<option>{group}</option>{/each}
@@ -923,37 +979,32 @@
               {/each}
             </select></label>
           {:else}
-            <select aria-label="Course" disabled={disabled} value={course.courseId} onchange={e=>{course.courseId=+e.currentTarget.value;void load(false,undefined,true)}}>
+            <label class="event"><span class="parameter"><SimSymbol name="track" size={17}/>Course</span><select aria-label="Course" disabled={disabled} value={course.courseId} onchange={e=>{course.courseId=+e.currentTarget.value;void load(false,undefined,true)}}>
               {#each Object.values(reference.courses).sort((a,b)=>a.trackName.localeCompare(b.trackName)||a.distance-b.distance) as c}
                 <option value={c.id}>{c.name}</option>
               {/each}
-            </select>
+            </select></label>
           {/if}
           <div class="strategy" role="group" aria-label="Strategy">
             <span>Strategy</span>
             <div>{#each ['Front Runner','Pace Chaser','Late Surger','End Closer'] as title,i}
               {@const grade=uma?.aptitudes?.[['front','pace','late','end'][i]]}
-              <button {title} aria-label={title} aria-pressed={shop?.focal.strategy===i+1} class:chosen={shop?.focal.strategy===i+1}
-                disabled={disabled||!uma?.aptitudes||shop?.evolving} onclick={()=>chooseStrategy(i+1)}>
-                {styles[i+1]}{#if grade}<GameIcon name={'rank-'+grade} size={16}/>{/if}
-              </button>
+              <AdvisorRole code={i+1} trialIcon {title} ariaLabel={title} pressed={shop?.focal.strategy===i+1}
+                disabled={!!(disabled||!uma?.aptitudes||shop?.evolving)} pick={()=>chooseStrategy(i+1)} {grade}/>
             {/each}</div>
           </div>
           {#if !timeTrial}
           <div class="strategy" role="group" aria-label="Role">
             <span>Role</span>
             <div>
-              <button disabled={disabled} aria-pressed={role==='ace'} class:chosen={role==='ace'}
-                title="Explore builds from runners using this strategy" onclick={()=>role='ace'}>Ace</button>
-              <button disabled={disabled} aria-pressed={role==='debuffer'} class:chosen={role==='debuffer'}
-                title="Explore rival-targeting skills and debuffer builds. Team wins rewards helping either teammate."
-                onclick={()=>role='debuffer'}>Debuffer</button>
+              <AdvisorRole code={7} {disabled} pressed={role==='ace'} title="Explore builds from runners using this strategy" pick={()=>role='ace'}/>
+              <AdvisorRole code={6} {disabled} pressed={role==='debuffer'} title="Explore rival-targeting skills and debuffer builds. Team wins rewards helping either teammate." pick={()=>role='debuffer'}/>
             </div>
           </div>
           {/if}
           {#if kind==='cm'||kind==='custom'}
             <label>Objective<select aria-label="Objective" disabled={disabled} value={goal} onchange={e=>objectiveMode(e.currentTarget.value)}>
-              <option value="team">Team wins</option><option value="solo">Runner wins</option>
+              <option value="solo">Runner wins</option><option value="team">Team wins</option>
               {#if timeTrial||!shop?.evolving}<option value="time">Solo time trial</option>{/if}
             </select></label>
             {#if timeTrial}
@@ -968,25 +1019,58 @@
               </label>
             {/if}
           {/if}
-          {#if kind==='custom'}
+        </div>
+        {#if kind==='custom'}
+          <div class="conditions">
             {#each conditions as item}
-              <select aria-label={item[1]} value={course[item[0]]} disabled={disabled} onchange={e=>{course[item[0]]=+e.currentTarget.value;void load(false,undefined,true)}}>
+              <label><span class="parameter">{@render conditionIcon(item[0],course[item[0]])}{item[1]}</span><select aria-label={item[1]} value={course[item[0]]} disabled={disabled} onchange={e=>{course[item[0]]=+e.currentTarget.value;void load(false,undefined,true)}}>
                 {#each item[2] as text,i}{#if i}<option value={i}>{text}</option>{/if}{/each}
-              </select>
+              </select></label>
             {/each}
-            <select aria-label="Grade" disabled={disabled} value={course.grade} onchange={e=>{course.grade=+e.currentTarget.value;void load(false,undefined,true)}}>
+            <label><span class="parameter"><SimSymbol name="trophy" size={17}/>Grade</span><select aria-label="Grade" disabled={disabled} value={course.grade} onchange={e=>{course.grade=+e.currentTarget.value;void load(false,undefined,true)}}>
               {#each [100,200,300,400,700,800,900] as g,i}<option value={g}>{['G1','G2','G3','Open','Pre-Open','Maiden','Debut'][i]}</option>{/each}
-            </select>
-            <label>Mood<select aria-label="Mood" title={timeTrial?'Same mood for every build':'Applies to every runner. Random draws a mood per runner and shares it across builds.'} disabled={disabled} value={randomMood?0:mood} onchange={e=>{const v=+e.currentTarget.value;randomMood=!v;mood=v||5}}>
+            </select></label>
+            <label><span class="parameter"><SimSymbol name={randomMood?'shuffle':'heart'} size={17}/>Mood</span><select aria-label="Mood" title={timeTrial?'Same mood for every build':'Applies to every runner. Random draws a mood per runner and shares it across builds.'} disabled={disabled} value={randomMood?0:mood} onchange={e=>{const v=+e.currentTarget.value;randomMood=!v;mood=v||5}}>
               {#each ['Random mood','Awful','Bad','Normal','Good','Great'] as text,i}{#if i||!timeTrial}<option value={i}>{text}</option>{/if}{/each}
             </select></label>
-          {/if}
-        </div>
-        {#if track}
-          <small class="context">{summary} · {trialMode?'Skill, start and positioning points':kind==='loh'?'Variable weather and going · Team placement points':conditions.map(item=>item[2][course[item[0]]]).join(' · ')}
-            {#if kind!=='custom'} · {randomMood?'Random mood':'Great mood'}{/if}
-            {eventPreset?.predicted?' · * Projected':''}
-          </small>
+          </div>
+        {:else if track}
+          <div class="context">
+            {#if trialMode}
+              <span class="parameter venue"><SimSymbol name="track" size={18}/>{category} · {raceCount} layouts</span>
+              <span class="parameter"><SimSymbol name="trophy" size={17}/>Skill, start and positioning points</span>
+            {:else}
+              <div class="course-facts">
+                <span class="parameter venue"><SimSymbol name="track" size={19}/>{track.trackName}</span>
+                <span class="parameter"><SimSymbol name="race" size={17}/>{track.distance} m</span>
+                <span class="parameter surface" class:dirt={track.surface===2}>
+                  <SimSymbol name={track.surface===2?'dirt':'ground'} size={18}/>{surfaceLabel(track.surface)}
+                </span>
+                <span class="parameter">
+                  <SimSymbol name={track.turn===1?'right':track.turn===2?'left':'straight'} size={17}/>
+                  {track.turn===1?'Right':track.turn===2?'Left':'Straight'}{circuit?' · '+circuit:''}
+                </span>
+              </div>
+            {/if}
+            <div class="course-facts">
+              {#if kind==='loh'}
+                <span class="parameter"><SimSymbol name="shuffle" size={17}/>Variable weather and going</span>
+                <span class="parameter"><SimSymbol name="trophy" size={17}/>Team placement points</span>
+              {:else if !trialMode}
+                {#each conditions as item}
+                  <span class="parameter" title={item[1]}>
+                    {@render conditionIcon(item[0],course[item[0]])}{item[2][course[item[0]]]}
+                  </span>
+                {/each}
+              {/if}
+              {#if randomMood}
+                <span class="parameter"><SimSymbol name="shuffle" size={17}/>Random mood</span>
+              {:else}
+                <span class="parameter" title="Mood"><GameIcon name={'mood-'+mood} label={['','Awful','Bad','Normal','Good','Great'][mood]+' mood'} size={19}/></span>
+              {/if}
+              {#if eventPreset?.predicted}<span class="projected" title="The event schedule is projected">* Projected</span>{/if}
+            </div>
+          </div>
         {/if}
         {#if timeTrial}
           <div class="solo-context">
@@ -999,7 +1083,7 @@
             {#if busy==='Updating opponents…'||!state}
               <small role="status">{busy}</small>
             {:else}
-              <span title={source?.name}>
+              <span class="dataset-name" title={source?.name}>
                 {#if field?.local}Imported · {/if}
                 {sourceName}{substitute?' stand-ins':''}
               </span>
@@ -1008,9 +1092,14 @@
                   {teamCount.toLocaleString()} {filtered?'of '+field.count.toLocaleString()+' ':''}teams{field.sample<field.available?' · Sample':''}
                 </small>
               {/if}
-              {#if pendingUpdate&&!transfer}
-                <small>{field?'Updates on Optimize':'Downloads on Optimize'}</small>
-              {/if}
+              {#if canSkip&&field&&!transfer}
+                <select class="refresh-choice" aria-label="Opponent update" title={field.retrieved?'Downloaded '+when(field.retrieved):undefined} bind:value={preferSaved} disabled={disabled}>
+                  <option value={false}>Update on Optimize</option>
+                  <option value={true}>Use saved teams</option>
+                </select>
+              {:else if updateMessage}<small role="status">{updateMessage}</small>
+              {:else if pendingUpdate&&!transfer}<small>Downloads on Optimize</small>
+              {:else if checkedAt&&!field?.local}<small>Checked {when(checkedAt)}</small>{/if}
             {/if}
           </div>
           <div class="controls">
@@ -1042,13 +1131,13 @@
             <label>Each team must include
               <select disabled={disabled||!field} bind:value={style}>
                 <option value={0}>Any strategy</option>
-                {#each styles.slice(1) as text,i}<option value={i+1}>{text} ({teamsByStrategy[i+1].toLocaleString()})</option>{/each}
+                {#each roleOrder as id}<option value={id}>{styles[id]} ({teamsByStrategy[id].toLocaleString()})</option>{/each}
               </select>
             </label>
             {#if filtered}<button disabled={disabled} onclick={()=>{fieldMode='mixed';style=0}}>Clear filters</button>{/if}
-            {#if state&&(pendingUpdate||field?.local)}
-              <button disabled={disabled} onclick={()=>load(true)} title={field?.local?'Replace imported teams with the public snapshot':'Get teams before choosing guest aces or comparing builds'}>
-                {field?.local?'Use '+opponentProvider:field?'Update teams':'Download now'}
+            {#if state}
+              <button disabled={disabled} onclick={()=>load(true)} title={field?.local?'Replace imported teams with the public snapshot':'Check for a newer snapshot, including after an event ends'}>
+                {field?.local?'Use '+opponentProvider:field?'Check for updates':'Download now'}
               </button>
             {/if}
             <input type="file" accept=".json" bind:this={fileInput} hidden onchange={()=>importPages(fileInput.files?.[0])}/>
@@ -1063,11 +1152,12 @@
       </section>
       {#if error||job.phase==='error'}<p class="warn" role="alert">{error||job.message}</p>{/if}
       {#if transfer}
-        <AdvisorDownload {transfer} source={sourceName} cancel={stopTransfer}/>
+        <AdvisorDownload {transfer} source={sourceName} cancel={stopTransfer}
+          skip={transfer.search&&canSkip&&teamCount>=32?useSavedDuringDownload:undefined}/>
       {/if}
       {#if state&&shop&&uma}
         {#if !shop.evolving&&!timeTrial}
-          <AdvisorAces {reference} roster={state.roster} bind:guests={state.guests} {token} digest={field?.digest??''} skillIds={field?.skillIds??[]} hasRecords={field?.hasRecords??false} bind:allies {onPick} rotating={!trialMode} runner={uma.charaId}
+          <AdvisorAces {reference} roster={state.roster} rosterAt={state.rosterAt} {refreshRoster} bind:guests={state.guests} {token} digest={field?.digest??''} skillIds={field?.skillIds??[]} hasRecords={field?.hasRecords??false} bind:allies {onPick} rotating={!trialMode} runner={uma.charaId}
             {disabled} dataset={sourceName} local={field?.local??false} distance={distanceBand(track?.distance)} surface={surfaceLabel(track?.surface)}/>
         {/if}
         {#if shop.evolving}
@@ -1399,7 +1489,12 @@
             {#if ranked.every(r=>r.solo===0)&&ranked.some(r=>r.team>0)&&goal==='team'}<small>All team wins came from teammates.</small>{/if}
             {#if space&&!report&&!asBuilt}<small>{legalCount(space.legal)} possible builds</small>{/if}
           {:else if job.phase==='cancelled'}<p>Search stopped.</p>
-          {:else if !asBuilt}<p>{#if space}{legalCount(space.legal)} possible builds · {/if}{toScore} eligible skills{#if field} · {teamCount.toLocaleString()} opponent teams{/if}{locked.length?' · '+locked.length+' locked':''}{excluded.length?' · '+excluded.length+' excluded':''}</p>
+          {:else if !asBuilt}<div class="scope">
+            <span><b>{toScore}</b> eligible skills</span>
+            {#if space}<span><b>{legalCount(space.legal)}</b> possible builds</span>{/if}
+            {#if locked.length}<span><b>{locked.length}</b> locked</span>{/if}
+            {#if excluded.length}<span><b>{excluded.length}</b> excluded</span>{/if}
+          </div>
           {/if}
           {#if running&&(timeTrial||job.params?.optimize||!rows)?!early:!rows||!selectedResult}
             <div class="build-tabs empty-build">{@render myBuildTab(true)}</div>
@@ -1460,11 +1555,14 @@
               <button class="run" disabled={disabled||!ready||(!timeTrial&&!support&&teamCount<32)||(!n&&!canSweep)||!ids.length&&!shop.sandbox&&!!(shop.pending||shop.modified)} onclick={()=>action('run')}>
                 {running&&!job.params?.optimize?'Comparing…':'Compare My Build'}
               </button>
-              <select class="compare-size" aria-label="Comparison size" disabled={disabled} bind:value={n}
-                title={timeTrial?'Each build runs on the same seeds.':'All covers each eligible team once, with one repeat for odd CM fields. Larger counts reshuffle teams with fresh seeds.'}>
-                {#each comparisonSizes as count}<option value={count} >{count.toLocaleString()} / {trialStress?'condition':'build'}</option>{/each}
-                {#if canSweep}<option value={0}>All · {sweepSize.toLocaleString()} / build</option>{/if}
-              </select>
+              <div class="comparison-count">
+                <select class="compare-size" aria-label="Comparison size" aria-describedby="comparison-hint" disabled={disabled} bind:value={n}>
+                  {#each comparisonSizes as count}<option value={count}>{count.toLocaleString()} / {trialStress?'condition':'build'}</option>{/each}
+                  {#if canSweep}<option value={0}>All · {sweepSize.toLocaleString()} / build</option>{/if}
+                </select>
+                <span class="hp-info" aria-hidden="true">?</span>
+                <span role="tooltip" id="comparison-hint">{comparisonHint}</span>
+              </div>
             </div>
             {/if}
             <details class="owned" open={asBuilt}><summary>Already learned · {shop.owned.length}</summary>
@@ -1534,11 +1632,11 @@
         <section class="sheet">
           <div class="line"><h3>Runner stats</h3><small>{uma.fans?.toLocaleString() ?? '—'} fans</small></div>
       <div class="stats">{#each statNames as stat,i}<div><GameIcon name={`stat-${stat}`} size={22}/><strong>{uma.stats[stat]}</strong><div class="bar"><i style:width={Math.min(100,uma.stats[stat]/16)+'%'} style:background={colors[i]}></i></div><small>{stat==='wisdom'?'Wit':stat}</small></div>{/each}</div>
-      <div class="budget">{#if shop.evolving}<small>Evolution selection</small><strong>0 SP</strong>{:else}<small>{shop.sandbox?'Custom':shop.modified?'Edited runner':shop.pending?'Live career':'Last career'} · SP left</small><div><strong>{remaining}</strong> / {shop.budget}</div><small>{saving?saving+' saved · ':''}{shop.fast?'Fast Learner':'No Fast Learner'}</small>{/if}</div>
+      <div class="budget">{#if shop.evolving}<small>Evolution selection</small><strong>0 SP</strong>{:else}<small>Available SP</small><div><strong>{remaining.toLocaleString()}</strong>{#if remaining!==shop.budget} / {shop.budget.toLocaleString()}{/if}</div><small>{saving?saving+' saved · ':''}{shop.fast?'Fast Learner':'No Fast Learner'}</small>{/if}</div>
         </section>
         {#if sample}
           <section class="rival-report" aria-label="Opponent insights">
-            <AdvisorOpponents {reference} {styles} {colors} {role} {goal} {sample} samples={opponentSamples}
+            <AdvisorOpponents {reference} {styles} colors={roleColors} {role} {goal} {sample} samples={opponentSamples}
               onSelect={(id)=>reportSource=id}/>
           </section>
         {/if}
@@ -1552,18 +1650,18 @@
           </section>
         {:else if !shop.evolving}
         <section>
-          <h3>Selected opponents</h3>
+          <div class="line"><h3>Opponent teams</h3>{#if field}<small>{sourceName} · {field.snapshot.replace(event+'-','')}</small>{/if}</div>
           {#if field}
-            <div class="pool"><span><strong>{teamCount.toLocaleString()}</strong> / {field.count.toLocaleString()}</span><small>{field.snapshot.replace(event+'-','')}</small></div>
+            <div class="pool"><strong>{teamCount.toLocaleString()}</strong><span>{teamCount===field.count?'eligible':'of '+field.count.toLocaleString()+' selected'}</span></div>
             {#if field.count<.95*field.sample||Object.entries(field.observed).some(([i,total])=>total>=30&&(field?.styles[+i]??0)<.9*total)}
               <small class="warn">Some opponent teams could not be loaded.</small>
             {/if}
             {#if !field.roles}<small class="warn">Refresh teams to load debuffer roles.</small>{/if}
-            <div class="ribbon">{#each colors as color,i}<i style:background={color} style:width={percent(distribution[i+1],3*teamCount||1)}></i>{/each}</div>
-            {#each colors as color,i}<div class="line style"><span><i style:background={color}></i>{styles[i+1]}</span><small>{distribution[i+1].toLocaleString()} runners</small><b>{percent(distribution[i+1],teamCount*3||1)}</b></div>{/each}
-            {#each Object.entries(field.rejected) as [reason,count]}<small>{count} {reason} trios</small>{/each}
+            <div class="ribbon">{#each roleOrder as id}<i style:background={roleColors[id-1]} style:width={percent(distribution[id],3*teamCount||1)}></i>{/each}</div>
+            {#each roleOrder as id}<div class="line style"><span><i style:background={roleColors[id-1]}></i>{styles[id]}</span><small title="Runners">{distribution[id].toLocaleString()}</small><b>{percent(distribution[id],teamCount*3||1)}</b></div>{/each}
+            {#each Object.entries(field.rejected) as [reason,count]}<small>{count.toLocaleString()} {reason} teams skipped</small>{/each}
             {#each Object.entries(field.missing) as [key,count]}<small>{skillName(reference,Number(key))} · {count} trios</small>{/each}
-            <small>{field.local?'Imported':field.sample===field.available?'Full snapshot':'Sample'} · {field.sample===field.available?'':field.sample.toLocaleString()+' of '}{field.available.toLocaleString()} teams</small>
+            {#if field.local||field.sample!==field.available}<small>{field.local?'Imported':'Sample'} · {field.sample.toLocaleString()} of {field.available.toLocaleString()} teams</small>{/if}
           {:else}<p>{support?'Career NPCs are available for offline practice.':opponentProvider+' supplies the teams. Your builds stay on this device.'}</p>{/if}
         </section>
         {/if}
@@ -1681,7 +1779,25 @@
   .sheet{background:linear-gradient(150deg,var(--panel),var(--accent-soft))}
   .hero>.controls{gap:6px}
   .hero>.controls button{font-size:var(--font-12)}
-  .setup .context{border-top:1px solid var(--border);padding-top:10px;margin-top:12px}
+  .profile{gap:14px}.profile small{font-size:var(--font-12);margin:2px 0 5px}
+  .profile-grades,.profile-grades span,.scope{display:flex;align-items:center;gap:5px 14px;flex-wrap:wrap}
+  .profile-grades span{gap:4px;font-size:var(--font-12);color:var(--subtle)}
+  .scope{font-size:var(--font-12);color:var(--subtle);gap:4px 20px;margin:5px 0 14px}
+  .scope b{color:var(--text)}
+  .context,.course-facts,.parameter{display:flex;align-items:center}
+  .context,.course-facts{flex-wrap:wrap;gap:6px 14px}
+  .setup .context{font-size:var(--font-12);color:var(--subtle);margin-top:14px;gap:8px 20px}
+  .parameter{gap:5px;min-height:20px;white-space:nowrap}
+  .venue{font-weight:650;color:var(--text)}
+  .venue :global(svg){color:var(--accent-text)}
+  .surface :global(svg){color:#75bd74}
+  .surface.dirt :global(svg){color:#cb9658}
+  .time-icon{display:block}
+  .projected{font-size:var(--font-11)}
+  .profile h2{letter-spacing:-.03em}
+  .line.style{display:grid;gap:10px;grid-template-columns:minmax(0,1fr) auto 6ch;padding:3px 0}
+  .style small{font-variant-numeric:tabular-nums;font-size:var(--font-12)}
+  .style span{display:flex;align-items:center}
   .evo-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(265px,100%),1fr));gap:14px}
   .evo-grid:not(:empty){margin-bottom:12px}
   .evo-choice{min-width:0;border-top:1px solid var(--border);margin-top:10px}
@@ -1710,7 +1826,13 @@
   .shoplist>.line h3{min-width:19ch}
   .basket strong{min-width:14ch;text-align:right}
   .basket .options button{min-width:154px}
-  .basket .compare-size{max-width:100%;font-size:var(--font-12);min-height:34px}
+  .comparison-count{display:inline-flex;align-items:center;gap:7px;position:relative;max-width:100%}
+  .basket .compare-size{min-width:0;font-size:var(--font-12);min-height:34px}
+  .comparison-count .hp-info{color:var(--subtle);flex:none}
+  #comparison-hint{display:none;position:absolute;bottom:calc(100% + 7px);right:0;z-index:5;
+    width:min(270px,65vw);background:var(--panel);border:1px solid var(--border);border-radius:9px;
+    padding:10px 12px;box-shadow:0 5px 16px #0003;color:var(--text);font-size:var(--font-12);line-height:1.45;pointer-events:none}
+  .comparison-count:hover #comparison-hint,.comparison-count:focus-within #comparison-hint{display:block}
   .basket .options{gap:6px}
   .chips button{flex:none;white-space:nowrap;min-width:0;max-width:100%;padding:5px 8px;font-size:var(--font-12);border-radius:7px;gap:6px;text-align:left;background:var(--panel)}
   .chips button:disabled{opacity:.85}
@@ -1718,12 +1840,16 @@
   .owned div{display:inline-flex;align-items:center;gap:6px;margin-right:10px}
   .owned{margin-top:10px;color:var(--subtle);font-size:var(--font-12)}
   .owned div{margin-top:9px}.owned summary{font-weight:600}
-  .opponents{margin-top:10px;font-size:var(--font-12);gap:6px 14px}
-  .opponents .controls{gap:7px}
+  .opponents{margin-top:14px;padding-top:13px;border-top:1px solid var(--border);font-size:var(--font-12);gap:8px 14px}
+  .opponent-info{min-width:0}
+  .opponents .dataset-name{background:var(--accent-soft);padding:3px 7px;border-radius:6px}
+  .opponents strong{font-size:var(--font-13)}
+  .opponents .controls{gap:8px}
   .opponent-info span{font-weight:600;color:var(--accent-text)}
   .opponent-info small{font-variant-numeric:tabular-nums;font-size:inherit}
   .opponents button,.dataset button{font-size:var(--font-12);padding:6px 10px}
   .opponents .filters{gap:6px}
+  .opponents .refresh-choice{padding-block:5px;font-size:var(--font-12);max-width:100%;min-width:0}
   .stand-in{margin-top:7px}
   .solo-context{display:flex;align-items:baseline;gap:5px 12px;flex-wrap:wrap;margin-top:12px}
   .solo-context b,.offline{color:var(--accent-text);font-size:var(--font-12)}
@@ -1740,7 +1866,6 @@
   .stress-results>:nth-child(3n+1){text-align:left}
   .dataset .import{margin-left:auto}
   .course label,.dataset label{display:grid;gap:4px}
-  .course label select{min-width:125px;min-height:34px}
   .dataset[hidden]{display:none}
   .math .line{font-size:var(--font-12);margin:7px 0}.math summary{font-size:var(--font-12);color:var(--accent-text)}
   .expectations{display:grid;grid-template-columns:repeat(auto-fit,minmax(84px,1fr));gap:10px;margin:10px 0;padding:6px}
@@ -1801,22 +1926,23 @@
   .evidence{padding:4px 0}
   .options{margin-top:12px}
   .mate{margin-top:12px}.mate div{flex:1;min-width:0}.mate small{margin-top:4px}
-  .pool{margin-top:8px;align-items:baseline;flex-wrap:wrap;gap:2px 6px}.pool small{margin-left:auto;white-space:nowrap}
+  .pool{margin-top:8px;align-items:baseline;flex-wrap:wrap;gap:2px 6px}.pool span{color:var(--subtle);font-size:var(--font-12)}
   .ribbon,.bar{display:flex;overflow:hidden;border-radius:6px;margin:6px 0;height:8px;background:var(--border)}
   .bar i,.ribbon i{border-radius:0;transform:none}.bar{height:4px}.bar i{background:var(--accent)}
-  .style{margin:8px 0;display:grid;grid-template-columns:1fr auto 34px}.style b{text-align:right;color:var(--text)}
+  .style{margin:6px 0}.style b{text-align:right;color:var(--text)}
   .style i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:8px}
   .search{margin:14px 0}.search input{flex:1}
   .choices{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(245px,100%),1fr));gap:6px}
   .gold{color:color-mix(in srgb,#f2aa2c 70%,var(--text))}
   .warn{color:var(--text);padding:8px;border-left:3px solid #ea936e}
   .setup{container:race-setup / inline-size}
-  .modes{gap:6px}
-  .modes button{padding:10px 14px;font-size:var(--font-13);gap:8px;font-weight:650}
-  .modes button.chosen,.strategy button.chosen{background:var(--accent);color:#142009}
+  .modes{width:100%;display:grid;grid-template-columns:1.28fr 1.17fr 1fr 1fr;gap:7px}
+  .modes button{justify-content:center;white-space:nowrap}
+  .modes button{padding:10px 5px;font-size:var(--font-13);gap:8px;font-weight:650}
+  .modes button.chosen{background:var(--accent);color:#142009}
   .strategy{display:grid;gap:4px}
-  .strategy>div{display:flex;flex-wrap:wrap;gap:4px}
-  .strategy button{font-size:var(--font-12);padding:6px 10px;font-weight:650;gap:5px;min-height:34px}
+  .strategy>div{container:roles / inline-size;display:grid;grid-auto-columns:minmax(0,1fr);grid-auto-flow:column;gap:5px}
+  .strategy[aria-label="Role"]>div{grid-template-columns:2fr 1fr}
   .strategy>span,.course label{font-size:var(--font-12);font-weight:600;color:var(--subtle)}
   .course select{font-weight:600}
   .build-tabs button{position:relative;border-radius:9px;background:var(--panel-raised)}
@@ -1833,13 +1959,40 @@
   .shoplist{scroll-margin-top:10px}
   .shoplist .search{background:transparent;padding:0}
   .shoplist .search select[aria-label="Skill filter"]{width:15em}
-  @container race-setup (max-width:710px){
-    .modes{width:100%}
-    .modes button{flex:1 0 auto;padding:9px 7px;font-size:var(--font-12);gap:5px}
+  .course,.conditions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:end;gap:12px 16px;margin-top:16px}
+  .conditions{grid-template-columns:repeat(3,minmax(0,1fr));margin-top:12px}
+  .conditions label{display:grid;gap:4px;color:var(--subtle);font-size:var(--font-12);font-weight:600;min-width:0}
+  .course label,.strategy{min-width:0}
+  .course label select,.conditions label select{width:100%;min-width:0;min-height:36px}
+  @container race-setup (min-width:74em){
+    .course{grid-template-columns:minmax(18em,1.5fr) minmax(22em,1.8fr) minmax(18em,1.5fr) minmax(10em,1fr);gap:10px}
+    .conditions{grid-template-columns:repeat(6,minmax(0,1fr));gap:10px}
   }
-  @container race-setup (max-width:570px){.modes{display:grid;grid-template-columns:1fr 1fr;width:100%}.modes button{padding:9px 4px;white-space:normal}.strategy button{padding:6px}}
-  .course{margin:12px 0 7px;align-items:end;gap:10px}.event{max-width:100%;min-width:0}.event select{width:min(315px,100%)}.course select:first-child{max-width:min(390px,100%)}
-  .context{margin:3px 0}
+  @container race-setup (min-width:59em){
+    .course.three{grid-template-columns:minmax(16em,1.3fr) minmax(22em,1.65fr) minmax(18em,1.35fr);gap:10px}
+  }
+  @container race-setup (max-width:59em){
+    .course.three .strategy[aria-label="Role"]{grid-column:1/-1}
+  }
+  @container race-setup (max-width:52em){
+    .modes button{padding:9px 4px;font-size:var(--font-12);gap:5px}
+  }
+  @container race-setup (max-width:46em){
+    .context .course-facts{flex-basis:100%}
+    .modes{grid-template-columns:1fr 1fr}
+    .course,.conditions{gap:10px}
+    .course>:is(.event,.strategy[aria-label="Strategy"]){grid-column:1/-1}
+    .course.three>label:first-child{grid-column:1/-1}
+  }
+  @container race-setup (max-width:38em){
+    .course{grid-template-columns:minmax(18em,1.5fr) minmax(0,1fr)}
+  }
+  @container race-setup (max-width:30em){
+    .course,.conditions{grid-template-columns:minmax(0,1fr)}
+    .modes button{white-space:normal}
+    .modes button svg{display:none}
+    .opponents .controls{flex:1}
+  }
   .form-control,.test-forms{display:flex;gap:5px;margin-top:8px}
   .form-control{border-radius:8px;background:var(--bg);padding:3px}
   .form-control button,.test-forms button{justify-content:center;flex:1;min-width:0;font-size:var(--font-11);padding:5px 6px;text-align:center}

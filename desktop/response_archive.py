@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import threading
 
-from career_shops import FILE, INVALID, VENUS, data, fingerprint, traces
+from career_shops import SHOP, FILE, INVALID, VENUS, data, fingerprint, traces
 from storage import linked, atomic_bytes
 
 # The collector and the recovery preview use exactly the same allowlist.
@@ -70,6 +70,10 @@ class Archive:
             if FILE.fullmatch(p.name) and not linked(p) and p.is_file():
                 st = p.stat()
                 files[p.name] = st.st_size, st.st_mtime_ns
+        live = self.cache/SHOP
+        if live.is_file() and not linked(live):
+            st = live.stat()
+            files[SHOP] = st.st_size, st.st_mtime_ns
         def size(db):
             return sum(p.stat().st_size for p in (db,db.with_name(db.name+'-wal')) if p.is_file() and not linked(p))
         stats = dict(count=len(files),bytes=sum(row[0] for row in files.values()),
@@ -122,7 +126,7 @@ class Archive:
         else:
             # Never remove the race library, links, veteran store, diagnostics or new captures.
             for name,stamp in files.items():
-                path = self.responses/name
+                path = live if name==SHOP else self.responses/name
                 if not linked(path) and path.is_file():
                     st = path.stat()
                     if stamp==(st.st_size,st.st_mtime_ns):

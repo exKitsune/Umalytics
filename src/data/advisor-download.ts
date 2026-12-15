@@ -1,11 +1,16 @@
 export const opponentProvider='\u0048akuraku';
 
 export type OpponentCache={
+  event?:string;
   complete:boolean;
   local?:boolean;
   checkedAt?:string;
   retrieved?:string;
 };
+
+export function canUseSavedTeams(pool:OpponentCache|null|undefined,event:string){
+  return !!event&&pool?.event===event&&!pool.local;
+}
 
 export function needsOpponentUpdate(pool:OpponentCache|null|undefined,now:number){
   // Keep an explicit import offline until the user switches to the public feed.

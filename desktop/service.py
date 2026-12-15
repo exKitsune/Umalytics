@@ -67,7 +67,7 @@ class LocalServer(ThreadingHTTPServer):
 
 
 def settings_default():
-    return {'schemaVersion': 1, 'collectionEnabled': True, 'anonymizeExports': True, 'responseArchive':'shops',
+    return {'schemaVersion': 1, 'collectionEnabled': True, 'anonymizeExports': True,
             'categories': {category: category not in ('career', 'team-trials') for category in CATEGORIES},
             'preferences': {'theme': 'dark', 'fontScale': 100, 'courseAssignments': {}, 'browserMigrationComplete': False}}
 
@@ -205,7 +205,8 @@ class Service:
         self.settings = settings_default()
         try:
             saved = json.loads(self.settings_path.read_text(encoding='utf-8'))
-            saved.pop('startAtLogin', None)
+            for retired in ('startAtLogin', 'responseArchive', 'autoAdvisor'):
+                saved.pop(retired, None)
             self.update_settings(saved, persist=False)
         except (OSError, ValueError, TypeError):
             pass
@@ -297,7 +298,7 @@ class Service:
         proxy = self.proxy_status()
         if proxy['activeGameConnections'] > 0 or proxy['running'] and not proxy['listening']:
             return True
-        from processes import process_identity, process_names
+        from processes import process_identity
         with self.launcher_lock:
             for pid, created in list(self.launcher_pids.items()):
                 try:
@@ -306,10 +307,28 @@ class Service:
                 except OSError:
                     pass
                 self.launcher_pids.pop(pid, None)
+        return self.game_process_running() is not False  # Defer updates on unknown process state.
+
+    @staticmethod
+    def game_process_running():
+        from processes import process_names
         try:
             return any(name.lower() in ('\x75mamusume.exe', '\x75mamusume\x70rettyderby.exe') for name in process_names())
         except OSError:
-            return True  # Defer replacement if the process inventory is unavailable.
+            return None
+
+    def collector_health(self):
+        status = self.proxy_status()
+        # An idle game's HTTP connections can all close. Never use the UI
+        # sample for restart authorization, where a fresh check is essential.
+        if status['listening'] and not status['gameConnected']:
+            now = time.monotonic()
+            previous, running = getattr(self, '_display_process', (-float('inf'), None))
+            if now - previous >= 3:
+                running = self.game_process_running()
+                self._display_process = now, running
+            status['gameRunning'] = running
+        return status
 
     def launcher_state(self, body):
         from processes import process_identity
@@ -352,7 +371,7 @@ class Service:
             pass
 
     def update_settings(self, patch, persist=True):
-        if not isinstance(patch, dict) or set(patch) - {'schemaVersion', 'collectionEnabled', 'categories', 'preferences', 'exportDirectory', 'anonymizeExports','responseArchive','autoAdvisor'}:
+        if not isinstance(patch, dict) or set(patch) - {'schemaVersion', 'collectionEnabled', 'categories', 'preferences', 'exportDirectory', 'anonymizeExports'}:
             raise ValueError('Unknown setting.')
         if 'schemaVersion' in patch and patch['schemaVersion'] != 1:
             raise ValueError('Unsupported settings version.')
@@ -370,14 +389,6 @@ class Service:
             candidate['collectionEnabled'] = patch['collectionEnabled']
         if 'anonymizeExports' in patch:
             candidate['anonymizeExports'] = patch['anonymizeExports']
-        if 'autoAdvisor' in patch:
-            if type(patch['autoAdvisor']) is not bool:
-                raise ValueError('Invalid advisor setting.')
-            candidate['autoAdvisor'] = patch['autoAdvisor']
-        if 'responseArchive' in patch:
-            if patch['responseArchive'] not in ('off','shops','full'):
-                raise ValueError('Invalid response archive mode.')
-            candidate['responseArchive'] = patch['responseArchive']
         candidate['categories'].update(categories)
         candidate['preferences'].update(preferences)
         if 'exportDirectory' in patch:
@@ -1198,9 +1209,8 @@ def make_handler(service):
                                     'installedRaceRevision': service.game_race_data.read().get('installedGameRaceSource', {}).get('sha256'),
                                     'analysisService': service.analysis_service.available, 'analysisBackground': service.analysis_service.status(), 'analysisEvents': True,
                                     'storageOptimization': service.storage_optimizer.status(),
-                                    'advisorOpen': service.advisor.signal() if service.settings.get('autoAdvisor', True)
-                                        and service.settings.get('responseArchive')!='off' and service.settings['collectionEnabled'] else None,
-                                    'csrfToken': service.csrf, 'debugCapture': service.debug_capture.status(), 'proxy': service.proxy_status(), 'certificate': service.certificate(),
+                                    'advisorOpen': service.advisor.signal() if service.settings['collectionEnabled'] else None,
+                                    'csrfToken': service.csrf, 'debugCapture': service.debug_capture.status(), 'proxy': service.collector_health(), 'certificate': service.certificate(),
                                     'launchOption': steam_launch_option(service),
                                     'dataDirectory': str(service.data_dir),
                                     'version': service.updater.version, 'buildNumber': service.updater.build,

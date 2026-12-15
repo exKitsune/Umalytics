@@ -97,6 +97,20 @@ class SamplingTests(unittest.TestCase):
         self.assertEqual(match['guest']['wins'],66)
         self.assertEqual(match['guest']['teamWins'],72)
         self.assertEqual(draw(style=6)['guest']['running'],2)
+        self.assertEqual(draw(maximums=dict(personal=0))['guest']['style'],6)
+        self.assertEqual(draw(maximums=dict(races=199))['count'],0)
+        self.assertEqual(draw(maximums=dict(team=35.9))['count'],0)
+        self.assertEqual(draw(maximums=dict(speed=1509))['count'],0)
+        exact = dict(personal=33,team=36,races=200,speed=1510)
+        self.assertEqual(draw(**exact,maximums=exact)['count'],1)
+        self.assertEqual(draw(maximums=dict(team=36))['count'],3)
+        self.assertEqual(draw(maximums=dict(speed=1510))['count'],6)
+        for caps in (False, [], dict(speed=-3), dict(speed=10000), dict(style=6),
+                     dict(wisdom=1.2), dict(team=101), dict(personal=None),dict(speed=True)):
+            with self.assertRaises(ValueError):
+                draw(maximums=caps)
+        with self.assertRaises(ValueError):
+            draw(speed=1500,maximums=dict(speed=1499))
         for bad in (dict(personal=33.1),dict(team=37),dict(speed=1511),dict(skills=[2,3]),dict(races=201)):
             self.assertEqual(draw(**bad),dict(count=0))
         for invalid in (dict(personal=-1),dict(team=101),dict(style=7),dict(skills=[True]),dict(races=1.5)):
@@ -107,7 +121,32 @@ class SamplingTests(unittest.TestCase):
         self.assertEqual(guests.draw(field,dict(field='d',filters={}),1,2,1)[0]['count'],1)
         del field['records']
         self.assertEqual(draw(team=1)['count'],0)
+        self.assertEqual(draw(maximums=dict(personal=0))['count'],0)
         self.assertEqual(draw(speed=1500)['count'],6)
+
+    def test_guest_sliders_count_the_full_strategy_and_keep_fixed_scales(self):
+        import advisor_guests as guests
+        def runner(i):
+            return dict(strategy=2,debuffer=i==2,uma=dict(charaId=i,stats=dict(speed=1400+i*100)))
+        field = dict(meta=dict(digest='d'),teams=[[runner(1),runner(2),runner(3)],[runner(4)]],
+                     records=[[50,50,0,5,45],None])
+        body = dict(field='d',filters=dict(style=2,speed=2000),distributions=True)
+        result,_ = guests.draw(field,body,1,None,None)
+        self.assertEqual(result['count'],0)
+        bars = result['distributions']
+        self.assertEqual(bars['speed']['max'],1800)
+        self.assertEqual(sum(bars['speed']['counts']),3)
+        self.assertEqual(bars['speed']['counts'][-1],1)
+        self.assertEqual(bars['personal']['counts'][0],1)
+        self.assertEqual(bars['personal']['counts'][36],1)
+        self.assertEqual(bars['team']['counts'][-1],2)
+        self.assertEqual(bars['races']['max'],50)
+        self.assertEqual(bars['races']['counts'][-1],2)
+        debuff = guests.distributions(field,6)
+        self.assertEqual(debuff['personal']['counts'][4],1)
+        self.assertEqual(debuff['speed']['max'],1800)
+        del field['records']
+        self.assertFalse(any(guests.distributions(field,0)['team']['counts']))
 
     def test_guest_outside_initial_ui_sample_can_be_restored(self):
         import advisor_guests as guests
@@ -147,6 +186,32 @@ class SamplingTests(unittest.TestCase):
         self.assertIs(result['teams'],teams)
         self.assertTrue(field.fresh(result['meta']))
         self.assertEqual(meta['retrieved'],result['meta']['retrieved'])
+
+    def test_manual_check_finds_a_later_historical_snapshot_even_inside_24_hours(self):
+        from datetime import datetime, timezone
+        import advisor_field as field
+        from unittest.mock import Mock
+        def source(stamp, digest):
+            return dict(cmId='cm22',snapshotId='cm22-'+stamp,raceInstanceId=800001,startTimeType=1,
+                        meta=dict(course='Cup - Tokyo 1,600 m - Dirt'),sourceSha256=digest*64)
+        old=source('20261124','a')
+        newer=source('2026-11-26','b')
+        meta=dict(event='cm22',roles=True,available=200,sample=200,source='a'*64,
+                  snapshot=old['snapshotId'],retrieved=datetime.now(timezone.utc).isoformat())
+        self.assertFalse(field.needs_refresh(meta))
+        self.assertTrue(field.needs_refresh(meta,manual=True))
+        fetch=Mock(side_effect=[dict(snapshots=[old,newer]),InterruptedError()])
+        with self.assertRaises(InterruptedError):
+            field.refresh({},fetch,cached=dict(meta=meta,teams=[]),event='cm22')
+        self.assertIn('cm22-2026-11-26/teams',fetch.call_args.args[0])
+        with self.assertRaisesRegex(ValueError,'older'):
+            field.refresh({},lambda _:dict(snapshots=[old]),event='cm22',
+                          cached=dict(meta=dict(meta,snapshot=newer['snapshotId']),teams=[]))
+        feed=field.PublicFeed(threading.Event(),threading.Event())
+        with patch.object(field,'request',return_value=dict(snapshots=[newer])) as request:
+            feed('manifest')
+            feed('manifest')
+            request.assert_called_once_with('manifest')
 
     def test_only_active_download_can_cancel_before_page_one(self):
         from career_advisor import Advisor

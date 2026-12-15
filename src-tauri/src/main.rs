@@ -404,12 +404,7 @@ fn main() {
                                 show(&handle);
                             }
                             {
-                                let state = if status["proxy"]["collectionEnabled"] == false { "Collection paused" }
-                                    else if status["certificate"]["trusted"] != true { "Certificate needed" }
-                                    else if status["proxy"]["gameConnected"] == true { "Game connected" }
-                                    else if status["proxy"]["listening"] == true || status["proxy"]["state"] == "running" { "Waiting for game" }
-                                    else if status["proxy"]["state"] == "starting" { "Starting collector" }
-                                    else { "Collection stopped" };
+                                let state = tray_policy::collector_label(&status);
                                 if state != last_state {
                                     diagnostics::detail("collector_state_changed", serde_json::json!({"state": state}));
                                     last_state = state;

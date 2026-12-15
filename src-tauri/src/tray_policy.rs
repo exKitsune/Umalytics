@@ -8,6 +8,23 @@ pub fn exit_label(blocked: bool) -> &'static str {
     else { "Exit Umalytics and stop collection" }
 }
 
+pub fn collector_label(status: &serde_json::Value) -> &'static str {
+    let proxy = &status["proxy"];
+    if proxy["collectionEnabled"] == false { "Collection paused" }
+    else if proxy["state"] == "disabled" { "Local viewer" }
+    else if status["certificate"]["trusted"] != true { "Certificate needed" }
+    else if proxy["gameConnected"] == true { "Game connected" }
+    else if proxy["listening"] == true || proxy["state"] == "running" {
+        match proxy["gameRunning"].as_bool() {
+            Some(true) => "Game running",
+            Some(false) => "Waiting for game",
+            None => "Collector ready",
+        }
+    }
+    else if proxy["state"] == "starting" { "Starting collector" }
+    else { "Collection stopped" }
+}
+
 /// Show once per career. A subsequent purchase only updates the open shop.
 pub fn new_shop(status: &serde_json::Value, previous: &mut String) -> bool {
     let Some(id) = status["advisorOpen"]["career"].as_str() else { return false };
@@ -22,6 +39,25 @@ pub fn new_shop(status: &serde_json::Value, previous: &mut String) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn idle_game_is_distinct_from_live_traffic_and_updater_guard() {
+        let mut s = json!({"proxy":{"state":"running","gameRunning":true},
+                           "certificate":{"trusted":true},"update":{"gameActive":true}});
+        assert_eq!(collector_label(&s), "Game running");
+        s["proxy"]["gameConnected"] = json!(true);
+        assert_eq!(collector_label(&s), "Game connected");
+        s["proxy"]["gameConnected"] = json!(false);
+        s["proxy"]["gameRunning"] = json!(false);
+        assert_eq!(collector_label(&s), "Waiting for game");
+        s["proxy"]["gameRunning"] = json!(null);
+        assert_eq!(collector_label(&s), "Collector ready");
+        s["proxy"]["state"] = json!("disabled");
+        assert_eq!(collector_label(&s), "Local viewer");
+        s["proxy"]["collectionEnabled"] = json!(false);
+        assert_eq!(collector_label(&s), "Collection paused");
+        assert!(exit_blocked(Some(&s)));
+    }
 
     #[test]
     fn opens_each_career_once_even_across_health_interruptions() {

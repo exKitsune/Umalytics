@@ -3,6 +3,14 @@ UI icons
 Source: kachi-dev/uma-tools, revision 4401e25987d9c78707f2d3f8a9dcd02c1c56529c.
 https://github.com/kachi-dev/uma-tools/tree/4401e25987d9c78707f2d3f8a9dcd02c1c56529c/icons
 source.json records source paths, hashes and sizes. PNG bytes are unchanged.
-Simple stat symbols are credited to the upstream contributors. Strategy labels
-and chevrons are Umalytics UI. Game artwork belongs to its original rights holders;
-the upstream software license does not grant ownership of that artwork.
+The same revision supplies time-2.png through time-4.png, unchanged from
+icons/utx_ico_timezone_00.png through utx_ico_timezone_02.png.
+
+Team Trials strategy-1.webp through strategy-4.webp use the original
+public/assets/textures/utx_ico_runstyle_00.webp through utx_ico_runstyle_03.webp
+from reference revision 8832b26818d18f13a041b868d89870f4fa6de6cc.
+See THIRD_PARTY_LICENSE.txt for the corresponding software notice.
+
+Simple stat symbols are credited to the upstream contributors. Game artwork
+belongs to its original rights holders. The upstream software licenses do
+not grant ownership of that artwork.

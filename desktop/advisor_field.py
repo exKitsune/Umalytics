@@ -70,15 +70,25 @@ class PublicFeed:
     def __init__(self, cancel, closed):
         self.cancel, self.closed = cancel, closed
         self.next_request = self.retry_after = 0
+        self.manifest = None
+        self.manifest_until = 0
 
     def __call__(self, path):
         if time.monotonic() < self.retry_after:
             raise ValueError('Opponent provider cooling down')
+        if path=='manifest' and self.manifest and time.monotonic()<self.manifest_until:
+            if self.cancel.is_set() or self.closed.is_set():
+                raise InterruptedError()
+            return self.manifest
         if self.cancel.wait(max(0, self.next_request-time.monotonic())) or self.closed.is_set():
             raise InterruptedError()
         self.next_request = time.monotonic()+1
         try:
-            return request(path)
+            result = request(path)
+            if path=='manifest' and isinstance(result,dict) and isinstance(result.get('snapshots'),list):
+                self.manifest = result
+                self.manifest_until = time.monotonic()+60
+            return result
         except HTTPError as exc:
             if exc.code in (429, 503):
                 header = (exc.headers or {}).get('Retry-After', '').strip()
@@ -137,6 +147,11 @@ def sufficient(meta):
             sample==min(total,MAX_TEAMS))
 
 
+def needs_refresh(meta, manual=False):
+    # An explicit check can pick up the last publication even on the same day.
+    return manual or not sufficient(meta) or not fresh(meta)
+
+
 def fresh(meta):
     try:
         checked = datetime.fromisoformat(meta.get('checkedAt') or meta['retrieved'])
@@ -178,13 +193,19 @@ def refresh(definitions,fetch=request,*,local=False,event='cm23',page_offsets=No
         and s['meta']['course'].endswith(' - '+title)]
     if not snapshots:
         raise ValueError('No compatible event snapshot')
-    source = max(snapshots,key=lambda s:s['snapshotId'])
+    # The feed has published both YYYYMMDD and YYYY-MM-DD identifiers.
+    def snapshot_date(sid):
+        return sid[len(event)+1:].removesuffix('-10m').replace('-','')
+    source = max(snapshots,key=lambda s:snapshot_date(s['snapshotId']))
     sid = source['snapshotId']
     source_hash = source['sourceSha256']
     if not re.fullmatch('[0-9a-f]{64}',source_hash):
         raise ValueError('Missing source digest')
     if cached and not local:
         meta = cached['meta']
+        if (meta.get('event')==event and not meta.get('local') and
+                snapshot_date(meta.get('snapshot',''))>snapshot_date(sid)):
+            raise ValueError('The published opponent snapshot is older than the saved one')
         if (meta.get('event') == event and sufficient(meta) and
                 meta.get('snapshot') == sid and meta.get('source') == source_hash):
             return dict(cached, meta=dict(meta, checkedAt=datetime.now(timezone.utc).isoformat()))

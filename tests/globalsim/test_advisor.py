@@ -1,4 +1,5 @@
 from pathlib import Path
+import threading
 from types import SimpleNamespace
 import json
 import sys
@@ -253,6 +254,37 @@ class AdvisorTest(unittest.TestCase):
         body['data']['chara_info']['turn']=77
         self.assertIsNone(compact(body,VENUS+'gain_skills'))
 
+    def test_minimal_capture_is_bounded_and_replaces_the_previous_career(self):
+        from career_projection import save_shop, read_shop, SHOP
+        from career_shops import shop_events, latest_open
+        z = dict(turn=78,card_id=100101,single_mode_chara_id=1,start_time='2026-01-02',
+                 skill_array=[dict(skill_id=1,level=3,extra='secret')],chara_effect_id_array=[1,7,9],
+                 skill_tips_array=[dict(group_id=2,rarity=1,level=3,unneeded='secret')],
+                 skill_upgrade_info_array=[dict(condition_id=7,current_count=1,total_count=2,other='secret')],
+                 playing_state=5,skill_point=200)
+        with tempfile.TemporaryDirectory() as tmp:
+            cache=Path(tmp)
+            body=dict(data=dict(chara_info=z,other='secret',race_history=[dict(result_rank=1,other='secret')]))
+            save_shop(cache,body,'/unrelated')
+            self.assertFalse(list(cache.iterdir()))
+            save_shop(cache,body,VENUS+'race_end')
+            original=latest_open(cache)
+            save_shop(cache,body,VENUS+'race_end')
+            self.assertEqual(original,latest_open(cache))
+            for i in range(55):
+                z['skill_point']=i
+                save_shop(cache,body,VENUS+'check_event')
+            rows=shop_events(cache)
+            self.assertEqual(len(rows),2)
+            self.assertEqual(rows[0]['body']['data']['race_history'],[dict(result_rank=1)])
+            self.assertEqual(rows[-1]['body']['data']['chara_info']['chara_effect_id_array'],[7])
+            self.assertNotIn('secret',json.dumps(rows))
+            z['single_mode_chara_id']=2
+            save_shop(cache,body,VENUS+'race_end')
+            self.assertEqual(len(read_shop(cache/SHOP)),1)
+            self.assertNotEqual(latest_open(cache)['career'],original['career'])
+            self.assertEqual(list(cache.iterdir()),[cache/SHOP])
+
     def test_open_shop_requires_same_career_win_history(self):
         z = dict(turn=78,playing_state=5,card_id=100101,start_time=1,single_mode_chara_id=2,
                  speed=1200,power=980,stamina=812,wiz=761,guts=620,skill_point=135,fans=90000,
@@ -328,6 +360,8 @@ class AdvisorTest(unittest.TestCase):
             archive.write_text(json.dumps(dict(t,body=body)))
             (responses/'unrelated.json').write_text('unrelated')
             (root/'cache/api-trace.jsonl').write_text(json.dumps(dict(t,file=file))+'\n')
+            from career_projection import save_shop, SHOP
+            save_shop(root/'cache',dict(data=dict(chara_info=dict(turn=78,start_time=1,card_id=1,single_mode_chara_id=2))),VENUS+'check_event')
             a = Archive(service)
             status = a.dispatch(dict(action='scan'))
             self.assertEqual(status['missing'],1)
@@ -340,6 +374,7 @@ class AdvisorTest(unittest.TestCase):
             a.dispatch(dict(action='clear',confirm='clear',revision=next_scan['revision']))
             self.assertEqual(len(list(service.inbox.iterdir())),1)
             self.assertFalse(archive.exists())
+            self.assertFalse((root/'cache'/SHOP).exists())
             self.assertTrue((responses/'unrelated.json').exists())
 
     def test_automatic_career_and_awakening(self):
@@ -367,6 +402,19 @@ class AdvisorTest(unittest.TestCase):
                 (cache/'responses'/name).write_text(json.dumps(dict(row,body=payload)))
                 with (cache/'api-trace.jsonl').open('a') as f:
                     f.write(json.dumps(events[-1])+'\n')
+            from career_projection import save_shop
+            from career_shops import recover
+            from career_advisor import Advisor
+            live = cache/'isolated'
+            save_shop(live/'cache',source,AUTO)
+            service = SimpleNamespace(data_dir=live,closed=threading.Event(),
+                                      game_race_data=SimpleNamespace(read=lambda:dict(career=career)))
+            advisor = Advisor(service)
+            self.assertFalse(advisor.signal()['evolving'])
+            self.assertTrue(recover(live/'cache',career)['pending'])
+            save_shop(live/'cache',dict(data=dict(chara_info=dict(z,skill_point=0))),FREE+'gain_skills')
+            self.assertTrue(advisor.signal()['evolving'])
+            self.assertTrue(recover(live/'cache',career)['evolving'])
             compacted = compact(source,AUTO)
             self.assertNotIn('secret',str(compacted))
             save(compacted,AUTO)

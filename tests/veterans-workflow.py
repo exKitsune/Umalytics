@@ -25,7 +25,7 @@ class VeteranTests(unittest.TestCase):
             self.assertTrue(record_veterans(folder,payload(249),ROUTE,'2026-10-27T04:57:35+00:00'))
             value=store.get()
             self.assertEqual(value['count'],249)
-            self.assertTrue(value['veterans'][0]['future_field']['preserved'])
+            self.assertNotIn('future_field',value['veterans'][0])
             self.assertNotIn('veterans',store.get(value['capturedAt']))
             self.assertTrue(store.get(value['capturedAt'])['unchanged'])
             self.assertNotIn('veterans',store.get(summary=True))
@@ -40,6 +40,50 @@ class VeteranTests(unittest.TestCase):
             self.assertTrue(record_veterans(folder,payload(0),ROUTE,'2026-10-28T05:00:00Z'))
             self.assertEqual(store.get()['veterans'],[])
             self.assertIsNotNone(store.get()['capturedAt'])
+
+    def test_borrowed_legacy_removed_from_old_and_new_rosters(self):
+        with tempfile.TemporaryDirectory() as folder:
+            body=payload(3)
+            rows=body['data']['trained_chara_array']
+            rows[0].update(viewer_id=10,owner_viewer_id=0,use_type=0,single_mode_chara_id=42,
+                           succession_chara_array=[dict(position_id=10,owner_viewer_id=99)])
+            rows[1].update(viewer_id=10,owner_viewer_id=99,owner_trained_chara_id=999,
+                           use_type=1,single_mode_chara_id=0)
+            rows[2].update(viewer_id=10,owner_viewer_id=10,owner_trained_chara_id=3,use_type=0)
+            favorites=[dict(trained_chara_id=i,icon_type=0) for i in (1,2)]
+            body['data']['trained_chara_favorite_array']=favorites
+            path=Path(folder)/'veterans/latest.json'
+            path.parent.mkdir()
+            path.write_text(json.dumps(dict(schemaVersion=2,sourceRoute=ROUTE,veterans=rows,count=3,
+                favorites=favorites,capturedAt='2026-12-10T00:00:00Z')))
+            original=path.read_bytes()
+            store=VeteranStore(folder)
+            self.assertEqual(store.get(summary=True)['count'],2)
+            self.assertEqual(path.read_bytes(),original)
+            self.assertTrue(record_veterans(folder,body,ROUTE,'2026-12-11T00:00:00Z'))
+            self.assertEqual([r['trained_chara_id'] for r in store.get()['veterans']],[1,3])
+            self.assertEqual(len(store.get()['favorites']),1)
+            self.assertEqual(json.loads(path.read_bytes())['count'],2)
+            body['data']['trained_chara_array']=[rows[1]]
+            self.assertFalse(record_veterans(folder,body,ROUTE,'2026-12-12T00:00:00Z'))
+
+    def test_minimal_roster_preserves_career_fields_only(self):
+        with tempfile.TemporaryDirectory() as folder:
+            body=payload(1)
+            raw=body['data']['trained_chara_array'][0]
+            raw.update(viewer_id=987,create_time='2026-12-10 11:11:11',rank=50,rank_score=30123,
+                       succession_chara_array=[dict(position_id=10,owner_viewer_id=987,card_id=100201,
+                           factor_info_array=[dict(factor_id=17,level=3,extra='private')])])
+            raw['skill_array'][0]['session']='private'
+            body['data']['trained_chara_favorite_array']=[dict(trained_chara_id=1,icon_type=0,extra='private')]
+            self.assertTrue(record_veterans(folder,body,ROUTE,'2026-12-14T05:00:00Z'))
+            saved=VeteranStore(folder).get()
+            self.assertNotIn('private',json.dumps(saved))
+            self.assertNotIn('viewer_id',json.dumps(saved))
+            self.assertEqual(saved['favorites'][0]['icon_type'],0)
+            row=saved['veterans'][0]
+            self.assertEqual(row['rank_score'],30123)
+            self.assertEqual(row['succession_chara_array'][0]['factor_info_array'][0]['level'],3)
 
     def test_archive_recovery_uses_last_full_roster_not_last_failure(self):
         with tempfile.TemporaryDirectory() as folder:

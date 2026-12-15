@@ -56,8 +56,8 @@ at the entered discounts. Check any career milestones needed to evolve them.
 Drafts last for this app session and stay separate from career captures.
 
 **Advisor → Career** opens once when a Grandmasters or auto-career final shop arrives.
-Turn this off in **Settings → Storage & cache**. Leave **Final skill selection** or
-**Full responses** enabled to use the captured shop. Debug mode is unnecessary.
+This happens automatically while collection is enabled. No debug setting is needed.
+Pausing collection also pauses new career captures and automatic opening.
 The shop requires the matching final race history. It includes stats, aptitudes,
 available points, Fast Learner, hints and outfit skills unlocked by awakening.
 The last reconciled checkout is available after completion. In **My Build**,
@@ -76,7 +76,9 @@ pass through all eligible teams. Each metric has a paired 95% range. Usage
 counts cover the same outfit across the loaded dataset before rival filters.
 
 Choose an event and strategy for Champions Meeting or League of Heroes, or a
-distance category and strategy for Team Trials. Custom race exposes all conditions.
+distance category and strategy for Team Trials. Champions Meeting and custom
+races default to **Runner wins**. Reopening a saved comparison restores its
+objective. Custom race exposes all conditions.
 For model maintenance, see [Retraining Advisor after a Champions Meeting](docs/advisor-retraining.md).
 
 Advisor matches opponents to the selected event. Where an event has no
@@ -92,7 +94,9 @@ In CM, League and custom races with a dataset, both teammates are optional.
 Open slots draw from a single event team each race. Competing builds share
 the same lineup. Team win rate includes wins by those rotating teammates.
 Choose a veteran or guest to hold a slot fixed, or use × to release it.
-Team Trials keeps its roster autofill.
+The veteran picker opens newest first and checks the local roster whenever
+you open it. Open Veterans in the game with collection enabled to refresh it.
+Borrowed legacies are excluded. Team Trials still autofills by course fit.
 Random draws search all loaded teams locally. Combine minima for individual
 and team win rate, races and the five stats with required skill IDs. All
 selected skills must be present. Rates describe the original event lineup.
@@ -177,8 +181,11 @@ the search. Optimization starts as soon as the teams are ready.
 The desktop client reuses each dataset for 24 hours. The next optimization
 checks the manifest and only downloads teams again if the snapshot changed
 or the cache is incomplete. Opening Advisor and switching events read local
-data only. **Filters** also lets you download teams before choosing guest
-aces or comparing builds. &#72;akuraku receives ordinary network information
+data only. Choose **Use saved teams** to skip a check for the current
+dataset, or use the same action during a download to start with the saved copy.
+**Filters → Check for updates** checks even within 24 hours and after an event ends.
+Repeated checks share a manifest for one minute. **Download now** loads teams
+before choosing guest aces or comparing builds. &#72;akuraku receives ordinary network information
 such as your IP address. Local builds stay on your computer.
 
 In its win-rate modes, Custom runs the selected course and conditions against
@@ -240,9 +247,9 @@ the game API. Other hostnames, or connections without a hostname, pass through
 encrypted. The proxy still verifies the real game server's certificate before
 connecting upstream.
 
-This lets Umalytics read API traffic, including traffic that is not about races.
-Saving supported race responses uses further checks on the port, HTTP hostname,
-request method and API path. Recognized authentication and session fields are
+The collector can see API traffic, including traffic unrelated to races.
+Normal collection checks the port, hostname, request method and route before
+decoding race, roster or career data. Other routes stream through. Recognized authentication and session fields are
 removed when the capture is saved, but race and runner data can still identify you.
 Race JSON export uses that saved capture, not our analysis model or the full API
 response. Trainer names and IDs are anonymized by default. Turn this off in
@@ -260,8 +267,10 @@ Files live under `%LOCALAPPDATA%\Umalytics`.
 | Files | What they contain |
 | --- | --- |
 | Saved races and runner data | Replay information used by the viewer and simulator. |
-| `cache/responses/` and `cache/api-trace.jsonl` | Settings → Storage & cache defaults to Final skill selection. It saves turn 78 shop and build fields for local comparisons. Off disables these new records. The Full responses option retains decoded bodies with recognized auth/session fields removed and may include personal game data. Existing files remain until cleared. Scan for missing races before clearing responses. Route logs, saved races and veterans are separate. |
-| `cache/pisces.json`, `cache/advisor-cm*.json` and `cache/last-comparison.json` | Public opponent race inputs and the latest local comparison. Clearing responses leaves these files in place. |
+| `cache/final-shop.json` | The latest final-turn career only, including the runner, SP, offers, hints, evolution counters and final checkout. |
+| `veterans/latest.json` | Latest complete local roster, including career and legacy details, favorite markers and memos. New records omit trainer account IDs. |
+| `cache/responses/` and `cache/api-trace.jsonl` | Older versions may have retained full responses with personal data. Scan for missing races before clearing captures. This removes the latest shop and archived responses. Route logs, saved races and veterans are separate. |
+| `cache/pisces.json`, `cache/advisor-cm*.json` and `cache/last-comparison.json` | Public opponent race inputs and the latest local comparison. Clearing captures leaves these files in place. |
 | `logs/` | Routine diagnostics, such as startup, shutdown, errors and build information. These logs exclude HTTP bodies, game launch arguments and free-form error messages. |
 | `development-captures/` | Raw game API requests and responses, including headers, bodies, tokens and personal data. Created only when you enable raw debug capture. |
 

@@ -42,21 +42,57 @@ def locate(field, key):
     return None
 
 
+def distributions(field, style):
+    """Stable scales across strategies, counts before applying minimums or teammate exclusions."""
+    teams = field['teams']
+    records = field.get('records') or []
+    max_races = max((r[0] for r in records if r), default=0) if len(records)==len(teams) else 0
+    # Use a common scale for the five stats. Send only binned counts to the picker.
+    peak = max((max(p['uma']['stats'].values(), default=0) for t in teams for p in t), default=0)
+    stat_scale = min(9999, max(100, (peak+99)//100*100))
+    scales = dict.fromkeys(STATS, stat_scale)
+    scales.update(personal=100, team=100, races=min(10000000, max(1,max_races)))
+    bins = 40
+    counts = {k:[0]*bins for k in scales}
+    for i,trio in enumerate(teams):
+        record = records[i] if len(records)==len(teams) else None
+        for slot,p in enumerate(trio):
+            if style and strategy(p)!=style:
+                continue
+            for k,value in p['uma']['stats'].items():
+                if k in counts:
+                    counts[k][min(bins-1, max(0, value*bins//stat_scale))] += 1
+            if record:
+                n = record[0]
+                counts['personal'][min(bins-1, record[2+slot]*bins//n)] += 1
+                counts['team'][min(bins-1, record[1]*bins//n)] += 1
+                counts['races'][min(bins-1, n*bins//scales['races'])] += 1
+    return {k:dict(max=scales[k], counts=v) for k,v in counts.items()}
+
+
 def draw(field, body, runner, other, other_team):
     if not field or body.get('field')!=field['meta']['digest']:
         raise ValueError('Reload the opponent field.')
     filters = body.get('filters')
     if not isinstance(filters,dict):
         raise ValueError('Invalid ace filters.')
-    def minimum(key,maximum,decimal=False):
-        value = filters.get(key,0)
-        if type(value) not in ((int,float) if decimal else (int,)) or not 0<=value<=maximum:
-            raise ValueError('Invalid minimum for '+key+'.')
-        return value
-    style = minimum('style',6)
-    personal, team_rate = minimum('personal',100,True),minimum('team',100,True)
-    races = minimum('races',10000000)
-    stats = {k:minimum(k,9999) for k in STATS if filters.get(k) is not None}
+    caps = filters.get('maximums',{})
+    if not isinstance(caps,dict) or not caps.keys() <= {*STATS,'personal','team','races'}:
+        raise ValueError('Invalid ace limits.')
+
+    def bounds(key,limit,decimal=False):
+        low,high = filters.get(key,0),caps.get(key,limit)
+        types = (int,float) if decimal else (int,)
+        if type(low) not in types or type(high) not in types or not 0<=low<=high<=limit:
+            raise ValueError('Invalid range for '+key+'.')
+        return low,high
+
+    style,_ = bounds('style',6)
+    personal = bounds('personal',100,True)
+    team_rate = bounds('team',100,True)
+    races = bounds('races',10000000)
+    record_filter = any(filters.get(k) or k in caps for k in ('personal','team','races'))
+    stats = [(k,*bounds(k,9999)) for k in STATS if k in filters or k in caps]
     skills = filters.get('skills',[])
     if not isinstance(skills,list) or len(skills)>50 or not all(type(i) is int for i in skills):
         raise ValueError('Invalid skill filters.')
@@ -67,25 +103,31 @@ def draw(field, body, runner, other, other_team):
         if i==other_team:
             continue
         record = records[i] if len(records)==len(field['teams']) else None
-        if personal or team_rate or races:
-            if not record or record[0]<races or record[1]*100<team_rate*record[0]:
+        if record_filter:
+            if not record or not races[0]<=record[0]<=races[1]:
+                continue
+            if not team_rate[0]<=record[1]*100/record[0]<=team_rate[1]:
                 continue
         for slot,p in enumerate(trio):
             u = p['uma']
             if u['charaId'] in (runner,other) or (style and strategy(p)!=style):
                 continue
-            if personal and record[2+slot]*100<personal*record[0]:
+            if record_filter and not personal[0]<=record[2+slot]*100/record[0]<=personal[1]:
                 continue
-            if any(u['stats'][k]<v for k,v in stats.items()):
+            if stats and any(not lo<=u['stats'][k]<=hi for k,lo,hi in stats):
                 continue
             if skills and not skills.issubset(s['id'] for s in u['skills']):
                 continue
             matches.append((i,slot))
+    result = dict(count=len(matches))
+    if body.get('distributions') is True:
+        result['distributions'] = distributions(field,style)
     if not matches:
-        return dict(count=0), None
+        return result, None
     index = secrets.randbelow(len(matches))
     guest = describe(field,*matches[index])
     if len(matches)>1 and guest['key']==body.get('previous'):
         index = (index+1+secrets.randbelow(len(matches)-1))%len(matches)
         guest = describe(field,*matches[index])
-    return dict(count=len(matches),guest=guest), matches[index]
+    result['guest'] = guest
+    return result, matches[index]

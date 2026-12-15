@@ -6,6 +6,9 @@
   {#if name==='batch'}<path d="M4 20V13h4v7m2 0V7h4v13m2 0V3h4v17M2 21h20"/>
   {:else if name==='shuffle'}<path d="M3 6h3c5 0 7 12 12 12h3m-4-4 4 4-4 4M3 18h3c2 0 3-2 4-4m4-4c1-2 2-4 4-4h3m-4-4 4 4-4 4"/>
   {:else if name==='track'}<rect x="2" y="5" width="20" height="14" rx="7"/><rect x="6" y="9" width="12" height="6" rx="3"/><path d="M17 5v4"/>
+  {:else if name==='left'||name==='right'}<path transform={name==='left'?'translate(24 0) scale(-1 1)':undefined} d="M5 21v-8a6 6 0 0 1 6-6h10m-5-5 5 5-5 5"/>
+  {:else if name==='straight'}<path d="M12 21V3m-7 7 7-7 7 7"/>
+  {:else if name==='dirt'}<path d="M2 17h20M5 21h14M4 13h2m5-1h1m5 1h3M7 8h3m5-2h1"/>
   {:else if name==='ground'}<path d="M3 18h18M5 15l-2-3m4 3 1-6m3 6-1-4m5 4 2-7m2 7 2-3M4 21h16"/>
   {:else if name==='blossom'}{#each [0,72,144,216,288] as angle}<path transform={`rotate(${angle} 12 12)`} d="M12 11C9 9 8 4 11 3L12 4 13 3C16 4 15 9 12 11Z"/>{/each}<circle cx="12" cy="12" r="1.5"/>
   {:else if name==='night'}<path d="M20 15A9 9 0 0 1 9 4a9 9 0 1 0 11 11Z"/><path d="M17 3v4m-2-2h4"/>

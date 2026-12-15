@@ -23,7 +23,7 @@ from advisor_settings import configure, constraints, opponents, strategy
 from advisor_batch import Races, Templates
 from advisor_optimizer import compare_evolution, metric, optimize, explain_list, impact_sample_size, practice_npcs, draw_lineup
 from advisor_plans import evolution_plan
-from career_shops import latest_open, advisor_reference, traces, pending
+from career_shops import latest_open, advisor_reference, shop_events, pending, SHOP
 from sandbox_inputs import conditions, race_aptitudes
 from statistics import mean, stdev
 from advisor_interval import paired_binomial_interval, paired_schedule_interval, paired_win_interval
@@ -203,6 +203,34 @@ def summarize(outcomes,variants,control,*,scheduled=False):
     return rows
 
 
+def veteran_choices(snapshot, definitions, track, practice=None):
+    markers = {str(f['trained_chara_id']): f['icon_type']+1 for f in snapshot.get('favorites') or []
+               if isinstance(f,dict) and 'trained_chara_id' in f and type(f.get('icon_type')) is int and f['icon_type']>=0}
+    roster, umas, selected = [], {}, None
+    for v in snapshot.get('veterans',[]):
+        try:
+            p = veteran(v)
+            k = fingerprint(p)[:24]
+            p.update(race_aptitudes(p,track))
+            if k in umas or any(str(s['id']) not in definitions for s in p['uma']['skills']):
+                continue
+            row = dict(key=k,cardId=p['uma']['cardId'],charaId=p['uma']['charaId'],
+                       score=v['rank_score'],rank=v.get('rank'),distance=p['distance'],surface=p['surface'],
+                       marker=markers.get(str(v.get('trained_chara_id'))),
+                       created=v.get('create_time') if isinstance(v.get('create_time'),str) else None,
+                       style=strategy(p),stats=p['uma']['stats'],aptitude=p['strategyAptitude'],
+                       skills=len(p['uma']['skills']))
+            if practice==k:
+                selected = v
+            umas[k] = p
+            roster.append(row)
+        except INVALID:
+            continue
+    # Trials autofill still prioritizes course fit. Picker sorting is independent.
+    roster.sort(key=lambda p:(p['distance'] in 'SA' and p['surface'] in 'SA',p['score']),reverse=True)
+    return roster, umas, selected
+
+
 class Advisor:
     def __init__(self,service):
         self.service = service
@@ -232,11 +260,16 @@ class Advisor:
         try:
             if any(linked(p) for p in (path,self.cache,self.cache/'responses')):
                 return None
-            stamp = (path.stat().st_mtime_ns,path.stat().st_size,(self.cache/'responses').stat().st_mtime_ns)
+            live = self.cache/SHOP
+            if live.exists():
+                info = live.stat()
+                stamp = (info.st_mtime_ns, info.st_size)
+            else:
+                stamp = (path.stat().st_mtime_ns,path.stat().st_size,(self.cache/'responses').stat().st_mtime_ns)
             if self.signal_cache[0]!=stamp:
                 signal = latest_open(self.cache,include_evolutions=True)
                 if signal:
-                    state = pending(self.cache,list(traces(self.cache)),self.service.game_race_data.read()['career'],include_evolutions=True)
+                    state = pending(self.cache,shop_events(self.cache),self.service.game_race_data.read()['career'],include_evolutions=True)
                     if not state:
                         signal = None
                 self.signal_cache = (stamp,signal)
@@ -302,26 +335,8 @@ class Advisor:
         if any(str(options[0][0]['courseId']) not in refs.course_data for options in schedule):
             raise ValueError('One or more Team Trials layouts are unavailable.')
         practice = request.get('practice')
-        selected = None
-        umas = {}
-        roster = []
-        for v in self.service.veterans.get().get('veterans',[]):
-            try:
-                p = veteran(v)
-                k = fingerprint(p)[:24]
-                p.update(race_aptitudes(p,track))
-                if any(str(s['id']) not in refs.skill_data for s in p['uma']['skills']):
-                    continue
-                if practice==k:
-                    selected = v
-                if k not in umas:
-                    umas[k] = p
-                    roster.append(dict(key=k,cardId=p['uma']['cardId'],charaId=p['uma']['charaId'],
-                        score=v['rank_score'],distance=p['distance'],surface=p['surface'],style=strategy(p),
-                        stats=p['uma']['stats'],aptitude=p['strategyAptitude'],skills=len(p['uma']['skills'])))
-            except INVALID:
-                continue
-        roster.sort(key=lambda p:(p['distance'] in 'SA' and p['surface'] in 'SA',p['score']),reverse=True)
+        snapshot = self.service.veterans.get()
+        roster, umas, selected = veteran_choices(snapshot,refs.skill_data,track,practice)
         if 'sandbox' in request:
             original = custom_shop(request['sandbox'],master,refs.skill_data)
         else:
@@ -358,8 +373,8 @@ class Advisor:
                 pass
         # A legacy 600-team or capped sample remains usable offline. Only a
         # complete verified download can suppress a requested refresh.
-        if field and advisor_field.sufficient(field['meta']) and advisor_field.fresh(field['meta']):
-            refresh = False
+        if refresh and field:
+            refresh = advisor_field.needs_refresh(field['meta'], request.get('manual') is True)
         if refresh or document is not None:
             def progress(done,total):
                 if self.stop_download.is_set() or self.service.closed.is_set():
@@ -451,12 +466,12 @@ class Advisor:
                 counts = Counter(i for u in same for i in {s['id'] for s in u['skills']})
                 usage = {str(e['id']):dict(total=len(same),gold=counts[e['gold']],evolved=counts[e['id']])
                          for e in shop['options']}
-            pool = dict(self.field['meta'],complete=advisor_field.sufficient(meta),hasRecords=any(field.get('records',[])),
+            pool = dict(self.field['meta'],event=event,complete=advisor_field.sufficient(meta),hasRecords=any(field.get('records',[])),
                         skillIds=sorted({s['id'] for t in teams for p in t for s in p['uma']['skills']}),
                         teamStyles=[[strategy(p) for p in t] for t in teams])
         events = [dict(key=k,courseId=v[1],name=v[2],cached=not linked(self.dataset_path(k)) and self.dataset_path(k).is_file())
                   for k,v in advisor_field.SOURCES.items()]
-        return dict(shop=shop,event=event,evolutionUsage=usage,guests=guests,trials=advisor_reference()['trials'],events=events,compatible=compatibility,roster=roster,pool=pool,status=self.status,
+        return dict(shop=shop,event=event,evolutionUsage=usage,guests=guests,trials=advisor_reference()['trials'],events=events,compatible=compatibility,roster=roster,rosterAt=snapshot.get('capturedAt'),pool=pool,status=self.status,
                     engine=bundle['artifact_sha256'][:12])
 
     @staticmethod
@@ -502,6 +517,16 @@ class Advisor:
         try:
             if self.thread and self.thread.is_alive() and path not in ('load','preview'):
                 raise ValueError('Finish or cancel the active comparison.')
+            if path=='roster':
+                if not self.shop or self.shop['key']!=body.get('shop') or self.course!=body.get('course'):
+                    raise ValueError('Reload the current runner before choosing a teammate.')
+                snapshot = self.service.veterans.get(after=body.get('after'))
+                if snapshot.get('unchanged'):
+                    return {'unchanged':True}
+                roster, veterans, _ = veteran_choices(snapshot,self.definitions,self.track)
+                # Retain guest entries and already pinned runners for comparisons.
+                self.umas.update(veterans)
+                return dict(roster=roster,rosterAt=snapshot.get('capturedAt'))
             if path=='load':
                 return self.load(False,request=body)
             if path=='refresh':

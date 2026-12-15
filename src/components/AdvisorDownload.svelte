@@ -1,6 +1,6 @@
 <script module lang="ts">
   export type Transfer={
-    id:string;started:number;search:boolean;stopping:boolean;
+    id:string;started:number;search:boolean;stopping:boolean;useSaved?:boolean;
     done?:number;total?:number;remaining?:number;
   };
 </script>
@@ -13,6 +13,7 @@
   export let transfer:Transfer;
   export let source:string;
   export let cancel:()=>void;
+  export let skip:(()=>void)|undefined=undefined;
   let modal:HTMLDialogElement;
   let hidden=false;
   let done:number,total:number,percent:number,status:string;
@@ -43,10 +44,11 @@
     </div>
     <div><small>{opponentProvider} · {source}</small><h2 id="download-title">Gathering opponent teams</h2></div>
   </div>
-  <p id="download-info">This can take a few minutes. We check for updates to this dataset once every 24 hours.{transfer.search?' Optimization will start automatically.':''}</p>
+  <p id="download-info">This can take a few minutes. Automatic checks run at most once a day per dataset.{transfer.search?' Optimization will start automatically.':''}</p>
   {@render progress()}
   <div class="actions">
     <button disabled={transfer.stopping} onclick={cancel}>Cancel</button>
+    {#if skip}<button disabled={transfer.stopping} onclick={skip}>Use saved teams</button>{/if}
     <button class="hide" onclick={()=>modal.close()}>Hide</button>
   </div>
 </dialog>
@@ -59,7 +61,7 @@
 {/if}
 
 <style>
-  dialog{background:var(--panel);color:var(--text);padding:24px;width:min(420px,92vw);border-radius:14px;border:1px solid var(--border);box-shadow:0 16px 60px #0006}
+  dialog{background:var(--panel);color:var(--text);padding:24px;width:min(456px,92vw);border-radius:14px;border:1px solid var(--border);box-shadow:0 16px 60px #0006}
   dialog::backdrop{background:#080b10a8;backdrop-filter:blur(5px)}
   .heading,.icon,.progress-line,.actions,.compact{display:flex;align-items:center;gap:12px}
   .icon{flex:none;justify-content:center;width:44px;height:44px;border-radius:12px;background:var(--accent-soft);color:var(--accent-text)}
@@ -70,7 +72,7 @@
   progress{width:100%;display:block;height:8px;border:0;accent-color:var(--accent);margin:8px 0 0}
   progress::-webkit-progress-bar{background:var(--border);border-radius:4px}
   progress::-webkit-progress-value{background:var(--accent);border-radius:4px}
-  .actions{justify-content:flex-end;margin-top:22px;gap:8px}
+  .actions{flex-wrap:wrap;justify-content:flex-end;margin-top:22px;gap:8px}
   .actions button{min-width:82px}
   .hide{background:var(--accent);color:#142009;border-color:transparent;font-weight:650}
   .compact{flex-wrap:wrap;padding:12px;border:1px solid var(--border);border-radius:10px;background:var(--panel)}
