@@ -302,13 +302,13 @@ forwarding, migration, repeated-launch no-write behavior and owned shutdown.
 
 Measured on Windows with a Ryzen 7 7800X3D (8 cores, 16 logical processors),
 Node 22.23.4 and headless Edge. The baseline was the same simulator with the
-Hakuraku picker and team limit, before the performance changes. Each run
+opponent team picker and team limit, before the performance changes. Each run
 started a new local service with a clean analysis cache. Windows file caches
 were left alone.
 
 | Workload | Before | After | Speedup |
 | --- | ---: | ---: | ---: |
-| 500 races, 10 runners including two rotating Hakuraku teams | 150.430 s | 26.702 s | 5.63x |
+| 500 races, 10 runners including two rotating opponent teams | 150.430 s | 26.702 s | 5.63x |
 | 500 races, three fixed teams of three | 128.411 s | 23.599 s | 5.44x |
 | 10 verified recordings, initial dashboard analysis | 14.334 s | 9.759 s | 1.47x |
 | 14 inferred recordings, initial dashboard analysis | 18.538 s | 9.806 s | 1.89x |
@@ -316,7 +316,7 @@ were left alone.
 ### What the measurements cover
 
 For each simulator pair, import the same seeded 2,000 m Nakayama setup with
-the same local Hakuraku pool. Time the Run click through the Individual races
+the same local opponent pool. Time the Run click through the Individual races
 count reaching 500. This includes worker startup, simulation, skill summaries,
 persistence, polling and UI updates. Opening a detailed replay and running
 the separate automatic win-impact job happen outside this interval. The
@@ -355,7 +355,7 @@ evidence required here. These measurements use the full race engine.
 ## Motion analysis and dashboard follow-up (2026-12-17)
 
 The baseline for this pass is the **previous review build** with the
-optimizer's worker pool, the Hakuraku picker, compact traces and the
+optimizer's worker pool, the opponent team picker, compact traces and the
 first round of performance changes above. Both builds in this comparison
 include the 0.3.0 changes and use the same local engine and reference data.
 
@@ -481,7 +481,7 @@ saving the dashboards.
 
 | Workload | Previous review | Current | Speedup |
 | --- | ---: | ---: | ---: |
-| 500 races with rotating Hakuraku teams | 47.131 s | 19.316 s | 2.44× |
+| 500 races with rotating opponent teams | 47.131 s | 19.316 s | 2.44× |
 | 500 races with fixed teams | 30.202 s | 16.755 s | 1.80× |
 | 10 verified recordings, initial dashboard analysis | 10.335 s | 8.801 s | 1.17× |
 | 14 inferred recordings, initial dashboard analysis | 9.970 s | 7.537 s | 1.32× |
