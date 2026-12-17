@@ -159,9 +159,24 @@
          let (input, gate_perm) = gate_order(input)?;
          let raw_skills = match input.get("skillData") {
              Some(data) => data,
-@@ -75,6 +79,10 @@
+@@ -73,8 +77,24 @@
+             Some(bundled_geometry(spec.course_id, course_data::get_course(spec.course_id).distance as f32)?)
+         } else { None };
          let retail_sections = input.get("experimentalRetailSections").and_then(Value::as_bool) == Some(true);
-         let initialization = if input.get("experimentalRetailInitialization").and_then(Value::as_bool) == Some(true)
+-        let initialization = if input.get("experimentalRetailInitialization").and_then(Value::as_bool) == Some(true)
++        // Custom race comparisons may share skill windows and Wit draws.
++        // Their solver inventories, passive effects and start delay modifiers
++        // must still contain exactly the purchases in the current build.
++        let initialization = if let Some(rolls) = input.get("soloRolls") {
++            if !spec.solo_summary || !retail_runtime || cache.is_some() {
++                return Err("Shared solo draws require a single timed runner".into());
++            }
++            let schedule = retail_initialization::draw_schedule(rolls, 2048)?;
++            Some(retail_initialization::PreparedInitialization::for_checkout(
++                &spec.horses, course, raw_skills,
++                bundled_parameters()?.get("parameters").ok_or("Missing retail parameters")?,
++                &mut retail_initialization::SkillFactsCache::default(), spec.player_horse_index, Some(&schedule))?)
++        } else if input.get("experimentalRetailInitialization").and_then(Value::as_bool) == Some(true)
              || retail_sections || retail_runtime {
 +            if let Some(facts)=cache {
 +                Some(retail_initialization::PreparedInitialization::for_checkout(&spec.horses,course,raw_skills,
@@ -170,7 +185,7 @@
              let horses = spec.horses.iter().map(|horse| {
                  Ok(json::obj(vec![
                      ("skills", Value::Array(horse.skills.iter().map(|(sid, level, _)| json::obj(vec![
-@@ -88,15 +96,23 @@
+@@ -88,15 +108,23 @@
              }).collect::<Result<Vec<_>, String>>()?;
              Some(retail_initialization::PreparedInitialization::new(&horses, course, raw_skills,
                  bundled_parameters()?.get("parameters").ok_or("Missing retail parameters")?)?)
@@ -196,7 +211,7 @@
          self.spec.checkout = true;
          self.signature = None;
          if let Some(id) = omit {
-@@ -106,7 +122,8 @@
+@@ -106,7 +134,8 @@
              skills.remove(slot);
              self.initialization.as_mut().ok_or("Missing retail setup")?.omit_delay(i, id);
          }
@@ -206,7 +221,7 @@
      }
  
      /// Run one independent seed with every mutable solver, RNG, timer and
-@@ -118,16 +135,19 @@
+@@ -118,16 +147,19 @@
      /// `run` as the worker's reply value. Without `capture_frames` the reply
      /// carries no replay frames or frame metadata; every other key is unchanged.
      pub(crate) fn run_value(&mut self, seed: i64, capture_frames: bool) -> Result<Value, String> {
@@ -314,6 +329,47 @@
      rng: Rule30CARng,
      pub max_hp: f64,
      pub hp: f64,
+@@ -48,6 +48,8 @@
+     subpar_accept_chance: i64,
+     retail: Option<RetailHpConfig>,
+     pub last_retail_spurt_plan: Option<RetailSpurtPlan>,
++    /// Signed HP left after budgeting a full spurt at the first decision (% max HP).
++    pub first_spurt_margin: f32,
+ }
+ 
+ #[cfg(test)]
+@@ -184,6 +186,7 @@
+             subpar_accept_chance: 0,
+             retail: None,
+             last_retail_spurt_plan: None,
++            first_spurt_margin: f32::NAN,
+         }
+     }
+ 
+@@ -207,6 +210,7 @@
+             retail.guts_factor=retail.parameters.hp_guts_factor(horse.guts as f32);
+             retail.wisdom=horse.wisdom as f32;
+             self.last_retail_spurt_plan=None;
++            self.first_spurt_margin = f32::NAN;
+             return;
+         }
+         self.max_hp = 0.8 * HP_STRATEGY_COEFFICIENT[horse.strategy as usize] * horse.stamina + self.distance;
+@@ -293,7 +297,14 @@
+         if let Some(retail)=&self.retail {
+             let input=retail_spurt::Input {distance:self.distance as f32,position:pos as f32,hp:self.hp as f32,
+                 max_speed:max_speed as f32,base_speed:base_target_speed2 as f32,wisdom:retail.wisdom};
+-            let plan=retail_spurt::choose(input,retail_spurt::SearchParameters::default(),
++            let params = retail_spurt::SearchParameters::default();
++            if self.last_retail_spurt_plan.is_none() {
++                let remaining = ((input.distance - input.position) - params.buffer).max(0.);
++                let cost = self.hp_per_second(lastleg, input.max_speed as f64) as f32;
++                let needed = ((remaining as f64 / input.max_speed as f64) * cost as f64) as f32;
++                self.first_spurt_margin = (input.hp - needed) / self.max_hp as f32 * 100.;
++            }
++            let plan=retail_spurt::choose(input,params,
+                 |speed| self.hp_per_second(lastleg,speed as f64) as f32,&mut *retail.random.borrow_mut());
+             self.last_retail_spurt_plan=Some(plan);
+             return (plan.start as f64,plan.speed as f64);
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -19,6 +19,13 @@
@@ -349,17 +405,18 @@
      }
      Ok(out)
  }
-@@ -240,7 +248,8 @@
+@@ -240,7 +248,9 @@
      team_id: i64, chara_id: i64, fans: f64, wins: f64,
  }
  
 -struct RaceSpec {
 +struct RaceSpec {
++    solo_summary: bool,
 +    solo_hp_drain: u8,
      checkout: bool,
      trace_conserve_power: bool,
      experimental_later_stamina_mechanics: bool,
-@@ -301,8 +310,10 @@
+@@ -301,8 +311,10 @@
          return Err("playerHorseIndex must be an integer within the horse array.".to_string());
      }
      let player_horse_index = player_index as usize;
@@ -370,7 +427,7 @@
          let team_rank = match h.get("teamRank") {
              None => 0,
              Some(value) => value.as_f64()
-@@ -348,7 +359,14 @@
+@@ -348,7 +360,19 @@
          None => false,
          Some(value) => value.as_bool().ok_or("traceConservePower must be a boolean")?,
      };
@@ -382,11 +439,24 @@
 +            .ok_or("Expected a whole HP percentage from 0 to 30")? as u8,
 +        Some(_) => return Err("HP stress requires a solo time trial".into()),
 +    };
-+    Ok(RaceSpec { solo_hp_drain, checkout: false, trace_conserve_power, seed, player_horse_index, course_id, ground, weather, season, time, grade, is_dirt_grade, horses, wisdom_checks, experimental_grid, single_mode, experimental_later_stamina_mechanics })
++    let solo_summary = match v.get("soloSummary") {
++        None => false,
++        Some(Value::Bool(value)) if horses.len() == 1 && !compact => *value,
++        _ => return Err("Expected a single time trial runner".into()),
++    };
++    Ok(RaceSpec { solo_summary, solo_hp_drain, checkout: false, trace_conserve_power, seed, player_horse_index, course_id, ground, weather, season, time, grade, is_dirt_grade, horses, wisdom_checks, experimental_grid, single_mode, experimental_later_stamina_mechanics })
  }
  
  /// `_STRATEGY_IDS.get(spec["horses"][i]["strategy"], 2)` in Python: an
-@@ -391,6 +409,7 @@
+@@ -369,6 +393,7 @@
+ // Builder construction, mirroring race_runner._new_builder
+ 
+ struct PreparedRoster {
++    solo: advisor_batch::Solo,
+     retail_runtime: bool,
+     styles: Vec<Strategy>,
+     style_counts: [i32; 4],
+@@ -391,6 +416,7 @@
          } else { None };
          let mut styles = Vec::with_capacity(spec.horses.len());
          let mut style_counts = [0; 4];
@@ -394,7 +464,7 @@
          let mut skill_counts = BTreeMap::new();
          let mut chara_ids = BTreeSet::new();
          let mut team_totals = BTreeMap::<i64, [f64; 5]>::new();
-@@ -399,7 +418,14 @@
+@@ -399,7 +425,14 @@
              let style = Strategy::parse_str(&other.strategy_str)?;
              styles.push(style);
              style_counts[(style.base_running_style() - 1) as usize] += 1;
@@ -410,16 +480,19 @@
              for id in ids { *skill_counts.entry(id.clone()).or_insert(0) += 1; }
              chara_ids.insert(other.chara_id);
              let mut own = [0.0; 5];
-@@ -421,7 +447,7 @@
+@@ -419,9 +452,9 @@
+         for (i, horse) in spec.horses.iter().enumerate() {
+             if horse.team_id != 0 { team_stats[i] = team_totals[&horse.team_id]; }
          }
-         Ok(Self { retail_runtime, styles, style_counts, favorite_style,
+-        Ok(Self { retail_runtime, styles, style_counts, favorite_style,
++        Ok(Self { solo: Default::default(), retail_runtime, styles, style_counts, favorite_style,
              skill_counts: Rc::new(skill_counts), chara_ids: Rc::new(chara_ids), team_stats,
 -            skill_data: (0..spec.horses.len()).map(|_| Default::default()).collect() })
 +            skill_data: if spec.checkout { Vec::new() } else { (0..spec.horses.len()).map(|_| Default::default()).collect() } })
      }
  }
  
-@@ -540,7 +566,7 @@
+@@ -540,7 +573,7 @@
      b.roster_conditions(same_style_count, favorite_matches, roster.skill_counts.clone(), h.popularity,
                          roster.chara_ids.clone(), other_style_counts);
      b.race_context = race_solver::RaceContext { team_id: h.team_id, chara_id: h.chara_id, fans: h.fans, wins: h.wins, team_stats: Some(roster.team_stats[i]) };
@@ -428,7 +501,7 @@
      b.horse(desc);
      // Fully Charged is observed in Global; later stamina systems remain opt-in.
      b.with_asiwotameru();
-@@ -572,11 +598,11 @@
+@@ -572,11 +605,11 @@
  }
  
  fn run_race(spec: &RaceSpec, conditions: &'static BTreeMap<String, activation_conditions::Condition>,
@@ -442,19 +515,19 @@
      let course = course_data::get_course(spec.course_id);
      let dt=if retail_runtime {0.0666_f32 as f64} else {DT};
  
-@@ -614,7 +640,10 @@
+@@ -614,7 +647,10 @@
      for (i, h) in spec.horses.iter().enumerate() {
          let _trace = decision_trace::runner(Some(i), 0., "build");
          let mut builder = new_builder(conditions, spec.seed, i, spec, h, retail_runtime, prepared_roster)?;
 -        builder.retail_initialization=retail.map(|init|init.horses[i].clone());
-+        builder.checkout_program = fast.as_ref().is_some_and(|j| j.native_program());
++        builder.checkout_program = (spec.solo_summary && !capture_frames && cfg!(advisor_native)) || fast.as_ref().is_some_and(|j| j.native_program());
 +        // The sampled windows and Wit rolls belong to this run alone. Move
 +        // the row into the builder and return it before the field-wide pass.
 +        builder.retail_initialization = retail.as_mut().map(|init| std::mem::take(&mut init.horses[i]));
          if let Some(row)=&mut builder.retail_initialization {row.runtime_phase=retail_runtime;}
          for (skill_id, level, _is_unique) in &h.skills {
              builder.add_skill(skill_id, *level);
-@@ -759,7 +788,10 @@
+@@ -759,7 +795,10 @@
              }
          };
  
@@ -466,7 +539,7 @@
          // The null lane controller keeps this initial target throughout a
          // straight race, so both lane and target must use the actual gate.
          solver.set_starting_lane(starts[i].1);
-@@ -773,11 +805,11 @@
+@@ -773,11 +812,11 @@
      }
  
      if retail_sections || retail_runtime {
@@ -480,7 +553,7 @@
              courses.get(&spec.course_id.to_string()).ok_or("Missing retail course")?,
              parameters.get("parameters").ok_or("Missing retail parameters")?)?;
          let runtime_config=if retail_runtime {
-@@ -800,6 +832,21 @@
+@@ -800,6 +839,21 @@
                  None=>course.distance+9999.0,
              };
              if let Some(config)=&runtime_config {
@@ -502,7 +575,7 @@
                  solver.enable_retail_runtime(config.clone(),row,race_parameters::parse_ground_condition(&spec.ground)? as i32)?;
              }
          }
-@@ -819,7 +866,7 @@
+@@ -819,7 +873,7 @@
      // Snapshot adjusted initial stat ranks before runtime skill expiry/changes.
      // The result ranks treat approximately equal float stats as ties and
      // resolve those by gate identity, including one-ULP mood differences.
@@ -511,7 +584,7 @@
          let mut order: Vec<usize> = (0..solvers.len()).collect();
          let value = |i: usize| {
              let s = &solvers[i];
-@@ -844,6 +891,15 @@
+@@ -844,6 +898,19 @@
      }
  
      let n = field.n;
@@ -524,10 +597,20 @@
 +            ]));
 +        }
 +    }
++    let native = if spec.solo_summary && !capture_frames && !spec.checkout && !startup_pass
++        && !spec.single_mode && !spec.trace_conserve_power && retail_runtime && retail_sections {
++        prepared_roster.as_mut().and_then(|cache| cache.solo.run(&field, spec, dt as f32))
++    } else { None };
      let mut rushing_scores: Vec<_> = (0..n).map(|_| stadium_score::RushingScore::new()).collect();
      let mut positioning_scores: Vec<_> = (0..n).map(|_| stadium_score::PositioningScore::new()).collect();
      let score_styles: Vec<_> = field.solvers.iter().map(|s| s.borrow().horse.strategy.base_running_style()).collect();
-@@ -887,12 +943,15 @@
+@@ -883,16 +950,20 @@
+     // The checkout worker always runs a full retail lineup. Only one
+     // runner needs stadium scores, and no replay/duel telemetry is emitted.
+     // Keep the exact field update, initial gate order and f32 finish clock.
+-    let mut first_spurt = None;
++    let mut first_spurt = None;
++    let mut finish_hp = None;
      if spec.checkout {
          let player = spec.player_horse_index;
          let peers: Vec<_> = (0..n).filter(|&j| j != player && score_styles[j] == score_styles[player]).collect();
@@ -543,12 +626,28 @@
              field.competition_starts.borrow_mut().clear();
              let s = field.solvers[player].borrow();
              rushing_scores[player].update(s.is_kakari, dt);
-@@ -913,10 +972,18 @@
+@@ -904,7 +975,8 @@
+             for (i, cell) in field.solvers.iter().enumerate() {
+                 let pos = cell.borrow().pos;
+                 if pos > course.distance && finished[i].is_none() {
+-                    remaining -= 1;
++                    remaining -= 1;
++                    if i == player { finish_hp = Some(s.hp.hp_ratio_remaining()); }
+                     finished_step[i] = Some(end as f64);
+                     finished[i] = Some(retail_physics::finish_time(end, dt as f32,
+                         prev_pos[i] as f32, pos as f32, course.distance as f32) as f64);
+@@ -913,10 +985,23 @@
              t = end as f64;
          }
      }
+-    while !spec.checkout && finished.iter().any(|f| f.is_none()) && t < MAX_RACE_SECONDS {
++    let mut solo_empty_m = -1_f32;
++    let distance = course.distance as f32;
++    let checkpoints = [150., distance * 5. / 12., distance * 2. / 3., distance * 5. / 6.];
++    let mut splits = [0_f32; 4];
++    let mut next_split = 0;
 +    let mut hp_drain_pending = spec.solo_hp_drain != 0;
-     while !spec.checkout && finished.iter().any(|f| f.is_none()) && t < MAX_RACE_SECONDS {
++    while native.is_none() && !spec.checkout && finished.iter().any(|f| f.is_none()) && t < MAX_RACE_SECONDS {
          active.clear();
          active.extend((0..n).filter(|&i| finished[i].is_none()));
          for &i in &active { prev_pos[i] = field.solvers[i].borrow().pos; }
@@ -562,7 +661,85 @@
          let visited = if retail_runtime { &all_indices } else { &active };
          // Score observers see the cached ranks before CalcHorseOrder, and
          // the newly committed phase from each horse's Update.
-@@ -1029,6 +1096,7 @@
+@@ -927,6 +1012,19 @@
+         field.step_all(dt, visited);
+         for &i in visited {
+             let s = field.solvers[i].borrow();
++            if spec.solo_summary {
++                if finish_hp.is_none() && s.pos > course.distance {
++                    finish_hp = Some(s.hp.hp_ratio_remaining());
++                }
++                if solo_empty_m < 0. && s.retail.as_ref().is_some_and(|r| r.hp_empty_on_race) {
++                    solo_empty_m = (distance - s.pos as f32).max(0.);
++                }
++                if next_split < checkpoints.len() && s.pos as f32 > checkpoints[next_split] {
++                    splits[next_split] = retail_physics::finish_time(t as f32 + dt as f32,
++                        dt as f32, prev_pos[i] as f32, s.pos as f32, checkpoints[next_split]);
++                    next_split += 1;
++                }
++            }
+             rushing_scores[i].update(s.is_kakari, dt);
+             positioning_scores[i].update(s.retail.as_ref().map_or(s.phase, |r| r.phase as i32), Some(leaders[i]));
+         }
+@@ -1012,6 +1110,57 @@
+         }
+     }
+ 
++    if spec.solo_summary && !capture_frames && !spec.checkout {
++        // Match replay first-cast timing. Pending effects do not have
++        // an expiry event yet, and a real skill may fire several times.
++        let mut first = BTreeMap::<i64, f64>::new();
++        for event in skill_events.borrow().iter() {
++            if let (Some(id), Some(at)) = (event.get("skillId").and_then(Value::as_i64),
++                                             event.get("t").and_then(Value::as_f64)) {
++                first.entry(id).and_modify(|t| *t = t.min(at)).or_insert(at);
++            }
++        }
++        for (&(_, id), &(at, _, _, _)) in pending_skills.borrow().iter() {
++            first.entry(id).and_modify(|t| *t = t.min(at)).or_insert(at);
++        }
++        let (seconds, empty, health, splits) = if let Some(ref records) = native {
++            for &(id, at) in &records.events {
++                first.entry(id).and_modify(|t| *t = t.min(at)).or_insert(at);
++            }
++            finish_hp = Some(records.finish_hp as f64);
++            (records.seconds, Value::Bool(records.empty), records.health, records.splits)
++        } else {
++            let s = field.solvers[0].borrow();
++            let margin = match &s.hp {
++                hp_policy::HpPolicy::Game(hp) => hp.first_spurt_margin,
++                _ => f32::NAN,
++            };
++            (finished[0].unwrap(), s.retail.as_ref()
++                .map_or(Value::Null, |r| Value::Bool(r.hp_empty_on_race)), [margin, solo_empty_m], splits)
++        };
++        let mut row = vec![json::num(seconds), empty,
++            json::num(spec.solo_hp_drain as f64)];
++        for (id, at) in first {
++            row.push(json::num(id as f64));
++            row.push(json::num(at));
++        }
++        let mut result = vec![
++            ("seed", json::num(spec.seed as f64)),
++            ("solo", Value::Array(row)),
++            ("nativeSolo", Value::Bool(native.is_some())),
++        ];
++        if splits[3] > 0. {
++            result.push(("splits", Value::Array(splits.iter().map(|&v| json::num(v as f64)).collect())));
++        }
++        if let Some(ratio) = finish_hp {
++            result.push(("finishHp", json::num((ratio * 10000.).round())));
++        }
++        if health[0].is_finite() {
++            result.push(("reserve", json::num(health[0] as f64)));
++            result.push(("emptyAt", json::num(health[1] as f64)));
++        }
++        return Ok(json::obj(result));
++    }
+     // If the player never entered her own last-spurt phase before the race
+     // ended (MAX_RACE_SECONDS or an HP-exhaustion edge case) -- fall back to
+     // the finish time to preserve this telemetry field's numeric contract.
+@@ -1029,14 +1178,16 @@
      if spec.checkout {
          let i = spec.player_horse_index;
          let s = field.solvers[i].borrow();
@@ -570,16 +747,18 @@
          let ids = std::mem::take(&mut *activations.borrow_mut());
          return Ok(json::obj(vec![
              ("results", Value::Array(order_index.iter().map(|&rank| json::num(rank as f64)).collect())),
-@@ -1036,7 +1104,7 @@
+             ("activated", Value::Array(ids)),
              ("time", json::num(finished[i].unwrap())),
-             ("spurt", Value::Bool(first_spurt.unwrap_or(false))),
+-            ("spurt", Value::Bool(first_spurt.unwrap_or(false))),
++            ("spurt", Value::Bool(first_spurt.unwrap_or(false))),
++            ("finishHp", finish_hp.map(json::num).unwrap_or(Value::Null)),
              ("empty", Value::Bool(s.retail.as_ref().is_some_and(|r| r.hp_empty_on_race))),
 -            ("start", json::num(retail.map_or(s.start_delay, |init| init.horses[i].start_delay as f64))),
 +            ("start", json::num(retail.as_ref().map_or(s.start_delay, |init| init.horses[i].start_delay as f64))),
              ("phases", Value::Array(positioning_scores[i].phases.iter().map(|&p| json::num(p as f64)).collect())),
              ("rush", json::num(s.temptation_count as f64)),
              ("penalty", json::num(rushing_scores[i].count as f64)),
-@@ -1053,7 +1121,7 @@
+@@ -1053,7 +1204,7 @@
              ("gutsOrder", json::num(if retail_runtime { parameter_orders[0][i] as f64 } else { 0. })),
              ("wizOrder", json::num(if retail_runtime { parameter_orders[1][i] as f64 } else { 0. })),
              ("hpEmptyOnRace", s.retail.as_ref().map_or(Value::Null, |r| Value::Bool(r.hp_empty_on_race))),
@@ -588,7 +767,7 @@
              ("lastSpurtStartDistance", json::num(last_spurt)),
              ("actualLastSpurtStartTime", s.actual_last_spurt_start_time.map(json::num).unwrap_or(Value::Null)),
              ("actualLastSpurtStartDistance", s.actual_last_spurt_start_distance.map(json::num).unwrap_or(Value::Null)),
-@@ -1198,6 +1266,12 @@
+@@ -1198,6 +1349,12 @@
              map.insert("experimentalGridVersion".to_string(), json::num(1.0));
          }
      }
@@ -601,7 +780,7 @@
      match frames.finish()? {
          _ if !capture_frames => Ok(result),
          replay_worker::CollectedFrames::Numeric(frames) => Ok(encode_frames(result, frames, retain_all_frames)),
-@@ -1331,7 +1405,8 @@
+@@ -1331,7 +1488,8 @@
          Some(h) => h,
          None => return Ok((spec, None)),
      };
@@ -611,7 +790,20 @@
      let mut perm: Vec<usize> = (0..horses.len()).collect();
      perm.sort_by(|&a, &b| key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal));
      if perm.iter().enumerate().all(|(i, &p)| i == p) {
-@@ -1585,7 +1660,7 @@
+@@ -1546,6 +1704,12 @@
+     conditions: &'static BTreeMap<String, activation_conditions::Condition>, last_skill_data: &mut Option<Value>,
+     skill_facts: &mut retail_initialization::SkillFactsCache,
+     replay_worker: Option<&mut replay_worker::ReplayWorker>) -> Result<Value, String> {
++    // A single request, a cache miss and a parallel sample must honor
++    // the same schedule. Never fall back to unpaired results on an error.
++    if spec_json.get("soloRolls").is_some() {
++        let seed = spec_json.get_i64("seed")?;
++        return PreparedRace::prepare(spec_json, None)?.run_value(seed, capture_frames);
++    }
+     let _trace_session = decision_trace::Session::new(spec_json.get("decisionTrace").and_then(Value::as_bool) == Some(true), spec_json.get("traceDiagnostics").and_then(Value::as_bool) == Some(true));
+     // v23: the retail runtime runs the field in gate order (see gate_order).
+     let (spec_json, gate_perm) = gate_order(spec_json)?;
+@@ -1585,7 +1749,7 @@
              course_data::get_course(spec.course_id).distance as f32)?)
      } else {None};
      let retail_sections=spec_json.get("experimentalRetailSections").and_then(Value::as_bool)==Some(true);
@@ -620,7 +812,7 @@
          let input_horses:Vec<_>=spec.horses.iter().map(|horse| json::obj(vec![
              ("skills",Value::Array(horse.skills.iter().map(|(sid,level,_)|json::obj(vec![
                  ("skill_id",json::num(sid.parse::<f64>().unwrap_or(0.0))),
-@@ -1610,7 +1685,7 @@
+@@ -1610,7 +1774,7 @@
      } else {None};
      let retain_all_frames = spec_json.get("retainAllFrames").and_then(Value::as_bool)==Some(true);
      let encoder = if retain_all_frames && capture_frames && gate_perm.is_none() { replay_worker } else { None };
@@ -671,7 +863,17 @@
      pub fn other_advantage_active(&self, owner: &RaceSolver, kind: i32) -> bool {
          let index = owner.field_index.unwrap();
          self.previous_advantage_activations.borrow().iter().any(|&(i, ability)| i != index
-@@ -771,6 +779,9 @@
+@@ -424,6 +432,9 @@
+                     && cached.contains(&(if i < index { i } else { i - 1 }))).take(limit).collect()
+             }
+             4 => order.iter().copied().filter(|&i| i != index && self.visible(owner, &self.solvers[i].borrow())).take(limit).collect(),
++            // Ever Supreme's detail 5 is an exclusive rank bound. Choose
++            // ranks 1..4 first, then apply normal team and immunity rules.
++            7 if value == 5 => order.iter().take(4).copied().filter(|&i| i != index).collect(),
+             9 => ahead.into_iter().take(limit).collect(),
+             10 => behind.into_iter().take(limit).collect(),
+             19 | 20 => {
+@@ -771,6 +782,9 @@
          // effect can still observe restoration of the forward group.
          // Once restored, late ticks need neither allocation nor style scans.
          if previous.is_some() && section as f32 >= end && !self.pm_handed.get() { return; }
@@ -1063,6 +1265,28 @@
              self.skill_detail_events.push((skill_id.to_string(), detail_index, self.accumulatetime.get()));
              self.skill_target_events.push((skill_id.to_string(), detail_index, self.accumulatetime.get(), targets));
          }
+@@ -3329,6 +3421,21 @@
+     }
+ 
+     #[test]
++    fn top_four_targets_exclude_owner_and_teammates_without_backfill() {
++        let mut runners: Vec<_> = (0..9).map(|n| solver(100.0 - n as f64, 0.0)).collect();
++        runners[1].race_context.team_id = 12;
++        runners[6].race_context.team_id = 12;
++        let field = RaceField::new(runners);
++        let effect = SkillEffect { effect_type: SkillType::CurrentSpeed, base_duration: 5.0,
++            modifier: -0.05, value_usage: 1, duration_usage: 1, additional_activate: 0,
++            target: 7, target_value: 5, leader_bonus: 0.0, target_is_debuff: true };
++        for (owner, expected) in [(8,vec![0,1,2,3]), (6,vec![0,2,3]), (3,vec![0,1,2])] {
++            let mut runner = field.solvers[owner].borrow_mut();
++            assert_eq!(field.skill_targets(&mut runner, &effect, effect.modifier), expected);
++        }
++    }
++
++    #[test]
+     fn random_target_selection_precedes_random_ability_value() {
+         for seed in 1..32 {
+             let field = RaceField::new(vec![solver(100.0, 0.0), solver(99.0, 0.0), solver(98.0, 0.0)]);
 --- a/src/race_solver_builder.rs
 +++ b/src/race_solver_builder.rs
 @@ -49,6 +49,7 @@
@@ -1762,3 +1986,20 @@
      }
  
      /// The prepared reply for `request`, or `None` for the per-request path.
+@@ -200,11 +205,14 @@
+ fn serve(jobs: mpsc::Receiver<(Arc<Job>, mpsc::Sender<Reply>)>) {
+     let mut setups = SetupCache::default();
+     let mut metadata = String::new();
+-    for (job, replies) in jobs {
++    for (job, replies) in jobs {
++        // A job holds exactly one immutable setup. Avoid deep-cloning
++        // and comparing its skill table for every single seed.
++        let mut prepared = setups.race(&job.request, true);
+         loop {
+             let index = job.next.fetch_add(1, Ordering::Relaxed);
+             let Some(seed) = job.seeds.get(index) else { break };
+-            let reply = setups.reply(&with_seed(&job.request, seed), true, job.capture_frames)
++            let reply = seed.as_i64().and_then(|n| prepared.as_mut()?.run_value(n, job.capture_frames).ok())
+                 .map(|mut reply| encode(&mut reply, job.binary, &mut metadata));
+             if replies.send((index, reply)).is_err() { break; }
+         }

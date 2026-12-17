@@ -149,6 +149,15 @@ def sufficient(meta):
             sample==min(total,MAX_TEAMS))
 
 
+def missing_skills(meta):
+    """Per-skill team counts use integer keys on download, strings on disk."""
+    counts = meta.get('missing')
+    if not isinstance(counts,dict):
+        return {}
+    return {str(skill):count for skill,count in counts.items()
+            if re.fullmatch(r'[1-9][0-9]{0,9}',str(skill)) and type(count) is int and count>0}
+
+
 def needs_refresh(meta, manual=False):
     # An explicit check can pick up the last publication even on the same day.
     return manual or not sufficient(meta) or not fresh(meta)
@@ -208,7 +217,10 @@ def refresh(definitions,fetch=request,*,local=False,event='cm23',page_offsets=No
         if (meta.get('event')==event and not meta.get('local') and
                 snapshot_date(meta.get('snapshot',''))>snapshot_date(sid)):
             raise ValueError('The published opponent snapshot is older than the saved one')
-        if (meta.get('event') == event and sufficient(meta) and
+        # The disk cache keeps only playable teams. A new catalog can make
+        # previously rejected trios playable even after an event closes.
+        newly_supported = any(skill in definitions for skill in missing_skills(meta))
+        if (meta.get('event') == event and sufficient(meta) and not newly_supported and
                 meta.get('snapshot') == sid and meta.get('source') == source_hash):
             return dict(cached, meta=dict(meta, checkedAt=datetime.now(timezone.utc).isoformat()))
     def page(offset,limit=PAGE_SIZE):

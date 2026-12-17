@@ -1,11 +1,12 @@
 import {evolutionFor} from './installed-master';
 import {tier} from './advisor-custom';
+import type {SearchScore} from './advisor-impact';
 import {skillName,type ReferenceData} from './reference';
 
 export type Choice={
   extra?:boolean;coverage?:number;fixed?:boolean;award?:number;display:number;native:boolean;
   id:number;group:number;base:number;price:number;hint:number;gold:boolean;
-  evo:number|null;recorded:boolean;conflict:string|null
+  evo:number|null;recorded:boolean;conflict:string|null;via?:number
 };
 export type Requirement={description:string;total_count:number;current_count:number;projected_count?:number};
 export type Evolution={
@@ -21,6 +22,75 @@ export function selectTier(offers:Choice[],ids:number[],choice:Choice){
   const family=new Set(offers.filter(c=>c.group===choice.group).map(c=>c.id));
   const rest=ids.filter(id=>!family.has(id));
   return ids.includes(choice.id)?rest:[...rest,choice.id];
+}
+
+export type SameBoost=[number,number];
+
+// Match the build being viewed, including the tier already owned. Each edit
+// preserves a whole checkout. Never overwrite a different purchase in the
+// cheaper skill's family, or offer a move that breaks the current rules.
+export function cheaperBoost(pairs:SameBoost[]|undefined,offers:Choice[],ids:number[],locked:number[],excluded:number[],remaining:number){
+  if(!pairs?.length||!ids.length)return;
+  const selected=new Set(ids);
+  if(locked.some(id=>!selected.has(id))||excluded.some(id=>selected.has(id)))return;
+  const byId=new Map(offers.map(c=>[c.id,c]));
+  if(ids.some(id=>!byId.has(id)))return;
+  const used=new Set(ids.map(id=>byId.get(id)?.group));
+  const picked=ids.map(id=>byId.get(id)!);
+  const before=shopBudget(offers,picked,remaining,locked,excluded);
+  let best:{from:Choice;to:Choice;saved:number;ids:number[];unlocks:Choice[]}|undefined;
+  for(const [a,b] of pairs){
+    if(!selected.has(a)||locked.includes(a)||excluded.includes(b))continue;
+    const from=byId.get(a),to=byId.get(b);
+    if(!from||!to||from.conflict||to.conflict||used.has(to.group)||from.price<=to.price)continue;
+    const saved=from.price-to.price;
+    if(best&&saved<=best.saved)continue;
+    const next=ids.map(id=>id===a?b:id);
+    const after=shopBudget(offers,next.map(id=>byId.get(id)!),remaining+saved,locked,excluded);
+    // Only count a purchase that was out of reach before this swap.
+    // Exclude the traded families and unresolved conditional offers.
+    const unlocks=offers.filter(c=>c.group!==from.group&&c.group!==to.group&&!c.conflict&&!c.via&&
+      after.affordable.has(c.id)&&!before.affordable.has(c.id));
+    if(unlocks.length)best={from,to,saved,ids:next,unlocks};
+  }
+  return best;
+}
+
+// An experiment for My Build, never an additive prediction. Restrict this to
+// directly measured speed skills. Leave trigger chains and evolutions to the
+// full optimizer. Require an extra purchase the original list could not fund.
+export function fundedSwap(offers:Choice[],ids:number[],locked:number[],excluded:number[],remaining:number,
+    scores:Record<number,SearchScore>,speed:(id:number)=>boolean){
+  if(remaining<0||!ids.length||locked.some(id=>!ids.includes(id))||excluded.some(id=>ids.includes(id)))return;
+  const selected=offers.filter(c=>ids.includes(c.id));
+  if(selected.length!==ids.length)return;
+  const used=new Set(selected.map(c=>c.group));
+  const allowed=offers.filter(c=>{
+    const s=scores[c.id];
+    return !c.conflict&&!c.via&&!c.evo&&!excluded.includes(c.id)&&!locked.includes(c.id)&&
+      s?.activated>0&&s.pairs>=30&&!s.traffic&&s.score>1.96*s.se&&speed(c.id);
+  });
+  const candidates=allowed.filter(c=>!used.has(c.group));
+  const additions=candidates.filter(c=>c.price>remaining).sort((a,b)=>scores[b.id].score-scores[a.id].score);
+  if(!additions.length)return;
+  let best:{from:Choice;to:Choice;extra:Choice;ids:number[];priority:number}|undefined;
+  for(const from of allowed){
+    if(!ids.includes(from.id))continue;
+    const base=scores[from.id].score;
+    for(const to of allowed){
+      if(to.price>=from.price||used.has(to.group)&&from.group!==to.group)continue;
+      const gap=base-scores[to.id].score;
+      // Similar average effect is a reason to compare, not proof of equivalence.
+      if(Math.abs(gap)>Math.max(.002,.08*base))continue;
+      const budget=remaining+from.price-to.price;
+      const extra=additions.find(c=>c.group!==to.group&&c.price<=budget);
+      if(!extra)continue;
+      const priority=scores[extra.id].score-Math.max(0,gap);
+      if(priority<=0||best&&best.priority>=priority)continue;
+      best={from,to,extra,priority,ids:[...ids.map(i=>i===from.id?to.id:i),extra.id]};
+    }
+  }
+  return best;
 }
 
 // An evolution is a choice of form. Only its gold endpoint costs SP.

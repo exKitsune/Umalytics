@@ -1,7 +1,7 @@
 import type {ReferenceData} from '../data/reference';
 import {catalog} from '../data/catalog';
 import {skillCost} from '../data/skill-cost';
-import {addOffer,available,hintDiscount,offerPrice,priceSteps,tier,type SandboxRunner} from '../data/advisor-custom';
+import {addOffer,available,hintDiscount,manualOffer,offerPrice,priceSteps,tier,type SandboxRunner} from '../data/advisor-custom';
 import {normalizeText,similarity,skillCandidates,reviewSkillCandidates,type SkillChoice} from './recognition';
 
 export interface OfferReading {
@@ -117,6 +117,7 @@ export function applySelection(d:SandboxRunner,review:ShopReview){
   for(const r of rows){
     const t=tier(r.id!),o=byGroup.get(t.group);
     if(!o)continue;
+    manualOffer(o,r.id!);
     if(t.rarity===1&&tier(o.id).rarity===2)o.white=r.hint!;
     else o.hint=r.hint!;
   }

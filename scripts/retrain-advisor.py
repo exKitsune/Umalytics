@@ -233,7 +233,9 @@ def stage(args,plan):
     print('Candidate SHA-256',sha(model))
     if args.command=='verify':
         if sha(model)!=plan['model']:
-            raise ValueError('Refit differs from the released model.')
+            if sha(fit.train(*dataset,False,legacy=True))!=plan['model']:
+                raise ValueError('Refit differs from the released model.')
+            print('Matched the older rounded export. New candidates use exact thresholds.')
         print('Reproduced the active model.')
         return
     folder = args.output.resolve()

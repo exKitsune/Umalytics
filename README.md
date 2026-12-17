@@ -46,7 +46,12 @@ The scan checks exact replay matches and previews missing races. Recovery adds
 new files and preserves existing captures. Select a race split to seek the replay.
 
 **Advisor → Custom** lets you enter a runner or import English screenshots with
-local OCR. Include skill selection screenshots to capture offers, hints and
+local OCR. When you pick an outfit, the shop starts with its Potential 5
+skills. You can change Potential and add or edit hints. The simulator equips
+the highest natural tier in each family. You can replace any of these skills.
+Imported runners keep their own inventories.
+
+Include skill selection screenshots to capture offers, hints and
 remaining SP. Scroll between screenshots and keep the Skill Points bar visible
 in at least one. Review stats, outfit, strategy, learned skills and Fast Learner.
 A shop alone updates your draft. A profile alone starts at zero SP. Gold skills
@@ -87,8 +92,8 @@ counts cover the same outfit across the loaded dataset before rival filters.
 
 Choose an event and strategy for Champions Meeting. It defaults to **Runner
 wins**. Team Trials uses a distance category and strategy to maximize runner
-points. Custom race uses solo timing with your course, conditions, mood and
-optional HP drain. League of Heroes is disabled for now.
+points. Custom race estimates competition from the course, conditions, field
+size and strategies you choose. League of Heroes is disabled for now.
 For model maintenance, see [Retraining Advisor after a Champions Meeting](docs/advisor-retraining.md).
 
 Advisor matches opponents to the selected event. Where an event has no
@@ -196,8 +201,9 @@ popup to keep the download running in Advisor, or cancel to stop before
 the search. Optimization starts as soon as the teams are ready.
 
 The desktop client reuses each dataset for 24 hours. The next optimization
-checks the manifest and only downloads teams again if the snapshot changed
-or the cache is incomplete. Opening Advisor and switching events read local
+checks the manifest. It downloads teams again if the snapshot changed, the
+cache is incomplete, or an engine update added support for skills that kept
+teams out of the saved dataset. Opening Advisor and switching events read local
 data only. Choose **Use saved teams** to skip a check for the current
 dataset, or use the same action during a download to start with the saved copy.
 **Filters → Check for updates** checks even within 24 hours and after an event ends.
@@ -209,19 +215,40 @@ Team Trials and Custom race run offline without loading CM opponents.
 Switching back to CM reuses the last validated snapshot when the file contents,
 event, layout and simulator catalog still match.
 
-Choose **Custom race** or **Solo time trial** under the CM objective
-to optimize offline. Advisor ranks builds by average finish time and shows
-how often skills activate and when they first trigger. The runner starts
-alone in gate 1 with first popularity and a fixed mood. There is no traffic,
-so passing and position skills can behave differently from a full race.
-Use the results to compare builds on the selected course, not to predict wins.
+**Custom race** works offline. **Expected field size** counts everyone,
+including your runner and any teammates. Choose 2–18 runners, then pick a
+strategy mix or set the runners you know. **Auto** uses the local outfit
+catalog to estimate the remaining strategies. **Field strength** adjusts
+estimated opportunities for conditional skills when the other runners have
+different stats, skills and evolutions. Use **Typical** if unsure.
+If a CM has no matching data,
+**Use this course in Custom race** carries over the track and conditions.
 
-**HP drain** removes up to 30% of max HP in one hit at halfway. A typical
+GlobalSim times your runner on the chosen course. Advisor estimates which
+skills can activate in company, including rank requirements, passes, blocking
+and linked activations. **Balanced** weighs the whole build. **Consistent**
+gives more weight to avoiding exhaustion and slow finishes. **High roll**
+favors the fastest tenth of runs. The results distinguish measured solo
+times from estimated chances of activating in the pack. Neither is a win rate.
+
+**Stamina pressure** defaults to Auto. Use a known number of rival debuffers
+to adjust the value of recovery and compare exhaustion estimates in traffic.
+With Auto, the range on each build spans the displayed debuffer counts.
+**HP drain** tests a fixed loss of up to 30% of max HP at halfway. A typical
 white stamina debuff drains 1% and a gold one 3%. Timing and strength vary
-by skill. Advisor repeats the finalists without the hit on the same seeds.
-Compare exhaustion and average time to see how much the hit costs.
-**Best 10%** averages the fastest tenth of finishes. Skills that never
-triggered show **No solo activations**. Test traffic skills against opponents.
+by skill. Each finalist also runs without the hit on the same seeds.
+Open **Why this skill?** to check what changed when it was removed.
+Test up to six purchases together to see when skills help each other
+activate or overlap. Compare a swap on the same draws. The field estimate
+can favor a different purchase from the one with the fastest solo time.
+
+[Custom race methods, checks and retraining](docs/advisor-solo.md)
+covers the data behind these estimates and the limits of the model.
+
+In a close CM comparison, **Rematch** runs 20,000 fresh races per build.
+Each race uses the same teammates and opponents for both builds. Switch
+between the original and new results without changing the ranking.
+[How to read the comparison](docs/advisor-transfer.md#precision-of-a-close-comparison)
 
 The [100-ace comparison](docs/advisor-cross-engine.md) runs the same purchases
 through GlobalSim and uma.moe Team Compare. For close **Runner wins** results,

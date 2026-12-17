@@ -102,7 +102,7 @@ def estimate(x, y, local):
     return lgb.train(params, lgb.Dataset(x, label=y), num_boost_round=115 if local else 110)
 
 
-def encode(booster, names):
+def encode(booster, names, *, legacy=False):
     """Numeric split or leaf. No pickled objects or native runtime dependency."""
     used = [i for i, n in enumerate(booster.feature_importance()) if n]
 
@@ -111,13 +111,35 @@ def encode(booster, names):
             return round(node['leaf_value'], 8)
         if node['decision_type'] != '<=':
             raise ValueError('Only numeric splits are supported.')
-        return [used.index(node['split_feature']), round(node['threshold'], 8),
+        # Splits at -1e-35 intentionally separate a missing marker (-1)
+        # from a real zero. Rounding to -0.0 sends every zero the wrong way.
+        threshold = node['threshold']
+        if legacy:
+            threshold = round(threshold, 8)
+        return [used.index(node['split_feature']), threshold,
                 visit(node['left_child']), visit(node['right_child'])]
 
     return [names[i] for i in used], [visit(t['tree_structure']) for t in booster.dump_model()['tree_info']]
 
 
-def train(base, measured, labels, groups, validate):
+def verified(booster, names, x, *, raw_score=False):
+    """Compare the actual client evaluator against the native model on every row."""
+    from advisor_personalize import predict
+    features, trees = encode(booster, names)
+    model = dict(features=features, trees=trees)
+    rows = x[:, [names.index(k) for k in features]]
+    actual = np.fromiter((predict(model, dict(zip(features, row.tolist()))) for row in rows),
+                         dtype=float, count=len(x))
+    expected = booster.predict(x, num_threads=3, raw_score=raw_score)
+    gap = float(np.max(np.abs(actual-expected)))
+    # Only leaf rounding is permitted. Reject even a single branch mismatch.
+    if not np.isfinite(gap) or gap>len(trees)*5.01e-9:
+        raise ValueError(f'Export differs from the fitted model by {gap}.')
+    print('Verified', len(x), 'predictions, max error', round(gap, 10), flush=True)
+    return features, trees
+
+
+def train(base, measured, labels, groups, validate, *, legacy=False):
     # Time and placement are low-variance signals. Flip the sign of wins
     # since the worker stores the control outcome minus treatment.
     solo = -labels[:, 1]
@@ -148,7 +170,11 @@ def train(base, measured, labels, groups, validate):
             if key == 'RACE':
                 pilot = .65*x[:, columns.index('win_delta')] + .35*x[:, columns.index('team_delta')]
                 print('Raw pilot RMSE', round(float(np.mean((pilot-y)**2)**.5), 6))
-        columns, trees = encode(estimate(x, y, local), columns)
+        model = estimate(x, y, local)
+        if legacy:
+            columns, trees = encode(model, columns, legacy=True)
+        else:
+            columns, trees = verified(model, columns, x)
         text += '\n'+key+' = {\n    "features": '+repr(columns)+',\n    "trees": [\n'
         text += ''.join('        '+repr(t)+',\n' for t in trees) + '    ],\n}\n'
     return text.encode('utf8')
@@ -163,11 +189,15 @@ def main():
     dest.add_argument('--check', action='store_true')
     dest.add_argument('--output', type=Path)
     args = parser.parse_args()
-    model = train(*dataset(args.inputs, set(args.events)), args.validate)
+    data = dataset(args.inputs, set(args.events))
+    model = train(*data, args.validate)
     print('Model SHA-256', hashlib.sha256(model).hexdigest())
     if args.check:
         if model != (ROOT/'desktop'/'advisor_estimator.py').read_bytes().replace(b'\r\n', b'\n'):
-            raise SystemExit('Model differs from the installed version.')
+            # Previously published trees remain reproducible during migration.
+            if train(*data, False, legacy=True) != (ROOT/'desktop'/'advisor_estimator.py').read_bytes().replace(b'\r\n', b'\n'):
+                raise SystemExit('Model differs from the installed version.')
+            print('Matched the older rounded export. New candidates use exact thresholds.')
     else:
         args.output.write_bytes(model)
 

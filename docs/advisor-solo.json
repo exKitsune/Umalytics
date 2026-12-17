@@ -1,0 +1,114 @@
+{
+  "catalog": "3cd66c8f8527a7d7ef879f471fec81f8242ff6d711b070a1c8630782b795c050",
+  "corpora": {
+    "18": "52137e87f38b1f8e53b2786b88293a78db65553eb5dd0c18ee33358fa2259ff6",
+    "19": "c50080a52c4f466476e114029185c4a50b4697f477e0b513afd0f7450f4f8f36",
+    "20": "9be5dcdd9746807901798bb450a6e1f2c3cb745c5fd27531ac651e96dd24d63b",
+    "21": "da79e7e3b47b1b7e20d58c17dd938ca6eec9710967d067c45a4d52689dda1817",
+    "22": "f0920942f86356c5ab7ee2b32d00fb415eb0a4776668d88be557b6165acda0f2",
+    "23": "eb8ecc07f163905faa9715407b8a0e198ec00f5da2ecde88004172e8c53c544a"
+  },
+  "models": {
+    "advisor_solo_chain_model.py": "b3a5f5f7af3fb0d2ad1957661515f0d83ca27490dfce67bb63484cff75a789c0",
+    "advisor_solo_endurance_model.py": "4a94ec1a4abdf25fc79ac425f5bc4249ee26dba5ed890d4ee1e6b2b46c65d77a",
+    "advisor_solo_field_model.py": "f3dd2d8771ab395e0a0b2844a5c131f8b38cec54e6783bb6d33fa103ee557c8c",
+    "advisor_solo_model.py": "0676e8fb6efa60f64a5f82e5e30b6484cce104b144acdebaa63936d6189fc2e0",
+    "advisor_solo_position_model.py": "602d49f85efa908d00b8be28ebcb08994d216f69cae31e82c49c13c57fcb16da",
+    "advisor_solo_pressure.py": "8b47b64f1f92d500f44990ac3fcf32e585df2318cb3dfe13ad1c2d1d06a5159b",
+    "advisor_solo_rank.py": "482a612b5d4aaa8ce05b070ee4fa4d916c13947af9dc972df012f4e0560576b6",
+    "advisor_solo_strength_model.py": "c376d0579137eb4d36ebffcbc142cc4ed887462fd93d536868e2670f87ed9be2"
+  },
+  "panels": {
+    "competition": {
+      "bytes": 7650314,
+      "files": 1057,
+      "sha256": "6929c9bd09d22769030377a20cdeb25b36a2bb74e811147f41498ba19be128e9"
+    },
+    "contrast": {
+      "bytes": 68409051,
+      "files": 1584,
+      "sha256": "abc6639f8fc51f8baa1d3485c3266c4ca47547d06c47094c699c42cabf746af1"
+    },
+    "courses": {
+      "bytes": 16371269,
+      "files": 528,
+      "sha256": "611074874702efdc671e8d16764b411717648dbb63b34c808b41b44d784de8ae"
+    },
+    "development": {
+      "bytes": 104417104,
+      "files": 528,
+      "sha256": "c640d119853ef57b18663cf76552e7f9d6025846b54080132ff16c0d8ccf28b6"
+    },
+    "extra-stamina": {
+      "bytes": 3620984,
+      "files": 2417,
+      "sha256": "20068752eb3deeb98c57214f66941f5ba47a2aafe3399ebcd4bf877fa80b5c4d"
+    },
+    "fields": {
+      "bytes": 3712707,
+      "files": 2417,
+      "sha256": "7cf0151342308c42204765def84b1c4127294c386ecf799b4c3899b1c971b659"
+    },
+    "kits": {
+      "bytes": 6162103,
+      "files": 111,
+      "sha256": "1553a7d4bf5eb3655e6dea3927d681a6d5245cc668adb4986a564fc9818f8b8e"
+    },
+    "outcomes": {
+      "bytes": 2076230,
+      "files": 528,
+      "sha256": "4027c21e0e3f32cee91d767651b85d9039808d9bb0e5e8350dd434415a3a69e5"
+    },
+    "packs": {
+      "bytes": 9892164,
+      "files": 528,
+      "sha256": "7b527591234e0df80a41e79d536040badb0ee199e137b2f04c03f980f8c048b8"
+    },
+    "resilience": {
+      "bytes": 12666863,
+      "files": 1056,
+      "sha256": "0884124b45c9a755983d51ba1ea4ed08e1c435af36bae545ce5602ed09541e39"
+    },
+    "sections": {
+      "bytes": 6874968,
+      "files": 528,
+      "sha256": "e40746701a756f446fe101ed2e3827aaaf80b5c6fa6ba702f96e210535996195"
+    },
+    "strength": {
+      "bytes": 2012903,
+      "files": 2417,
+      "sha256": "dcfa5f256fd71565cd6301d0b0334d078ecbef006f04075eca607901e477b7ff"
+    },
+    "switches": {
+      "bytes": 89771437,
+      "files": 1056,
+      "sha256": "09e0ed7da743e0bf755a11dd1706d09d4fef89f92694b9beeb8c17efa76c7420"
+    },
+    "training": {
+      "bytes": 90279419,
+      "files": 528,
+      "sha256": "0b97355acb7afbb8d1046c759aa1cf93fc8f8f278fda8c2b87d7b412c745b4f4"
+    },
+    "transfer": {
+      "bytes": 168164754,
+      "files": 2112,
+      "sha256": "55681d9aaac56c2c0f1416c6f8b97d636d4fdf7c132dea8d25eb4e9c24c17a2d"
+    }
+  },
+  "search": "custom-16-3610ddd93d3022c7",
+  "support": "9786e1df9ecb42d644bd5fb40430af32c42087400daa4b26c6c8349b3f8322c1",
+  "versions": {
+    "lightgbm": "4.7.0",
+    "numpy": "2.3.1"
+  },
+  "withheld": [
+    16,
+    17
+  ],
+  "workers": {
+    "fields": "aa524342ba562917e98353c4082e379641326c0a2ca24b3da4e30a6184e7ccac",
+    "reference": "6160f08791587053c3d2067fdf3e88a6f6c4db0550dd11f29dd681ba7822b743",
+    "solo": "aa524342ba562917e98353c4082e379641326c0a2ca24b3da4e30a6184e7ccac",
+    "strength": "ff1fad3672c3cdf170beeb0a3b7e10128991f203248f5d88ff2a6bc34766d1da"
+  }
+}

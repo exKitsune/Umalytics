@@ -79,8 +79,7 @@ def price(before, after, career, *, preview=False):
     if any(str(i) not in career['skills'] or career['skills'][str(i)]['rarity'] not in (1,2) for i in learned):
         raise ValueError('Unknown new skill')
     hints = {(s['group_id'],s['rarity']):integer(s['level'],'Hint',0,5) for s in before['skill_tips_array']}
-    native = {i for i,rank in advisor_reference()['offers'].get(str(before.get('card_id')),[])
-              if rank<=before.get('talent_level',0)}
+    native = native_skills(career,before.get('card_id'),before.get('talent_level',0))
     for i in native:
         skill = career['skills'].get(str(i))
         if skill:
@@ -96,6 +95,13 @@ def price(before, after, career, *, preview=False):
     if len(picked)!=len(learned) or sum(c['price'] for c in picked) != before['skill_point']-after['skill_point'] or (not picked and not preview):
         raise ValueError('Receipt does not reconcile')
     return choices,fast
+
+
+def native_skills(career, card, rank):
+    offers = career.get('outfitSkills',{}).get(str(card))
+    if offers is None:
+        offers = advisor_reference()['offers'].get(str(card),[])
+    return {i for i,level in offers if level<=rank}
 
 
 def offered_tiers(career,owned,hints,fast,native,learned):

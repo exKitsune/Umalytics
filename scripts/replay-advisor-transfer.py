@@ -123,7 +123,7 @@ def search(k, rows, ctx, params, mates, shop, train, master, adaptive, finalists
             raise ValueError('Replay requires the matching Advisor simulator bundle.')
         races.opponents = OpponentStudy(train, p, shop)
         _, panel, _, _ = optimize(races, shop, master['career'], master['skills'], p, train['teams'],
-                                  mates, [], lambda *args: None, collect=Comparison, adaptive=adaptive)
+                                  mates, [], lambda *args: None, collect=Comparison, adaptive=adaptive, align_final=False)
         builds = [r for r in panel.finish() if r['label'].startswith('Build ')]
         method = 'final' if adaptive else 'control'
         if sum(races.counts.values()) != 40000:

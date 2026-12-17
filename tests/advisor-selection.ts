@@ -27,7 +27,7 @@ assert.deepEqual(review.rows.map(r=>[r.id,r.hint]),[
   [900041,1],[900031,1],[900201,2],[200012,1],[200352,1],[200371,3],[200372,0]
 ]);
 const d=customRunner(ref);
-changeOutfit(d,review.outfit!,ref);
+changeOutfit(d,review.outfit!,ref,false); // OCR keeps exactly the reviewed offers.
 d.uma.stats.speed=1420;
 assert.equal(applySelection(d,review).size,0);
 assert.equal(d.budget,3026);

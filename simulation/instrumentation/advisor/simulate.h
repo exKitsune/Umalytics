@@ -3,7 +3,13 @@
 #include "skills.h"
 
 namespace checkout {
-template <int N> FN void simulate(const Track &t, const Start &src, Outcome &out, int limit = 6010) {
+template <int N> FN void simulate(const Track &t, const Start &src, Outcome &out, int limit = 6010, float *times = nullptr, int drain = 0,
+                                float *health = nullptr, float *splits = nullptr) {
+    // Use the same within-tick interpolation as the finish. For field
+    // checkout the compile-time participant count removes these probes.
+    const float checkpoints[4] = {150.f, t.distance * 5.f / 12.f, t.distance * 2.f / 3.f,
+                                  t.distance * 5.f / 6.f};
+    int next_split = 0;
     Race r = {};
     r.pending_recoveries = src.starting_recoveries;
     State all[N] = {};
@@ -51,6 +57,11 @@ template <int N> FN void simulate(const Track &t, const Start &src, Outcome &out
 #else
     for (int tick = 0; tick < limit && remaining && r.time < 400 && !r.failed; tick++) {
 #endif
+        if (N == 1 && drain && all[0].position >= t.distance * .5f) {
+            auto &h = all[0];
+            h.hp = hi(0, h.hp + src.entry[0].max_hp * float(-drain / 100.0));
+            drain = 0;
+        }
         bool lead = true;
         for (int j = 0; j < N; j++) {
             if (r.style[j] == r.style[focal] && r.rank[j] < r.rank[focal])
@@ -87,7 +98,11 @@ template <int N> FN void simulate(const Track &t, const Start &src, Outcome &out
 #ifdef __CUDA_ARCH__
         __syncwarp(racing);
 #endif
-        skills<N>(t, src, r, all, past, effects, sides, out);
+        // Observe the same pre-activation ranks and predicate as skills.
+        // A straight in the last spurt need not be the final straight.
+        if (N == 9 && !all[focal].finished && !all[focal].corner && in_last_spurt(all[focal]))
+            out.spurt_ranks |= bit(r.rank[focal] - 1);
+        skills<N>(t, src, r, all, past, effects, sides, out, times);
         r.blockers = 0;
         for (int i = 0; i < N; i++) {
             auto &h = all[i];
@@ -100,13 +115,32 @@ template <int N> FN void simulate(const Track &t, const Start &src, Outcome &out
         for (int i = 0; i < N; i++) {
             auto &h = all[i];
             auto &a = past[i];
+            // Mirror movement's pending heal and choose_plan's first full-spurt budget.
+            // Keep diagnostics out of State and the shared field checkout ABI.
+            if (N == 1 && health && h.phase >= 2 && !h.spurt_count) {
+                // Use the same recovery and 60 m buffer as the first plan.
+                const auto &e = src.entry[i];
+                float hp = clip(h.hp + h.pending_hp, 0, e.max_hp);
+                float remaining = hi(0, t.distance - h.position - 60.f);
+                float full = float(double(remaining) / e.top_speed * checkout::drain(t, e, e.top_speed, t.hp_rates[0], true));
+                health[0] = (hp - full) / e.max_hp * 100.f;
+            }
             movement<N>(t, src, r, h, cp[i], i, sides[i]);
+            if (N == 1 && splits && next_split < 4 && h.position > checkpoints[next_split]) {
+                float frac = clip((h.position - checkpoints[next_split]) / (h.position - r.before[i].pos), 0, 1);
+                splits[next_split++] = float(double(r.time) - double(frac) * t.dt);
+            }
+            if (N == 1 && health && h.empty && health[1] < 0.f)
+                health[1] = hi(0, t.distance - h.position);
             if (!(h.position >= 0.f)) {
                 r.failed = 3;
             }
             if (h.crossed) {
                 float frac = clip((h.position - t.distance) / (h.position - r.before[i].pos), 0, 1);
                 out.finish[i] = float(double(r.time) - double(frac) * t.dt);
+                // Freeze HP on the crossing tick, before later finishers or recoveries.
+                if (i == focal)
+                    out.finish_hp = h.hp / src.entry[i].max_hp;
                 remaining--;
             }
             if (src.entry[i].observers & 2) {

@@ -14,15 +14,19 @@ from advisor_custom import custom_shop
 import advisor_time_trial as time_trial
 from advisor_opponents import OpponentStudy
 import advisor_search as design
-from advisor_comparison import Comparison, close_runner_alternative
+from advisor_solo_context import course_limits
+from advisor_solo_pack import field_preview
+from advisor_comparison import Comparison, close_runner_alternative, inventory_key
 import advisor_guests
 from advisor_partners import ally_slots, event_partners
 from advisor_sampling import matched_pool, full_field_size
 from advisor_trials import prepare_shop, schedules, award, fixed_rates
 from advisor_settings import configure, constraints, opponents, strategy
 from advisor_batch import Races, Templates
-from advisor_optimizer import compare_evolution, metric, optimize, explain_list, impact_sample_size, practice_npcs, draw_lineup
+from globalsim_bridge.runtime import _WorkerFailure
+from advisor_optimizer import compare_evolution, metric, optimize, rematch, explain_list, impact_sample_size, practice_npcs, draw_lineup
 from advisor_plans import evolution_plan
+from advisor_savings import same_boosts
 from career_shops import latest_open, advisor_reference, shop_events, pending, matches_previous_key, SHOP
 from sandbox_inputs import conditions, race_aptitudes
 from statistics import mean, stdev
@@ -132,7 +136,7 @@ def saved_selection(params, shop, roster):
     if (len({c['group'] for c in picked})!=len(ids) or sum(c['price'] for c in picked)>shop['budget']
             or any(c['conflict']=='Unsupported' for c in picked)):
         return None
-    fields = ('shop','ids','locked','excluded','keepGold','edits','kind','role','goal','stress','style',
+    fields = ('shop','ids','locked','excluded','keepGold','edits','kind','role','goal','stress','pack','risk','strength','lineup','fieldSize','allyCount','debuffers','style',
               'fieldMode','randomMood','mood','n','optimize','fullField','searchMode','budget','acePreferences')
     return dict({k:params[k] for k in fields if k in params},
                 allies=[k if k in roster else '' for k in params['allies']])
@@ -147,16 +151,31 @@ def matching_search(previous,params):
     if not previous or previous.get('phase')!='complete':
         return False
     old = previous['params']
-    keys = ('shop','version','catalog','engine','event','snapshot','source','field','fieldMode',
-            'style','category','goal','course','mood','randomMood','edits','allies','stress')
+    keys = ('shop','version','catalog','engine','kind','event','snapshot','source','field','fieldMode',
+            'style','category','goal','course','mood','randomMood','edits','allies','stress','pack','risk','strength','lineup','fieldSize','allyCount','debuffers','soloModel')
     return (bool(old.get('optimize') or old.get('buildOrder'))
             and old.get('role','ace')==params.get('role','ace')
             and all(old.get(k)==params.get(k) for k in keys))
 
 
+def repeat_candidates(previous,params):
+    """Carry only the last two purchase lists. All scoring starts over."""
+    if (params.get('kind')!='custom' or params.get('goal')!='time' or not params.get('optimize')
+            or params.get('budget',0)<30000 or params.get('pack')=='alone' or not matching_search(previous,params)):
+        return []
+    old = previous['params']
+    if (not old.get('optimize') or old.get('budget')!=params['budget']
+            or any(set(old.get(k,()))!=set(params.get(k,())) for k in ('locked','excluded','keepGold'))):
+        return []
+    builds = {r['label']:r['ids'] for r in previous['rows'] if r['label'].startswith('Build ')}
+    return [builds[label] for label in old.get('buildOrder',[])[:2] if label in builds]
+
+
 def comparison_variants(shop,career,metadata,params,previous,identity):
     """Rebuild every compared runner from local offers, including evolutions."""
     scores = {}
+    if candidates := repeat_candidates(previous,params):
+        params['retest'] = candidates
     reuse = not params['optimize'] and matching_search(previous,params)
     if not params['optimize'] and identity and (not reuse or identity!=previous['identity']):
         raise ValueError('The saved builds changed. Reload the Advisor to compare.')
@@ -190,6 +209,23 @@ def comparison_variants(shop,career,metadata,params,previous,identity):
             if learned.get('sources'):
                 params['originalLearning'] = dict(sources=learned['sources'],proposed=learned['proposed'])
         params['searchGold'] = old.get('searchGold',old.get('keepGold',[]))
+        if params.get('kind')=='custom':
+            # The saved recommendation stays in the original order. Carry
+            # over only the reason, never the old measurements or triggers.
+            reasons = {}
+            for row in builds:
+                info = row.get('advice',{})
+                if info.get('comparisons') or info.get('reasons'):
+                    reasons[row['label']] = dict(alternative=info['alternative'],reasons=info['reasons'],
+                                                 comparisons=info.get('comparisons',{}),original=True)
+                    for key in ('paceTie','reserveTie'):
+                        if info.get(key):
+                            reasons[row['label']][key] = info[key]
+            params['originalReasons'] = reasons
+            if old.get('pilot'):
+                params['pilot'] = old['pilot']
+                params['pilotRules'] = old.get('pilotRules',dict(locked=old['locked'],excluded=old['excluded'],
+                                                                 keepGold=params['searchGold']))
         original = dict(shop,keepGold=params['searchGold'])
         for row in builds:
             include(row['label'],row['ids'],original)
@@ -292,6 +328,26 @@ def veteran_choices(snapshot, definitions, track, practice=None):
     return roster, umas, selected
 
 
+def skill_availability(ids, definitions, installed, rejected):
+    """Report only the requested IDs. Never infer mechanics from display text."""
+    result = {}
+    for sid in ids:
+        key = str(sid)
+        if key in definitions:
+            result[key] = 'supported'
+            continue
+        error = rejected.get(key,'')
+        if error.startswith('Unsupported effect/target/scaling:'):
+            result[key] = 'effect'
+        elif error.startswith('Unsupported condition'):
+            result[key] = 'condition'
+        elif error or key in installed:
+            result[key] = 'unavailable'
+        else:
+            result[key] = 'unknown'
+    return result
+
+
 @dataclass
 class PreparedField:
     """One validated event, with immutable descriptions reused across mode switches."""
@@ -320,6 +376,7 @@ class Advisor:
         self.host_hints = {}
         self.cache = Path(service.data_dir)/'cache'
         self.mutex = threading.Lock()
+        self.rematch_progress = None
         self.stop = threading.Event()
         self.thread = None
         self.status = dict(phase='idle')
@@ -367,10 +424,12 @@ class Advisor:
         if self.thread:
             self.thread.join(timeout=3)
 
-    def configured(self,key,edits,keep_gold=()):
+    def configured(self,key,edits,keep_gold=(),mood=5):
         if not self.shop or self.shop['key']!=key:
             raise ValueError('Reload your career.')
         shop = configure(self.shop,edits,self.career,self.metadata,self.definitions,self.course,self.track,keep_gold)
+        if getattr(self,'event',None)=='custom':
+            course_limits(shop,self.track,self.course,self.metadata,mood,self.definitions)
         return prepare_shop(shop,self.definitions,self.schedule,self.tracks)
 
     def dataset_path(self,event):
@@ -410,7 +469,7 @@ class Advisor:
         bundle,runtime = self.service.sandbox.installed()
         refs = references(runtime)
         track = refs.course_data.get(str(course['courseId']))
-        if not track:
+        if not track or str(course['courseId']) not in getattr(refs,'app_courses',refs.course_data):
             raise ValueError('Course unavailable in this simulator.')
         kind = request.get('kind')
         event,use_field = race_source(request,course,refs.course_data)
@@ -422,6 +481,7 @@ class Advisor:
         baseline = self.service.game_race_data.offline.get('skills',{})
         current = master.get('skills',{})
         compatibility = dict(total=len(current),new=len(current.keys()-baseline.keys()),
+            eventOnly=[int(k) for k in current if refs.skill_data.get(k,{}).get('raceInactive')],
             changed=sum(current[k]!=baseline[k] for k in current.keys() & baseline.keys()),
             unsupported=[int(k) for k in current if k not in refs.skill_data],bundled=bool(master.get('installedGameRaceSource',{}).get('bundled')))
         if not career.get('evolutions') or bundle['profile']!='v77':
@@ -442,6 +502,8 @@ class Advisor:
             # Older local benchmark archives can still be replayed.
             original = practice_shop(practice,selected,career) if selected else recover(self.cache,career)
         shop = configure(original,{},career,current,refs.skill_data,course,track,original.get('initialGold',())) if original else None
+        if event=='custom':
+            course_limits(shop,track,course,current,request.get('mood',5),refs.skill_data)
         prepare_shop(shop,refs.skill_data,schedule,refs.course_data)
         prepared = None
         waiting = not shop and request.get('sourceMode')=='career' and not refresh and document is None
@@ -511,9 +573,14 @@ class Advisor:
                 register(guest,slot)
             restore(request.get('allies'))
             restore(self.status.get('params',{}).get('allies'))
-        self.career = career
+        self.career = dict(career,aptitudes=master.get('localCatalog',{}).get('aptitudes',{}))
         self.bundle = bundle
         self.catalog = fingerprint([runtime.skill_catalog,{k:v for k,v in advisor_reference().items() if k not in ('display','conditions','trials')}])
+        preview = None
+        if event=='custom':
+            preview = field_preview(track,self.career['aptitudes'])
+            # New outfits can change the prior, even when no skill changed.
+            self.catalog = fingerprint([self.catalog,preview])
         if schedule:
             self.catalog = fingerprint([self.catalog,schedule,'trials-v4'])
         active = self.status['phase']=='running'
@@ -535,12 +602,13 @@ class Advisor:
                     same_setup = (params['course']==course and params['event']==event and
                                   params.get('category')==category and (params['goal']=='loh')==league and
                                   (params['goal']=='time')==solo)
-                    current = (same_setup and params['engine']==bundle['artifact_sha256'] and
+                    comparison_current = (same_setup and (kind!='custom' or params.get('soloModel')==time_trial.custom.VERSION)
+                               and params['engine']==bundle['artifact_sha256'] and
                                params['catalog']==self.catalog and params['field']==meta.get('digest') and
                                params['snapshot']==meta.get('snapshot') and params['source']==meta.get('source') and
                                all(k in self.umas for k in params['allies'] if k) and
                                ally_slots(params['allies'],params['goal'],self.umas)==params['allies'])
-                    if current:
+                    if comparison_current:
                         self.remember(saved)
                         self.status = saved
                     elif shop.get('career') and (same_setup or (
@@ -548,11 +616,21 @@ class Advisor:
                             params.get('category')==category and params['course']==course)):
                         # Old local-mode saves referenced CM data. Keep only valid
                         # purchases, never the old win rates or guest runners.
-                        adjusted = self.configured(shop['key'],params.get('edits',{}),params.get('keepGold',[]))
+                        adjusted = self.configured(shop['key'],params.get('edits',{}),params.get('keepGold',[]),params.get('mood',5))
                         selection = saved_selection(params,adjusted,self.umas)
             except INVALID:
                 pass
         pool = prepared.pool if prepared else None
+        catalog = getattr(getattr(self.service,'simulation',None),'skill_catalog',None)
+        issues = catalog.issues_for(bundle.get('skillCatalog')) if catalog else {}
+        compatibility['status'] = skill_availability(
+            compatibility['unsupported'], refs.skill_data, current, issues)
+        if pool:
+            # Describe the download with today's engine, without rewriting the
+            # saved snapshot or counting each shared skill as a separate team.
+            missing = advisor_field.missing_skills(meta)
+            pool = dict(pool,missing=missing,skillStatus=skill_availability(
+                missing,refs.skill_data,current,issues))
         usage = {}
         if field and shop and shop['options']:
             same = [p['uma'] for team in field['teams'] for p in team
@@ -562,7 +640,9 @@ class Advisor:
                      for e in shop['options']}
         events = [dict(key=event,courseId=advisor_field.SOURCES[event][1],
                        name=advisor_field.SOURCES[event][2],cached=bool(field))] if use_field else []
-        return dict(shop=shop,selection=selection,incomplete=not shop and bool(latest_open(self.cache,True)),
+        if shop and event!='trials' and not league:
+            shop['sameBoosts'] = same_boosts(shop,self.career,self.metadata,self.definitions,self.track)
+        return dict(shop=shop,selection=selection,packPreview=preview,incomplete=not shop and bool(latest_open(self.cache,True)),
                     event=event,evolutionUsage=usage,guests=guests,trials=advisor_reference()['trials'],events=events,compatible=compatibility,roster=roster,rosterAt=snapshot.get('capturedAt'),pool=pool,status=self.status,
                     engine=bundle['artifact_sha256'][:12])
 
@@ -576,6 +656,17 @@ class Advisor:
         key = self.speed_key(self.bundle['artifact_sha256'],goal,self.course,self.category)
         return self.search_rates.get(key)
 
+    def purchase_space(self,shop,locked,excluded,body):
+        if getattr(self,'event',None)!='custom':
+            return design.describe(shop,locked,excluded)
+        mood = body.get('mood',5)
+        if type(mood)!=int or mood not in range(1,6):
+            raise ValueError('Invalid mood.')
+        params = dict(course=self.course,locked=locked,excluded=excluded,optimize=True,mood=mood,
+                      stress=time_trial.stress_level(body.get('stress',0)),pack=body.get('pack','mixed'),strength=body.get('strength','typical'),
+                      fieldSize=body.get('fieldSize',9),allyCount=body.get('allyCount'),lineup=body.get('lineup'))
+        return time_trial.custom.Purchases(self.track,shop,self.career,self.metadata,params).describe()
+
     def dispatch(self,path,body):
         if path=='resume':
             if self.status.get('phase')=='running' or (body.get('sourceMode')=='custom' and
@@ -586,7 +677,7 @@ class Advisor:
                     saved = json.loads(self.last.read_bytes())
                     p = saved['params']
                     if p['version']==VERSION and saved['identity']==fingerprint([p,saved['rows'],saved.get('scores',{})]):
-                        return dict(sandbox=bool(p.get('sandbox')),stress=time_trial.stress_level(p.get('stress',0)),course=conditions(p['course']),event=p['event'],goal=p['goal'],role=p.get('role','ace'),auto=p.get('auto',True),kind=p.get('kind'),preset=p.get('preset'),category=p.get('category'))
+                        return dict(sandbox=bool(p.get('sandbox')),pack=p.get('pack','mixed'),risk=p.get('risk','balanced'),strength=p.get('strength','typical'),lineup=p.get('lineup'),fieldSize=p.get('fieldSize',9),allyCount=p.get('allyCount'),debuffers=p.get('debuffers'),stress=time_trial.stress_level(p.get('stress',0)),course=conditions(p['course']),event=p['event'],goal=p['goal'],role=p.get('role','ace'),auto=p.get('auto',True),kind=p.get('kind'),preset=p.get('preset'),category=p.get('category'))
                 except INVALID:
                     pass
             return {}
@@ -599,6 +690,14 @@ class Advisor:
                 if body.get('stop') is True:
                     self.stop_download.set()
                 return dict(self.download)
+        if path=='rematch-progress':
+            with self.download_lock:
+                progress = self.rematch_progress
+                if not progress or progress['id']!=body.get('id'):
+                    return {}
+                if body.get('stop') is True:
+                    self.stop.set()
+                return progress.copy()
         if path=='status':
             return self.status
         if path=='cancel':
@@ -637,7 +736,7 @@ class Advisor:
                 self.stop_download.clear()
                 return self.load(False,body.get('document',body),body)
             if path=='search-space':
-                shop = self.configured(str(body.get('shop')),body.get('edits',{}),body.get('keepGold',[]))
+                shop = self.configured(str(body.get('shop')),body.get('edits',{}),body.get('keepGold',[]),body.get('mood',5))
                 locked,excluded = body.get('locked',[]),body.get('excluded',[])
                 goal = body.get('goal')
                 if (goal not in ('team','solo','loh','trials','time') or
@@ -645,13 +744,15 @@ class Advisor:
                             or len(v)!=len(set(v)) for v in (locked,excluded))):
                     raise ValueError('Invalid search settings.')
                 constraints(shop,locked,locked,excluded)
-                info = design.describe(shop,locked,excluded)
+                info = self.purchase_space(shop,locked,excluded,body)
                 rate = self.search_rate(goal)
                 return dict(info,rate=rate,budgets={m:design.schedule(m,30000,rate,info['eligible'])
                             for m in design.MODES if m!='custom'},minRaces=design.MIN_RACES,maxRaces=design.MAX_RACES)
             if path in ('configure','preview'):
-                shop = self.configured(str(body.get('shop')),body.get('edits',{}),body.get('keepGold',[]))
+                shop = self.configured(str(body.get('shop')),body.get('edits',{}),body.get('keepGold',[]),body.get('mood',5))
                 if path=='configure':
+                    if self.event!='trials' and not self.league:
+                        shop['sameBoosts'] = same_boosts(shop,self.career,self.metadata,self.definitions,self.track)
                     return shop
                 ids = body.get('ids')
                 if not shop or not isinstance(ids,list) or len(ids)>100 or not all(type(i)==int for i in ids):
@@ -673,6 +774,8 @@ class Advisor:
                 return result
             if path=='impact':
                 return self.impact(body)
+            if path=='rematch':
+                return self.rematch(body)
             if path=='evolution':
                 return self.start(body,evolution=True)
             if path=='run':
@@ -685,14 +788,87 @@ class Advisor:
         if teams and self.field and races.can_observe:
             races.opponents = OpponentStudy(self.field,params,shop)
 
+    def rematch(self,body):
+        """Recreate the two stored finalists, leaving search and manual results intact."""
+        key = body.get('id')
+        labels = body.get('labels')
+        if (not isinstance(key,str) or not 1<=len(key)<=64 or not isinstance(labels,list)
+                or len(labels)!=2 or not all(isinstance(k,str) for k in labels) or labels[0]==labels[1]):
+            raise ValueError('Choose two different builds to rematch.')
+        saved = self.status
+        if saved['phase'] in ('error','cancelled') and self.shop:
+            saved = self.recent.get(comparison_key(self.shop['key'],'solo',None),saved)
+        if saved['phase']!='complete' or saved['identity']!=body.get('identity'):
+            raise ValueError('Select two current finalists.')
+        p = saved['params']
+        meta = self.field['meta'] if self.field else {}
+        if (p.get('kind')!='cm' or p['goal'] not in ('solo','team') or not self.field
+                or p['course']!=self.course or p['event']!=self.event or p['catalog']!=self.catalog
+                or p['engine']!=self.bundle['artifact_sha256'] or p['field']!=meta.get('digest')
+                or p['source']!=meta.get('source') or p['snapshot']!=meta.get('snapshot')
+                or any(k and k not in self.umas for k in p['allies'])):
+            raise ValueError('Reload the CM event before a rematch.')
+        shop = self.configured(p['shop'],p['edits'],p['keepGold'],p.get('mood',5))
+        variants = []
+        for label in labels:
+            row = next((r for r in saved['rows'] if r['label']==label),None)
+            if not row or not (label=='Your plan' or label.startswith('Build ')):
+                raise ValueError('Select two current finalists.')
+            keep = p['keepGold'] if label=='Your plan' else p.get('searchGold',p['keepGold'])
+            runner,_ = evolution_plan(shop,row['ids'],self.career,self.metadata,skip=keep)
+            evolved = sorted(s['id'] for s in runner['uma']['skills'] if str(s['id']) in self.career['evolutions'])
+            cost = sum(c['price'] for c in shop['choices'] if c['id'] in row['ids'])
+            if evolved!=sorted(row['evolved']) or cost!=row['cost']:
+                raise ValueError('The cost or evolution of this build changed. Compare it again.')
+            variants.append((label,row['ids'],cost,runner))
+        if inventory_key(variants[0][3])==inventory_key(variants[1][3]):
+            raise ValueError('Both builds have the same effective skills.')
+        mates = [self.umas[k] for k in p['allies'] if k]
+        teams = opponents(self.field['teams'],p['fieldMode'],p['style'])
+        teams = without_duplicates(teams,[*mates,*(v[3] for v in variants)])
+        if len(teams)<32:
+            raise ValueError('Too few teams for a rematch.')
+        seed = 1+secrets.randbelow(2**31-2)
+        partners = event_partners(teams,shop,p,mates,seed)
+        n = 20000
+        check = dict(p,optimize=False,rematch=True,seed=seed,n=n,raceCount=2*n,rivalRoles=meta.get('roles') is True)
+        _,runtime = self.service.sandbox.installed(self.bundle)
+        refs = self.templates.refs if self.templates else references(runtime)
+        self.stop.clear()
+        done = 0
+        def advance():
+            nonlocal done
+            if self.stop.is_set() or self.service.closed.is_set():
+                raise InterruptedError()
+            done += 1
+            if not done%256:
+                with self.download_lock:
+                    self.rematch_progress['done'] = done
+        races = Races(replace(runtime,cancel_event=self.stop),refs,check,{},metric,advance,self.templates,
+                      tier_metadata=self.metadata)
+        try:
+            with self.download_lock:
+                self.rematch_progress = dict(id=key,done=0,total=2*n)
+            return rematch(races,variants,check,teams,partners,n)
+        except (InterruptedError,_WorkerFailure) as exc:
+            if isinstance(exc,_WorkerFailure) and exc.code!='CANCELLED':
+                raise
+            raise ValueError('Rematch stopped.') from None
+        finally:
+            with self.download_lock:
+                self.rematch_progress = None
+            races.close()
+
     def impact(self,body):
         # Keep the finished search available throughout this optional check.
         # Only a result from the currently loaded shop can be re-evaluated.
         saved = self.status
-        if getattr(self,'time_trial',False):
+        custom = getattr(self,'time_trial',False) and getattr(self,'event',None)=='custom'
+        if getattr(self,'time_trial',False) and not custom:
             raise ValueError('Use the time trial results for activation data.')
         if saved['phase'] in ('error','cancelled') and self.shop:
-            saved = self.recent.get(comparison_key(self.shop['key'],'trials' if self.category else 'solo',None),saved)
+            saved = self.recent.get(comparison_key(self.shop['key'],'trials' if self.category else 'solo',
+                                                    'custom' if custom else None),saved)
         ids = body.get('ids')
         row = next((r for r in saved.get('rows',[]) if r['ids']==ids
                     and r['label']==body.get('label',r['label']) and r['label']!='Recorded'),None)
@@ -702,11 +878,32 @@ class Advisor:
             raise ValueError('Select a current build to check.')
         budget = body.get('budget',4096)
         n = impact_sample_size(len(ids),budget)
+        if ('pair' in body or 'swap' in body) and not custom:
+            raise ValueError('Choose a custom race for a combination check.')
+        if 'swap' in body and 'pair' in body:
+            raise ValueError('Choose one type of skill comparison.')
         params = dict(saved['params'],seed=1+secrets.randbelow(2**31-2))
         keep = params.get('keepGold',[])
         if row['label'].startswith('Build '):
             keep = params.get('searchGold',keep)
-        shop = self.configured(params['shop'],params['edits'],keep)
+            if custom and params.get('pilotRules'):
+                params.update(params['pilotRules'])
+        shop = self.configured(params['shop'],params['edits'],keep,params.get('mood',5))
+        if custom:
+            if params.get('kind')!='custom' or params.get('course')!=self.course:
+                raise ValueError('Reload the custom race before testing this purchase.')
+            _,runtime = self.service.sandbox.installed(self.bundle)
+            self.stop.clear()
+            sim = time_trial.Trials(replace(runtime,cancel_event=self.stop),references(runtime),params,lambda _:None)
+            try:
+                if 'swap' in body:
+                    return time_trial.evidence.replacement(sim,shop,self.career,self.metadata,params,ids,body['swap'],budget//2)
+                if 'pair' in body:
+                    arms = time_trial.evidence.combinations_count(body['pair'])
+                    return time_trial.evidence.pair(sim,shop,self.career,self.metadata,ids,body['pair'],budget//arms,params)
+                return time_trial.evidence.check(sim,shop,self.career,self.metadata,params,ids,n)
+            finally:
+                sim.close()
         mates = [self.umas[k] for k in params['allies'] if k]
         teams = opponents(self.field['teams'] if self.field else [],params['fieldMode'],params['style'])
         teams = without_duplicates(teams,mates+[evolution_plan(shop,ids,self.career,self.metadata)[0]])
@@ -718,7 +915,8 @@ class Advisor:
         npcs = practice_npcs(self.track,refs.skill_data,11-len(mates)-(3 if teams else 0)) if trials or self.league else []
         self.stop.clear()
         check = dict(params,optimize=False,raceCount=(len(ids)+1)*n)
-        races = Races(replace(runtime,cancel_event=self.stop),refs,check,rates,metric,lambda:None,self.templates)
+        races = Races(replace(runtime,cancel_event=self.stop),refs,check,rates,metric,lambda:None,self.templates,
+                      tier_metadata=self.metadata)
         try:
             self.observe_rivals(races,teams,params,shop)
             result = explain_list(races,shop,self.career,self.metadata,params,teams,partners,npcs,self.schedule,ids,budget)
@@ -748,7 +946,7 @@ class Advisor:
             or body.get('field',meta.get('digest'))!=meta.get('digest')):
             raise ValueError('Reload the career and choose a compatible dataset.')
         edits = body.get('edits',{})
-        shop = self.configured(str(body.get('shop')),edits,body.get('keepGold',[]))
+        shop = self.configured(str(body.get('shop')),edits,body.get('keepGold',[]),body.get('mood',5))
         allies = ally_slots(body.get('allies',[]),body.get('goal','team'),self.umas)
         preferences = body.get('acePreferences')
         if preferences is not None and (not isinstance(preferences,list) or len(preferences)!=2 or
@@ -781,7 +979,7 @@ class Advisor:
             raise ValueError('Invalid optimization settings.')
         search_mode = body.get('searchMode','fixed')
         if search:
-            info = design.describe(shop,locked,omitted)
+            info = self.purchase_space(shop,locked,omitted,body)
             rate = self.search_rate(goal)
             budget = design.schedule(search_mode,budget,rate,info['eligible'])
             if search_mode=='exhaustive' and int(info['legal'])>design.LIMIT:
@@ -808,6 +1006,10 @@ class Advisor:
             params['sandbox'] = True
         if solo:
             params['stress'] = time_trial.stress_level(body.get('stress',0))
+            if kind=='custom':
+                params.update(pack=body.get('pack','mixed'),risk=body.get('risk','balanced'),strength=body.get('strength','typical'),lineup=body.get('lineup'),
+                              fieldSize=body.get('fieldSize',9),allyCount=body.get('allyCount'),debuffers=body.get('debuffers'))
+                time_trial.custom.settings(params)
         if search:
             params['searchMode'] = search_mode
         points = goal in ('trials','loh')
@@ -831,7 +1033,8 @@ class Advisor:
             self.stop.clear()
             partners = event_partners(teams,shop,params,mates,seed)
             test_params = dict(params,optimize=False,raceCount=2*count)
-            races = Races(replace(runtime,cancel_event=self.stop),refs,test_params,rates,metric,lambda:None,self.templates)
+            races = Races(replace(runtime,cancel_event=self.stop),refs,test_params,rates,metric,lambda:None,self.templates,
+                          tier_metadata=self.metadata)
             try:
                 self.observe_rivals(races,teams,params,shop)
                 result = compare_evolution(races,params,teams,partners,npcs,self.schedule,ordinary,evolved,count)
@@ -896,10 +1099,12 @@ class Advisor:
                     self.status = dict(self.status,stage=label,total=total or params['budget'])
                 races = time_trial.Trials(runtime,refs,params,advance)
                 rows,scores = time_trial.evaluate(races,shop,career,metadata,params,variants,scores,stage)
-                execution,hint,recovered = dict(reference=done),None,False
+                execution,hint,recovered = dict(reference=done-races.native,cpu=races.native),None,False
             else:
                 batch_params = dict(params,raceCount=params['n']*len(variants)) if not params['optimize'] else params
-                races = Races(runtime,refs,batch_params,rates,metric,update,templates)
+                races = Races(runtime,refs,batch_params,rates,metric,update,templates,tier_metadata=metadata)
+                if teams and field and params.get('kind')=='cm':
+                    params['rivalRoles'] = field['meta'].get('roles') is True
                 if teams and field and races.can_observe:
                     races.opponents = OpponentStudy(field,params,shop)
                 races.host_hint = self.host_hints.get(speed_key)
@@ -918,13 +1123,19 @@ class Advisor:
                         params['coverage'] = dict(eligible=len(teams),training=0,finalists=min(len(teams),len(pool)))
                     if schedule:
                         schedule = rng.sample(schedule,len(schedule))
-                    tasks = []
+                    contenders = [v[3] for v in variants]
+                    if getattr(races,'aligned',False):
+                        contenders = races.matched(contenders)
+                        params['matchedComparison'] = '_rolls' in contenders[0]
+                    tasks,fields = [],[]
                     for idx in range(n):
                         rivals = pool[idx:idx+1] if npcs else pool[2*idx:2*idx+2]
                         lineup = draw_lineup(rng,rivals,partners,npcs,schedule,idx)
-                        tasks.extend((v[3],*lineup) for v in variants)
+                        fields.append(lineup)
+                        tasks.extend((runner,*lineup) for runner in contenders)
                     outcomes = Comparison(variants,n,params['goal'])
-                    outcomes.add(races.batch(tasks),n)
+                    outcomes.watch(races,variants,params)
+                    outcomes.add(races.batch(tasks),n,fields=fields,roles=params.get('rivalRoles',False))
                 if self.stop.is_set():
                     raise InterruptedError()
                 hint = races.host_hint
@@ -943,7 +1154,10 @@ class Advisor:
                     alternative = close_runner_alternative(rows)
                     if alternative:
                         params['search']['closeRunner'] = alternative
+                screening = params.get('search',{}).get('screening')
                 for i,row in enumerate(rows):
+                    if screening is not None and i in outcomes.finalists:
+                        row['screenRaces'] = screening.get(inventory_key(variants[i][3]),0)
                     if outcomes.changes and i in outcomes.finalists:
                         row['against'] = outcomes.comparisons(i)
                     row['evolved'] = [s['id'] for s in variants[i][3]['uma']['skills'] if str(s['id']) in career['evolutions']]

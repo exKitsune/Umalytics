@@ -3,6 +3,10 @@
 #include "field.h"
 
 namespace checkout {
+FN bool in_last_spurt(const State &h) {
+    return h.spurt || (h.phase >= 2 && (h.spurt_result == 1 || h.spurt_result == 2) && h.spurt_at > 0 &&
+                       !h.pending && h.position >= h.spurt_at);
+}
 FN bool opponent(const Start &src, int i, int j) {
     return i != j && (!src.entry[i].team || src.entry[i].team != src.entry[j].team);
 }
@@ -77,8 +81,7 @@ FN bool check_term(const Term &u, const Track &t, const Start &src, Race &r, con
         break;
     }
     case P_is_lastspurt:
-        x = h.spurt || (h.phase >= 2 && (h.spurt_result == 1 || h.spurt_result == 2) && h.spurt_at > 0 &&
-                        !h.pending && h.position >= h.spurt_at);
+        x = in_last_spurt(h);
         break;
     case P_lastspurt:
         x = h.spurt_result == 1 ? 2 : h.spurt_result == 2 ? 1 : 0;

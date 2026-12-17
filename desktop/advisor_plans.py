@@ -10,7 +10,8 @@ EFFECTS = {'increase velocity': {22,27}, 'increase acceleration':{31},
            'recover endurance':{9}, 'increase navigation':{28}}
 
 
-def qualifies(description, skill_id, metadata):
+def qualifies(description, skill_id, metadata, *, unknown=False):
+    """Allow callers that assert two purchases are interchangeable to fail closed."""
     if description == 'Obtain the skill "Runaway"':
         return skill_id==202051
     condition = re.fullmatch(r'Obtain at least \d+ (.+) skills',description)
@@ -25,7 +26,7 @@ def qualifies(description, skill_id, metadata):
     if condition and condition[1] in EFFECTS:
         return any(e['type'] in EFFECTS[condition[1]] and e.get('rawValue',0)>0 and e.get('targetType')==1
                    for b in definition.get('branches',[]) for e in b.get('effects',[]))
-    return False
+    return unknown
 
 
 def planner(shop, career, metadata, skip=None):

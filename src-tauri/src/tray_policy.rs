@@ -25,14 +25,15 @@ pub fn collector_label(status: &serde_json::Value) -> &'static str {
     else { "Collection stopped" }
 }
 
-/// Show once per career. A subsequent purchase only updates the open shop.
+/// Consume each career even when focus is off. Opting in later must
+/// never steal focus midway through an existing shop.
 pub fn new_shop(status: &serde_json::Value, previous: &mut String) -> bool {
     let Some(id) = status["advisorOpen"]["career"].as_str() else { return false };
     if id == previous.as_str() || id.len() != 24 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
     *previous = id.to_owned();
-    true
+    status["advisorOpen"]["focus"].as_bool() == Some(true)
 }
 
 #[cfg(test)]
@@ -60,13 +61,25 @@ mod tests {
     }
 
     #[test]
+    fn stays_in_background_by_default_and_consumes_the_shop() {
+        let mut previous = String::new();
+        let mut a = json!({"advisorOpen":{"career":"123456789abcdef123456789","openAdvisor":true}});
+        assert!(!new_shop(&a, &mut previous));
+        a["advisorOpen"]["focus"] = json!(true);
+        assert!(!new_shop(&a, &mut previous));
+        a["advisorOpen"]["career"] = json!("123456789abcdef123456780");
+        a["advisorOpen"]["focus"] = json!(false);
+        assert!(!new_shop(&a, &mut previous));
+    }
+
+    #[test]
     fn opens_each_career_once_even_across_health_interruptions() {
         let mut previous = String::new();
-        let a = json!({"advisorOpen":{"career":"123456789abcdef123456789"}});
+        let a = json!({"advisorOpen":{"career":"123456789abcdef123456789","focus":true}});
         assert!(new_shop(&a, &mut previous));
         assert!(!new_shop(&json!({}), &mut previous));
         assert!(!new_shop(&a, &mut previous));
-        assert!(new_shop(&json!({"advisorOpen":{"career":"123456789abcdef123456788"}}), &mut previous));
+        assert!(new_shop(&json!({"advisorOpen":{"career":"123456789abcdef123456788","focus":true,"openAdvisor":false}}), &mut previous));
     }
 
     #[test]

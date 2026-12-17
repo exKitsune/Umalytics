@@ -1,24 +1,57 @@
 import {simulationRestriction} from '../simulation/conditions';
 import { getSkillReference, type ReferenceData, type SkillReference } from './reference';
+import { effectName, effectNames as names } from './skill-effect-names';
 import type { SkillRow } from './analytics';
 import type { SkillTiming } from './skill-timing';
 import type { Runner } from './types';
 import { effectValue, levelCoefficient, ownedSkillLevel, racingTeamStatTotal, teamStatScale } from './effect-value';
 
-const names: Record<number,string> = {1:'Speed stat',2:'Stamina stat',3:'Power stat',4:'Guts stat',5:'Wit stat',8:'Vision',9:'HP recovery',10:'Start delay multiplier',14:'Start delay',21:'Current speed',22:'Current speed · coast',27:'Target speed',28:'Lane speed',31:'Acceleration',35:'Lane change',37:'Random gold skill',42:'Duration multiplier'};
 /** Target speed eases onto a new ceiling. Current speed jumps now. Coast keeps that jump and eases it away afterward. */
 export type VelocityKind = 'target' | 'current' | 'coast';
 export function velocityKind(type:number): VelocityKind | null {
   return type===27?'target':type===21?'current':type===22?'coast':null;
 }
+type SkillEffect = SkillReference['branches'][number]['effects'][number];
+export function carnivalOnly(skill:SkillReference):boolean {
+  return skill.branches.length>0 && skill.branches.every(b=>b.effects.length>0&&b.effects.every(e=>[501,502,503].includes(e.type)));
+}
+
+const rivalStyles:Record<number,string> = {1:'Front & Runaway',2:'Pace',3:'Late',4:'End',5:'Front & Runaway'};
+
+/** Eligible recipients, not a claim that the effect actually landed.
+ * Position limits apply before excluding teammates and immune runners. */
+export function effectRecipient(effect:SkillEffect,reference?:ReferenceData|null):string {
+  const target=effect.targetType??1, n=effect.targetValue??0;
+  if(target===1)return 'Self';
+  if(target===2)return 'All runners';
+  if(target===11)return 'Team';
+  if(target===22&&n>0)return reference?.metadata.characters[String(n)]??`Character #${n}`;
+  // Do not describe an unrecognized team buff as a rival penalty.
+  if(effect.rawValue>=0&&effect.type!==13)return 'Target unknown';
+  if(target===7&&n===5)return 'Rivals in places 1–4';
+  if(target===4&&n===18)return 'Rivals in sight';
+  if((target===9||target===10)&&Number.isInteger(n)&&n>0&&n<=18){
+    const side=target===9?'ahead':'behind';
+    if(n===1)return `Rival immediately ${side}`;
+    return n===18?`Rivals ${side}`:`Rivals within ${n} places ${side}`;
+  }
+  if((target===19||target===20)&&n>0)return `Up to ${n} Rushed rivals ${target===19?'ahead':'behind'}`;
+  if((target===18||target===21)&&rivalStyles[n])return `${target===21?'Rushed ':''}${rivalStyles[n]} rivals`;
+  if(target===23&&n===1)return 'Latest recovery user';
+  return 'Target unknown';
+}
+
 const teamStatNames:Record<number,string>={3:'Speed',4:'Stamina',5:'Power',6:'Guts',7:'Wit'};
-export function effectText(effect: SkillReference['branches'][number]['effects'][number],runner?:Runner|null,skillId?:number): string {
+export function effectText(effect: SkillEffect,runner?:Runner|null,skillId?:number): string {
   const resolved=effect.evaluatedValue!==undefined&&Number.isFinite(effect.evaluatedValue)?effect.evaluatedValue:runner&&skillId!=null?effectValue(runner,skillId,effect):null;
   const value=resolved??effect.rawValue/10000;
   const signed=value>0?`+${Number(value.toFixed(5))}`:String(Number(value.toFixed(5)));
-  const amount=[10,42].includes(effect.type)?String(Number(value.toFixed(5))):effect.type===9?`${Number((value*100).toFixed(3))}%`:signed;
-  const unit=[21,22,27,28].includes(effect.type)?' m/s':effect.type===8?' m':effect.type===31?' m/s²':effect.type===14?' s':effect.type===10||effect.type===42?'×':'';
-  const label=effect.type===9&&value<0?'HP cost':names[effect.type]??`Effect ${effect.type}`;
+  if(effect.type===6)return 'Runaway';
+  if([501,502,503].includes(effect.type))return names[effect.type];
+  const amount=[10,13,42].includes(effect.type)?String(Number(value.toFixed(5))):effect.type===9?`${Number((value*100).toFixed(3))}%`:signed;
+  const unit=[21,22,27,28].includes(effect.type)?' m/s':effect.type===8?' m':effect.type===31?' m/s²':[13,14].includes(effect.type)?' s':effect.type===29?' pp':effect.type===10||effect.type===42?'×':'';
+  const label=effect.type===9&&(effect.targetType??1)!==1&&value<0
+    ? 'HP loss' : effectName(effect.type,value,resolved===null?effect.valueUsage:1);
   if(resolved!==null&&(effect.evaluatedValue!==undefined||effect.levelUsage===1))return `${label} ${amount}${unit}`;
   if(effect.valueUsage>=3&&effect.valueUsage<=7)return `${label} · scales with racing-team ${teamStatNames[effect.valueUsage]}`;
   // Usage 1 is the normal master reference value, not a variable-value flag.

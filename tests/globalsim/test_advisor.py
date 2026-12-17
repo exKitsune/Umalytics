@@ -49,7 +49,8 @@ class AdvisorTest(unittest.TestCase):
     def test_offline(self):
         data = offline_projection()
         career = data['career']
-        self.assertEqual(len(career['evolutions']),236)
+        self.assertEqual(len(career['evolutions']),238)
+        self.assertEqual(career['evolutions']['108501111']['gold'],202541)
         self.assertEqual(career['evolutions']['106802111']['gold'],200541)
         self.assertEqual(data['racePrograms']['2224'],910224)
         self.assertEqual(career['programs']['2725']['name'],'WBC')
@@ -118,7 +119,8 @@ class AdvisorTest(unittest.TestCase):
         from career_advisor import comparison_variants
         from unittest.mock import patch
         shop = dict(pending=True,choices=[dict(id=i,recorded=False,price=50) for i in (1,2,3)])
-        saved = dict(phase='complete',identity='first',params=dict(optimize=True,edits={}),
+        saved = dict(phase='complete',identity='first',params=dict(optimize=True,edits={},budget=40000,
+            search=dict(seed=47,screening={'key':38})),
             scores={'1':dict(score=5)},rows=[
                 dict(label='Build A',ids=[1],cost=50,value=.2),
                 dict(label='Build B',ids=[2],cost=50,value=.3),
@@ -140,6 +142,7 @@ class AdvisorTest(unittest.TestCase):
             variants,scores = comparison_variants(shop,{},{},next_plan,saved,'second')
             self.assertEqual([v[0] for v in variants],['Keep SP','Build A','Build B'])
             self.assertEqual(next_plan['buildOrder'],['Build B','Build A'])
+            self.assertEqual(next_plan['search'],dict(seed=47,screening={'key':38}))
 
     def test_team_win_counts_practice_teammates_in_their_actual_slots(self):
         from advisor_batch import team_ids
@@ -669,6 +672,10 @@ class AdvisorTest(unittest.TestCase):
             self.assertGreater(scores[1]['pairs'],scores[2]['pairs'])
             self.assertEqual(scores[1]['score'],0 if keep else -100)
             self.assertEqual(scores[1]['evolvedPairs'],0 if keep else scores[1]['pairs'])
+            self.assertEqual(set(scores[1]['forms']),{'1' if keep else '101'})
+            part = next(iter(scores[1]['forms'].values()))
+            for key in ('score','pairs','se','gained','lost','bounds','pairedBuilds'):
+                self.assertEqual(part[key],scores[1][key])
             self.assertGreaterEqual(n*len(variants),params['budget']//3)
 
     def test_combination_search_separates_learning_and_validation(self):

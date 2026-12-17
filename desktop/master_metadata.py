@@ -127,6 +127,31 @@ def evolution_rules(db):
     return {key: rows[0] for key, rows in candidates.items() if len(rows) == 1}
 
 
+def outfit_availability(db):
+    """Global evolution availability is a conservative fallback for missing banner dates."""
+    try:
+        return {str(card): stamp for card, stamp in db.execute(
+            'SELECT c.id, MIN(u.start_date) FROM card_data c JOIN skill_upgrade_description u '
+            'ON c.id=u.card_id WHERE c.available_skill_set_id>0 GROUP BY c.id')
+            if type(stamp) is int and stamp > 0}
+    except sqlite3.Error:
+        return {}
+
+
+def outfit_skills(db):
+    """Paid skill unlocks by outfit and potential. Older catalogs may lack this table."""
+    offers = {}
+    try:
+        for card, skill, rank in db.execute(
+                'SELECT c.id,a.skill_id,a.need_rank FROM card_data c JOIN available_skill_set a '
+                'ON c.available_skill_set_id=a.available_skill_set_id ORDER BY c.id,a.id'):
+            if all(type(k) is int for k in (card,skill,rank)) and card>0 and skill>0 and 0<=rank<=5:
+                offers.setdefault(str(card),[]).append([skill,rank])
+    except sqlite3.Error:
+        return {}
+    return offers
+
+
 def career(db, digest=None):
     db.row_factory = sqlite3.Row
     texts=lambda category:{str(r[0]):r[1] for r in db.execute('select [index],text from text_data where category=?',(category,))}
@@ -156,4 +181,6 @@ def career(db, digest=None):
     result={'schema':2,'source':{'name':'Installed Global public master career tables','sha256':digest},'ranks':[{'id':r['id'],'min':r['min_value'],'max':r['max_value'],'label':labels[r['id']-1] if 0<r['id']<=len(labels) else str(r['id'])} for r in db.execute('select * from single_mode_rank')],'skills':skills,'supports':supports,'supportLevels':{str(rarity):[list(r) for r in db.execute('select level,total_exp from support_card_level where rarity=? order by level',(rarity,))] for rarity in [1,2,3]},'scenarios':texts(237),'epithets':texts(130),'factors':factors,'programs':programs,'saddles':win_names,'relations':relations,'turns':turns,'g1Races':g1_instances,'g1Wins':wins}
     result['g1Artwork']=g1_artwork
     result['evolutions']=evolution_rules(db)
+    result['outfitSkills']=outfit_skills(db)
+    result['outfitAvailability']=outfit_availability(db)
     return result

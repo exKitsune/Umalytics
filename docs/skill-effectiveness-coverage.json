@@ -14602,11 +14602,11 @@
       ],
       "calculation": {
         "name": "Rushed chance",
-        "semantics": "Reduce probability of becoming rushed.",
+        "semantics": "Change the chance of becoming Rushed.",
         "formulaState": "understood",
         "implementation": "initial-stat-only",
         "formulas": [
-          "Restraint has flat−3percentage points after reference wit-derived chance, floor0."
+          "Restraint subtracts 3 percentage points from the Wit-based chance, down to a minimum of 0%."
         ],
         "metric": "Declared/reference chance difference.",
         "requirements": [

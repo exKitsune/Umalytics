@@ -193,10 +193,10 @@ class ReferenceData:
     def with_skill_catalog(self, catalog: dict | None) -> "ReferenceData":
         if catalog is None:
             return self
-        from .skill_catalog import Compiler, CONTRACT, GRANDMASTERS_SOURCES
+        from .skill_catalog import Compiler, CONTRACT
         if catalog.get('contract') != CONTRACT or catalog.get('baseData') != self.fingerprint:
             raise ReferenceDataError('Skill catalog does not match this engine data')
-        additions, presentation, rejected = Compiler(self.skill_data, catalog.get('mechanicsSource') in GRANDMASTERS_SOURCES).additions(catalog['rows'], self.skill_data)
+        additions, presentation, rejected = Compiler.for_source(self.skill_data, catalog.get('mechanicsSource')).additions(catalog['rows'], self.skill_data)
         if rejected or additions != catalog['definitions'] or presentation != catalog['presentation']:
             raise ReferenceDataError('Saved skill catalog failed validation')
         sources = {**self.source_files, 'integration/automatic-skills': {'sha256': _hash(canonical(catalog)),

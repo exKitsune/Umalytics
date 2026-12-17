@@ -26,6 +26,34 @@ Names, skill costs, support cards, factors and career race references use the
 same projection. New skill definitions pass through the existing supported-skill
 compiler; pinned mechanics and historical compatibility checks remain in force.
 
+After refreshing the Global projection, run
+`python -m unittest discover -s tests/globalsim -p test_skill_catalog.py`
+with a packaged worker. The coverage test checks every bundled Global skill
+against the packaged base data and the prepared engine's import rules. It
+reports the ID, name and reason for any unsupported race skill. For IDs
+already in the signed worker, it checks the activation branches, numeric
+effects, green tag and the level scaling used by the simulator. The test
+does not replace those definitions when the master changes.
+
+Three Racing Carnival bonus IDs are inactive in ordinary races. The compiler accepts 1000013 only
+when its entire Global effect group matches the reviewed event bonus and the
+worker has 1000012 pinned as race-inactive. The event's stat and mood changes
+are outside this simulator. The entry is still a learned skill for count-based
+modifiers such as Wisdom of the Earth. This follows GlobalSim's convention
+for the two older IDs. A live-game test of that interaction is still needed.
+Without a packaged worker the integration tests skip. Import coverage alone
+cannot verify that a new effect behaves correctly in a race.
+
+A skill can have a complete Global definition and still fail import. For
+example, Ever Supreme uses a current-speed debuff targeting places 1 through
+4 (target 7, exclusive limit 5). The reference worker and compact CPU and GPU
+paths select those places before filtering allies, the caster and immune
+runners. There is no replacement from fifth place. Creeping Pressure, Vying
+for the Throne and Ever Graceful use up to three places ahead and behind.
+Always the Most Brilliant uses only the place immediately ahead. The compiler
+permits these speed penalties only on reviewed workers. A JP fallback cannot
+supply missing targeting logic.
+
 The October 15 refresh includes both Free from the Ashes definitions (`110161`
 and inherited `910161`) from the updated Global master. Both unique branches
 retain their own conditions and speed values; the replay's branch index picks

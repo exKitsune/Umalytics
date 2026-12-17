@@ -25,7 +25,7 @@
   import {onDestroy} from 'svelte';
   import UmaPortrait from './SimulatorPortrait.svelte';
   import GameIcon from './GameIcon.svelte';
-  import {withOwnUnique,normalizePopularity} from '../sandbox/editor';
+  import {withOwnUnique,normalizePopularity,defaultOutfitSkills} from '../sandbox/editor';
   import UmaLibrary from './UmaLibrary.svelte';
   import SimulatorConditions from './SimulatorConditions.svelte';
   import {impactSetup,type ImpactRequest} from '../sandbox/insights';
@@ -51,6 +51,7 @@
   $: if(initialized&&mode==='simulator'&&lastNavigation!==`${view}:${job?.id??''}`){lastNavigation=`${view}:${job?.id??''}`;onNavigate(view,job?.id);}
   let setup:Setup={...(restoredSession?.setup??blankSetup()),autoPopularity:true},library:Library={umas:[],setups:[],conditions:[],templates:[]},warnings:string[]=restoredSession?.warnings??[],seen:unknown;
   let error='',notice='',busy=false,job:Job|null=null,history:Pick<Job,'id'|'phase'|'createdAt'|'total'|'completed'|'impactSourceId'|'autoImpact'>[]=[],view:'setup'|'results'=restoredSession?.view??'setup';
+  let outfitDefaults:number[]=restoredSession?.outfitDefaults??[];
   let editing:UmaBuild|null=restoredSession?.editing??null,editingSlot:number|null=restoredSession?.editingSlot??null,opening:number|null=null,conditionName='',conditionId='',setupId='',libraryView=restoredSession?.libraryView??'unfiled',importInput:HTMLInputElement;
   let saveSetupAs=false,sharedMood=5,addingTeam:number|null=restoredSession?.addingTeam??null;
   let popularityRows:Record<string,{rank:number;judges:number[]}>={},popularityError='',popularityPending=false,popularityKey='',popularityVersion=0,popularityTimer:ReturnType<typeof setTimeout>|undefined;
@@ -97,7 +98,7 @@
   function editable(value:Setup):Setup{return {...value,autoPopularity:true,teams:setupTeams(value),participants:normalizePopularity(value.participants).map(p=>({...p,uma:withOwnUnique(p.uma,reference)}))};}
   function addUma(uma:UmaBuild){setup.participants=[...setup.participants,{...participant(withOwnUnique(uma,reference),setup.participants.length),team:addingTeam}];}
   let stopped=false,polling=false,autoOpened='',initialized=false,lastBatchCount=100;
-  $: if(initialized)checkpointWorkspace({simulator:{addingTeam,setup,warnings,view,jobId:job?.id,editing,editingSlot,libraryView}});
+  $: if(initialized)checkpointWorkspace({simulator:{addingTeam,setup,warnings,view,jobId:job?.id,editing,outfitDefaults,editingSlot,libraryView}});
   $: totalRuns=setup.count*(1+(setup.variations?.builds.length??0));
   $: multiRun=setup.count!==1||!!setup.variations;
   function runMode(multi:boolean){if(multi)setup.count=Math.max(2,lastBatchCount);else{lastBatchCount=Math.max(2,setup.count);setup.count=1;}}
@@ -112,12 +113,18 @@
   $: active=running(job)||running(impactJob);
   export async function refreshLibrary(){library=await api<Library>('simulator/library');}
   async function save(collection:keyof Library,record:unknown){library=await api<Library>('simulator/library',{collection,record},token);notice='Saved locally.';}
-  function checkpointEditor(value:UmaBuild){editing=value;}
+  function checkpointEditor(value:UmaBuild,defaults:number[]){editing=value;outfitDefaults=defaults;}
   async function saveUma(uma:UmaBuild){const importedId=screenshotImportId,imported=!!importedId&&editing?.id===importedId;await save('umas',uma);if(imported&&screenshotImportId===importedId){screenshotImporter?.clear();screenshotImportId='';}}
   async function saveTemplate(name:string,skills:UmaBuild['skills']){await save('templates',{id:uid(),name,skills});}
   async function organize(body:unknown){library=await api<Library>('simulator/library',body,token);}
   function edit(index:number|null,value?:UmaBuild){
     editingSlot=index;editing=structuredClone(value??{...blankUma(),folderId:libraryView.startsWith('folder:')?libraryView.slice(7):''});
+    outfitDefaults=[];
+    if(!value){
+      const initial=defaultOutfitSkills(editing,reference);
+      editing=initial.uma;
+      outfitDefaults=initial.automatic;
+    }
     const saved=library.umas.find(u=>u.id===editing?.id);
     if(saved)Object.assign(editing,{folderId:saved.folderId,tags:saved.tags,favorite:saved.favorite,archived:saved.archived});
   }
@@ -210,7 +217,7 @@
 </div>
 {#if actionNotice}<div class="added-toast" role="status" aria-atomic="true"><span class="added-check" aria-hidden="true">✓</span><span>{actionNotice}</span><button aria-label="Dismiss notification" onclick={()=>{actionNotice='';clearTimeout(actionTimer);}}>×</button></div>{:else if addedRacer&&mode==='umas'}<div class="added-toast" role="status" aria-atomic="true"><span class="added-check" aria-hidden="true">✓</span><span>Uma added to race as <strong>{racerOrdinal(addedRacer)} racer</strong></span><button aria-label="Dismiss Uma added message" onclick={dismissAdded}>×</button></div>{/if}
 <UmaScreenshotImport bind:this={screenshotImporter} {reference} visible={screenshotImport} onClose={()=>screenshotImport=false} onImport={uma=>{screenshotImport=false;edit(null,uma);screenshotImportId=uma.id;}}/>
-{#if editing}<UmaEditor value={editing} {reference} {library} onApply={apply} onDraft={checkpointEditor} onSave={saveUma} onTemplate={saveTemplate} onClose={()=>editing=null} applyLabel={mode==='umas'?'Save & close':'Use build'}/>{/if}
+{#if editing}<UmaEditor value={editing} {outfitDefaults} {reference} {library} onApply={apply} onDraft={checkpointEditor} onSave={saveUma} onTemplate={saveTemplate} onClose={()=>editing=null} applyLabel={mode==='umas'?'Save & close':'Use build'}/>{/if}
 {#if saveSetupAs}<SaveAsDialog kind="Setup" current={setup} records={library.setups} onSave={saveSetup} onClose={()=>saveSetupAs=false}/>{/if}
 <style>
   .participant-build{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(135px,.85fr);gap:16px;align-items:center}.aptitude-readouts{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}.aptitude-readouts>div{display:flex;flex-direction:column;gap:3px;align-items:center}.aptitude-readouts>div>span{font-size:10px;color:var(--muted)}.participant-footer{display:flex;gap:14px;align-items:end;flex-wrap:wrap}.participant-footer .participant-meta{flex:1;min-width:170px}.participant-footer .toolbar{gap:6px}.participant-footer .toolbar button{font-size:11px;padding:8px 10px;white-space:nowrap}.participant-head .remove-participant{padding:3px 8px;min-height:28px}.participant .mini-stats{font-size:13px;gap:6px}.participant .popularity strong{font-size:20px}@media(max-width:480px){.participant-build{grid-template-columns:1fr}.aptitude-readouts>div{flex-direction:row;justify-content:center}.participant-footer .participant-meta{min-width:150px}}

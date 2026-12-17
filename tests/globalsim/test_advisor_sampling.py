@@ -14,7 +14,7 @@ from advisor_batch import Races
 from advisor_interval import binomial_interval, paired_schedule_interval, schedule_interval
 from advisor_sampling import CM_PILOT_BUDGET, ace_screen_size, cm_panel_size, partition, TeamDeck
 from advisor_field import MAX_TEAMS, refresh
-from globalsim_bridge.skill_catalog import GRANDMASTERS_SOURCE
+from globalsim_bridge.skill_catalog import GRANDMASTERS_SOURCE, GRANDMASTERS_HP_SOURCES
 from globalsim_bridge.runtime import RuntimeConfig
 
 
@@ -186,6 +186,75 @@ class SamplingTests(unittest.TestCase):
         self.assertIs(result['teams'],teams)
         self.assertTrue(field.fresh(result['meta']))
         self.assertEqual(meta['retrieved'],result['meta']['retrieved'])
+
+    def test_cached_skill_status_distinguishes_data_and_mechanics(self):
+        from advisor_field import missing_skills
+        from career_advisor import skill_availability
+        counts = missing_skills(dict(missing={1:20,'2':3,3:2,'4':12,'5':1,'bad':4,'6':0,7:True}))
+        self.assertEqual(counts,{'1':20,'2':3,'3':2,'4':12,'5':1})
+        self.assertEqual(missing_skills({}),{})
+        self.assertEqual(missing_skills({'missing':[]}),{})
+        failures = {'1':'old error', '2':'Unsupported effect/target/scaling: (21, 7, 5, 0, 1)',
+                    '3':'Unsupported condition: new_gate==1', '8':'other rejection'}
+        self.assertEqual(skill_availability(counts, {'1':{}}, {'2':{},'4':{}}, failures),
+                         {'1':'supported','2':'effect','3':'condition','4':'unavailable','5':'unknown'})
+        self.assertEqual(skill_availability([1,2,4], {}, {'4':{}}, {}),
+                         {'1':'unknown','2':'unknown','4':'unavailable'})
+
+    def test_same_snapshot_recovers_missing_skills_on_catalog_update(self):
+        import json
+        import advisor_field as field
+        source = dict(cmId='cm23',snapshotId='cm23-2026-12-12',raceInstanceId=800005,
+                      meta=dict(course='Cup - Nakayama 2,000 m - Turf'),startTimeType=1,
+                      sourceSha256='a'*64)
+        calls = []
+        def fetch(path):
+            calls.append(path)
+            if path=='manifest':
+                return dict(snapshots=[source])
+            rows = [dict(owner=dict(id=j+1),n=100,wins=j,memberWins=[0,0,j],members=[
+                dict(rank=j,chara=k,racingStyle=2) for k in range(3)]) for j in range(66)]
+            return dict(snapshotId=source['snapshotId'],totalTeams=len(rows),teams=rows)
+        def member(row):
+            skills = [dict(id=1)]
+            if row['rank'] in (1,63):
+                skills.append(dict(id=2))
+            if row['rank']==63:
+                skills.append(dict(id=3))
+            return dict(uma=dict(cardId=row['chara'],rank=row['rank'],skills=skills))
+        with patch.object(field,'member',member):
+            definitions = {'1':{}}
+            first = field.refresh(definitions,fetch)
+            cache = json.loads(json.dumps(first))
+            self.assertEqual(cache['meta']['missing'],{'2':2,'3':1})
+            self.assertEqual(len(cache['teams']),64)
+            self.assertFalse(field.needs_refresh(cache['meta']))
+            calls.clear()
+            same = field.refresh(dict(definitions,unrelated={}),fetch,cached=cache)
+            self.assertEqual(calls,['manifest'])
+            self.assertIs(same['teams'],cache['teams'])
+            calls.clear()
+            definitions['2'] = {}
+            partial = field.refresh(definitions,fetch,cached=cache)
+            self.assertEqual(len(calls),2)
+            self.assertEqual(partial['meta']['missing'],{3:1})
+            self.assertEqual(len(partial['teams']),65)
+            self.assertEqual(partial['records'][1],[100,1,0,0,1])
+            self.assertEqual(len(cache['teams']),64)
+            calls.clear()
+            field.refresh(definitions,fetch,cached=partial)
+            self.assertEqual(calls,['manifest'])
+            calls.clear()
+            definitions['3'] = {}
+            complete = field.refresh(definitions,fetch,cached=partial)
+            self.assertEqual(len(calls),2)
+            self.assertFalse(complete['meta']['missing'])
+            self.assertEqual(len(complete['teams']),66)
+            self.assertEqual([r[1] for r in complete['records']],list(range(66)))
+            self.assertNotEqual(complete['meta']['digest'],first['meta']['digest'])
+            calls.clear()
+            field.refresh(definitions,fetch,cached=complete)
+            self.assertEqual(calls,['manifest'])
 
     def test_manual_check_finds_a_later_historical_snapshot_even_inside_24_hours(self):
         from datetime import datetime, timezone
@@ -767,6 +836,23 @@ class SamplingTests(unittest.TestCase):
             batch._request(payload,20000)
             run.assert_called_once_with(batch.runtime,payload)
 
+    def test_small_submitted_panel_decodes_full_race_results(self):
+        from concurrent.futures import Future
+        from advisor_optimizer import metric
+        runtime = RuntimeConfig(Path('worker'),Path('.'),Path('.'),cancel_event=threading.Event(),
+                                skill_catalog={'mechanicsSource':GRANDMASTERS_SOURCE})
+        params = dict(optimize=False,goal='solo',raceCount=5244,field=False)
+        batch = Races(runtime,SimpleNamespace(skill_data={},metadata={}),params,{},metric,lambda:None)
+        self.addCleanup(batch.close)
+        self.assertFalse(batch.large)
+        task = (dict(uma=dict(skills=[])),[{}]*8,123,None)
+        race = dict(results=[2,0,1,3,4,5,6,7,8], activated=[5,5], empty=False, time=95.0, spurt=True)
+        future = Future()
+        future.set_result((dict(advisorResults=[race],accelerated=0,reference=1),))
+        self.assertEqual(list(batch.resolve([(future,[task])],0,final=True)),
+                         [(True,2,{5},False,0,dict(seconds=95.,spurt=True,ally=0),set())])
+        self.assertEqual(batch.counts,dict(gpu=0,cpu=0,reference=1))
+
     def test_repeated_batches_keep_worker_until_final_submission(self):
         from concurrent.futures import Future
         runtime = RuntimeConfig(Path('worker'),Path('.'),Path('.'),cancel_event=threading.Event(),
@@ -798,6 +884,51 @@ class SamplingTests(unittest.TestCase):
         self.assertEqual(batch.counts,dict(gpu=10,cpu=0,reference=0))
         batch.io.submit(lambda:None).result()
         self.assertTrue(batch.pool.closed)
+
+    def test_finish_hp_sidecar_must_match_packet_order_and_length(self):
+        from concurrent.futures import Future
+        runtime = RuntimeConfig(Path('worker'),Path('.'),Path('.'),cancel_event=threading.Event(),
+                                skill_catalog={'mechanicsSource':GRANDMASTERS_SOURCE})
+        params = dict(optimize=False,goal='solo',raceCount=40000,field=False)
+        batch = Races(runtime,SimpleNamespace(skill_data={},metadata={}),params,{},None,lambda:None)
+        self.addCleanup(batch.close)
+        def readings(values):
+            future = Future()
+            future.set_result((dict(advisorResults=[[0,1,[],90.,0]]*2,accelerated=1,reference=1,
+                                    advisorFinishHp=values),))
+            return [r[5]['finishHp'] for r in batch.resolve([(future,[(None,[],5,None)]*2)],0)]
+        self.assertEqual(readings([10000,0]),[10000,0])
+        for bad in ([9],[1,-1],[True,0],[0,10001],[0,1.5],'99'):
+            with self.assertRaises(ValueError):
+                readings(bad)
+
+    def test_compact_rush_flag_requires_a_requested_rematch_and_a_compatible_worker(self):
+        from concurrent.futures import Future
+        from globalsim_bridge.skill_catalog import GRANDMASTERS_TIER_SOURCES, GRANDMASTERS_RUSH_SOURCES
+        cases = [(source,True,source in GRANDMASTERS_RUSH_SOURCES) for source in GRANDMASTERS_TIER_SOURCES]
+        cases.append((GRANDMASTERS_SOURCE,False,False))
+        for source,requested,enabled in cases:
+            runtime = RuntimeConfig(Path('worker'),Path('.'),Path('.'),cancel_event=threading.Event(),
+                                    skill_catalog={'mechanicsSource':source})
+            refs = SimpleNamespace(skill_data={},metadata={})
+            params = dict(optimize=False,rematch=requested,goal='team',raceCount=40000,field=False)
+            batch = Races(runtime,refs,params,{},None,lambda:None)
+            self.addCleanup(batch.close)
+            self.assertEqual(batch.report_rush,enabled)
+            self.assertEqual(batch.report_hp,source in GRANDMASTERS_HP_SOURCES)
+            for flags in range(9):
+                future = Future()
+                future.set_result((dict(advisorResults=[[0,1,[6,6],90.,flags]],accelerated=0,reference=1),))
+                results = batch.resolve([(future,[(None,[],5,None)])],0)
+                if flags >= (8 if enabled else 4):
+                    with self.assertRaises(ValueError):
+                        list(results)
+                    continue
+                row, = results
+                self.assertEqual(row[2],{6})
+                self.assertEqual(row[3],bool(flags&1))
+                self.assertEqual(row[5]['spurt'],bool(flags&2))
+                self.assertEqual(row[5].get('rushed'),bool(flags&4) if enabled else None)
 
     def test_points_summary_matches_expanded_for_practice_allies(self):
         from concurrent.futures import Future

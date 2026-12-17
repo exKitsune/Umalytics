@@ -494,7 +494,8 @@ fn build_entry(start: &mut Start, s: &RaceSolver) -> Option<Entry> {
                 || !v.modifier.is_finite()
                 || !v.base_duration.is_finite()
                 || !matches!(v.duration_usage, 1..=4 | 7)
-                || !matches!(v.target, 1 | 2 | 4 | 9 | 10 | 11 | 18..=21 | 23)
+                || !(matches!(v.target, 1 | 2 | 4 | 9 | 10 | 11 | 18..=21 | 23)
+                     || (v.target == 7 && v.target_value == 5))
                 || !(0..=3).contains(&v.additional_activate)
             {
                 return None;

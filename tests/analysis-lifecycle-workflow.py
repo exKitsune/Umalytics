@@ -16,7 +16,7 @@ def until(test,message,seconds=15):
  raise AssertionError(message)
 with tempfile.TemporaryDirectory(prefix='worker-cancellation-') as name:
  folder=Path(name);worker=folder/'worker.py';started=folder/'started'
- worker.write_text("import sys,json,time,os\nfrom pathlib import Path\nfor line in sys.stdin:\n v=json.loads(line)\n if v.get('pause'):\n  Path(v['started']).write_text(str(os.getpid()));time.sleep(30)\n print(json.dumps({'ok':True,'pid':os.getpid()}),flush=True)\n")
+ worker.write_text("import sys,json,time,os\nfrom pathlib import Path\nfor line in sys.stdin:\n v=json.loads(line)\n if v.get('pause'):\n  ready=Path(v['started']);tmp=ready.with_suffix('.tmp');tmp.write_text(str(os.getpid()));tmp.replace(ready);time.sleep(30)\n print(json.dumps({'ok':True,'pid':os.getpid()}),flush=True)\n")
  for reusable in (False,True):
   cancel=threading.Event();pool=WorkerPool() if reusable else None
   config=RuntimeConfig(Path(sys.executable),folder,folder,work_root=folder,engine_args=('-u',str(worker)),expected_engine_sha256=hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest(),worker_pool=pool,cancel_event=cancel,timeout_seconds=30,low_priority=True)

@@ -62,6 +62,6 @@ Start
  Event event:600
 Outcome
  i32 failed draws ticks
- f32 finish:12
+ f32 finish:12 finish_hp
  i32 spurt empty rush penalty phases count activations:96
- u32 used:12 early:12
+ u32 used:12 early:12 spurt_ranks

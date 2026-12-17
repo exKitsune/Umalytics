@@ -1,11 +1,11 @@
 /** Offline helpers for racing-team totals, observed skill branches, and trainer grouping. */
 import assert from 'node:assert/strict';
 import { attachTeamStatTotals, finishPlace, raceTeams, teamColors } from '../src/data/race-teams';
-import { displayedSkillBranches, effectText, skillBranchNodes, usedBranchIndexes, activationDurationText, definitionDurationText, cooldownText } from '../src/data/skill-details';
+import { displayedSkillBranches, effectText, effectRecipient, skillBranchNodes, usedBranchIndexes, activationDurationText, definitionDurationText, cooldownText } from '../src/data/skill-details';
 import { effectValue } from '../src/data/effect-value';
 import type { Runner } from '../src/data/types';
 import type { SkillRow } from '../src/data/analytics';
-import type { SkillReference } from '../src/data/reference';
+import {skillSummary,type ReferenceData,type SkillReference} from '../src/data/reference';
 
 const runner = (index: number, extras: Partial<Runner> = {}): Runner => ({
   id: `runner-${index + 1}`, index, gate: index + 1, name: `Synthetic ${index + 1}`,
@@ -16,6 +16,31 @@ const runner = (index: number, extras: Partial<Runner> = {}): Runner => ({
   ...extras,
 });
 
+const passive = (type:number,rawValue:number) => ({type,rawValue,valueUsage:1,levelUsage:1,targetType:1});
+const summary = (effects:SkillReference['branches'][number]['effects']) => skillSummary({
+  metadata:{skillNames:{202161:'Restraint'},skills:{202161:{branches:[{rawDuration:-1,effects}]}}}
+} as unknown as ReferenceData,202161);
+assert.equal(summary([passive(5,600000),passive(29,-30000)]),'Restraint · Wit stat +60, Rushed chance -3 pp · Passive');
+assert.equal(summary([{...passive(29,-30000),valueUsage:3}]),'Restraint · Rushed chance · Passive');
+assert.equal(effectText(passive(29,-30000)),'Rushed chance -3 pp');
+assert.equal(effectText(passive(29,100000)),'Rushed chance +10 pp');
+assert.equal(effectText({...passive(9,-10000),valueUsage:8}),'HP change · varies by condition');
+assert.equal(effectText(passive(9,-300)),'HP cost -3%');
+assert.equal(effectText({...passive(9,-300),targetType:4,targetValue:18}),'HP loss -3%');
+const slowdown=(targetType:number,targetValue:number)=>({...passive(21,-500),targetType,targetValue});
+assert.equal(effectRecipient(passive(22,2500)),'Self');
+assert.equal(effectRecipient(slowdown(7,5)),'Rivals in places 1–4');
+assert.equal(effectRecipient(slowdown(9,3)),'Rivals within 3 places ahead');
+assert.equal(effectRecipient(slowdown(10,3)),'Rivals within 3 places behind');
+assert.equal(effectRecipient(slowdown(9,1)),'Rival immediately ahead');
+assert.equal(effectRecipient(slowdown(18,1)),'Front & Runaway rivals');
+assert.equal(effectRecipient({...passive(13,50000),targetType:21,targetValue:3}),'Rushed Late rivals');
+assert.equal(effectRecipient(slowdown(7,6)),'Target unknown');
+assert.equal(effectRecipient({...passive(21,500),targetType:9,targetValue:3}),'Target unknown');
+assert.equal(effectText(passive(6,0)),'Runaway');
+assert.equal(effectText(passive(13,50000)),'Rushed timer reset 5 s');
+assert.equal(effectText(passive(32,100000)),'All five stats +10');
+assert.equal(effectText(passive(876,-20000)),'Effect 876 -2');
 const skill: SkillReference = {
   name: 'Synthetic branch skill', rarity: 5, activateLot: 0,
   branches: [

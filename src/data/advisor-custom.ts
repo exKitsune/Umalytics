@@ -1,12 +1,15 @@
 import type {ReferenceData} from './reference';
-import {baseSkill,installedCareer} from './installed-master';
+import {baseSkill,installedCareer,nativeOffers} from './installed-master';
 import {skillCost} from './skill-cost';
 import {blankUma,type UmaBuild} from '../sandbox/model';
 import {buildAptitudes,type UmaAptitudes} from '../sandbox/aptitudes';
 import {nativeUnique,ownInherited,withOwnUnique} from '../sandbox/editor';
-import {offers,descriptions} from './advisor-reference.json';
+import {descriptions} from './advisor-reference.json';
+export {nativeOffers};
 
-export type Offer={id:number;hint:number;white:number};
+// Only untouched defaults follow a change of outfit or potential. A manual
+// prerequisite under a default gold is restored with its own discount.
+export type Offer={id:number;hint:number;white:number;automatic?:boolean;prior?:number};
 export type SandboxRunner={
   uma:UmaBuild&{aptitudes:UmaAptitudes};
   strategy:number;budget:number;fast:boolean;rank:number;offers:Offer[];completed:number[];
@@ -14,8 +17,6 @@ export type SandboxRunner={
 type Tier={group:number;order:number;cost:number|null;rarity:number};
 const prices=installedCareer.skills as Record<number,Tier>;
 export const tier=(id:number)=>prices[baseSkill(id)];
-export const nativeOffers=(card:number,rank:number)=>
-  ((offers as Record<number,number[][]>)[card]??[]).filter(([,level])=>level<=rank).map(([id])=>id);
 export const milestone=(id:number)=>(descriptions as Record<number,string>)[id]??'';
 export const isManual=(id:number)=>!!milestone(id)&&!/^(Attain at least |Obtain at least |Obtain the skill )/.test(milestone(id));
 export function customRunner(ref:ReferenceData,imported?:UmaBuild):SandboxRunner{
@@ -25,7 +26,9 @@ export function customRunner(ref:ReferenceData,imported?:UmaBuild):SandboxRunner
   const strategy=grades.indexOf(grades.reduce((a,b)=>'SABCDEFG'.indexOf(a)<='SABCDEFG'.indexOf(b)?a:b))+1;
   const uma={...build,aptitudes};
   if(!imported&&uma.skills.length)uma.skills[0].level=5;
-  return {uma,strategy,budget:imported?0:3200,fast:false,rank:5,offers:[],completed:[]};
+  const d:SandboxRunner={uma,strategy,budget:imported?0:3200,fast:false,rank:5,offers:[],completed:[]};
+  if(!imported)offerOutfit(d,ref);
+  return d;
 }
 export function available(id:number,ref:ReferenceData){
   const row=prices[id];
@@ -33,14 +36,39 @@ export function available(id:number,ref:ReferenceData){
     &&!!ref.metadata.skills[id]&&(!ref.engineSkillIds||ref.engineSkillIds.has(String(id)))
     &&skillCost(id).cost!==null;
 }
-export function addOffer(d:SandboxRunner,id:number){
+export function addOffer(d:SandboxRunner,id:number,automatic=false){
   const row=tier(id);
   if(!row||d.uma.skills.some(s=>tier(s.id)?.group===row.group&&tier(s.id).order>=row.order))return;
   const old=d.offers.find(o=>tier(o.id).group===row.group);
   if(old&&tier(old.id).order>=row.order)return;
   const gold=row.rarity===2;
-  const offer={id,hint:gold?0:old?.hint??0,white:gold?old?.hint??0:0};
+  const offer:Offer={id,hint:gold?0:old?.hint??0,white:gold?old?.hint??0:0};
+  if(automatic){
+    offer.automatic=true;
+    if(old&&!old.automatic)offer.prior=old.id;
+  }
   d.offers=[offer,...d.offers.filter(o=>o!==old)];
+}
+export function offerOutfit(d:SandboxRunner,ref:ReferenceData){
+  for(const id of nativeOffers(d.uma.cardId,d.rank))if(available(id,ref))addOffer(d,id,true);
+}
+export function manualOffer(o:Offer,id:number){
+  if(o.id===id){
+    delete o.automatic;delete o.prior;
+  }else if(o.automatic)o.prior=id;
+}
+function clearDefaults(d:SandboxRunner){
+  d.offers=d.offers.flatMap(o=>{
+    if(!o.automatic)return [o];
+    if(!o.prior||d.uma.skills.some(s=>tier(s.id)?.group===tier(o.id).group&&tier(s.id).order>=tier(o.prior!).order))return [];
+    return [{id:o.prior,hint:tier(o.id).rarity===2?o.white:o.hint,white:0}];
+  });
+}
+export function changePotential(d:SandboxRunner,rank:number,ref:ReferenceData){
+  if(d.rank===rank)return;
+  clearDefaults(d);
+  d.rank=rank;
+  offerOutfit(d,ref);
 }
 export function learn(d:SandboxRunner,id:number){
   const row=tier(id);
@@ -67,6 +95,7 @@ export function removeOffer(d:SandboxRunner,id:number){
   if(!offer)return;
   const prior=priceSteps(d,offer).at(-2);
   if(prior){
+    manualOffer(offer,id);
     offer.id=prior.id;
     if(prior.white)offer.hint=offer.white;
     offer.white=0;
@@ -78,12 +107,14 @@ export function rebuild(d:SandboxRunner,ref:ReferenceData){
   for(const id of paid){
     addOffer(d,id);
     const offer=d.offers.find(o=>tier(o.id).group===tier(id).group)!;
+    manualOffer(offer,id);
     d.budget+=priceSteps(d,{...offer,id,hint:tier(id).rarity===1&&tier(offer.id).rarity===2?offer.white:offer.hint})
       .reduce((n,s)=>n+s.price,0);
   }
 }
-export function changeOutfit(d:SandboxRunner,cardId:number,ref:ReferenceData){
+export function changeOutfit(d:SandboxRunner,cardId:number,ref:ReferenceData,seed=true){
   if(cardId===d.uma.cardId)return;
+  clearDefaults(d);
   const base=customRunner(ref,{...d.uma,cardId,charaId:Math.floor(cardId/100),aptitudes:undefined});
   const own=ownInherited(cardId);
   const old=d.uma.skills.find(s=>nativeUnique(ref.metadata.skills[s.id]));
@@ -93,6 +124,7 @@ export function changeOutfit(d:SandboxRunner,cardId:number,ref:ReferenceData){
   d.strategy=base.strategy;
   d.completed=[];
   d.offers=d.offers.filter(o=>!own.includes(o.id));
+  if(seed)offerOutfit(d,ref);
 }
 export function learned(d:SandboxRunner,ref:ReferenceData){
   return d.uma.skills.filter(s=>!nativeUnique(ref.metadata.skills[s.id]));

@@ -1,4 +1,5 @@
 import original from './career-reference.json';
+import {offers} from './advisor-reference.json';
 import updates from './grandmasters.json';
 const bundled=structuredClone(original);
 for (const [key,rows] of Object.entries(updates.career)){
@@ -13,11 +14,21 @@ export const fitsOutfit=(id:number,card:number|null)=>!rules[id]||card===null||r
 /** Shared live career maps; readers retaining a map keep seeing fresh entries. */
 export const installedCareer=structuredClone(bundled);
 export let installedMasterRevision='';
+type Unlocks=Record<number,number[][]>;
+let installedUnlocks:Unlocks={};
+let availability:Record<number,number>=updates.career.outfitAvailability;
+export const outfitAvailableFrom=(card:number)=>availability[card];
+export function nativeOffers(card:number,rank=5){
+  return (installedUnlocks[card]??(offers as Unlocks)[card]??[])
+    .filter(([,level])=>level<=rank).map(([id])=>id);
+}
 export function installMasterCareer(value:unknown):void {
   const incoming=value as typeof bundled|undefined;
   const valid=incoming?.schema===2&&!!incoming.source?.sha256;
   const revision=valid?incoming!.source.sha256:'';
   if(revision===installedMasterRevision)return;
+  availability={...updates.career.outfitAvailability,...(valid?(value as {outfitAvailability?:Record<number,number>}).outfitAvailability:{})};
+  installedUnlocks=valid?(value as {outfitSkills?:Unlocks}).outfitSkills??{}:{};
   for(const key of Object.keys(rules))delete rules[key];
   Object.assign(rules,updates.career.evolutions,valid?(value as {evolutions?:Record<string,Evolution>}).evolutions:{});
   const data=structuredClone(bundled);

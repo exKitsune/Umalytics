@@ -34,6 +34,50 @@ def fixture():
 class SkillCompilerTests(unittest.TestCase):
     def setUp(self): self.compiler = Compiler(fixture())
 
+    def test_restricted_target_imports_follow_the_worker_revision(self):
+        from game_race_data import offline_projection
+        from master_metadata import engine_rows
+        from globalsim_bridge.skill_catalog import ATOM, GRANDMASTERS_MARGIN_SOURCES, GRANDMASTERS_SOLO_SOURCES
+        rows = engine_rows(offline_projection()['skills'])
+        untested = deepcopy(rows['100851'])
+        untested['condition_groups'][0]['effects'][1]['target_details'] = 6
+        # Pin the last pre-target build. Newer workers can also report margins.
+        legacy = '97c93f125eaf20da53b180af4eb2bb2ff88c471b2c124bd6be87cd8b69d751b1'
+        self.assertIn(legacy,GRANDMASTERS_MARGIN_SOURCES)
+        self.assertNotIn(legacy,GRANDMASTERS_SOLO_SOURCES)
+        for source in GRANDMASTERS_MARGIN_SOURCES:
+            with self.subTest(source=source):
+                compiler = Compiler.for_source(fixture(),source)
+                for sid in ('100851','900851','202541','202542','108501111','108501211'):
+                    raw = rows[sid]
+                    # Isolate targeting from the compact fixture's predicate subset.
+                    for group in raw['condition_groups']:
+                        compiler.ops.update((k,op) for k,op,_ in ATOM.findall(group['condition']))
+                    accepted,_,rejected = compiler.additions({sid:raw},{})
+                    self.assertIn(sid,accepted if source in GRANDMASTERS_SOLO_SOURCES else rejected)
+                self.assertIn('100851',compiler.additions({'100851':untested},{})[2])
+                buff = deepcopy(rows['100851'])
+                buff['condition_groups'][0]['effects'][1]['value'] = 500
+                self.assertIn('100851',compiler.additions({'100851':buff},{})[2])
+
+    def test_only_the_exact_inactive_event_bonus_can_reuse_the_pinned_definition(self):
+        from game_race_data import offline_projection
+        from master_metadata import engine_rows
+        from globalsim_bridge.skill_catalog import GRANDMASTERS_SOURCE
+        row = engine_rows(offline_projection()['skills'])['1000013']
+        installed = {**fixture(), '1000012': dict(alternatives=[], raceInactive=True, tags=[0])}
+        compiler = Compiler.for_source(installed, GRANDMASTERS_SOURCE)
+        self.assertEqual(compiler.compile(row), installed['1000012'])
+        mixed = deepcopy(row)
+        mixed['condition_groups'][0]['effects'].append(dict(type=1, value=10000))
+        for altered in (mixed, dict(row, id=1000014), dict(row, dataRegion='JP'),
+                        dict(row, unsupportedFields=['future'])):
+            with self.assertRaises(ValueError):
+                compiler.compile(altered)
+        for legacy in (Compiler(installed), Compiler.for_source(fixture(), GRANDMASTERS_SOURCE)):
+            with self.assertRaises(ValueError):
+                legacy.compile(row)
+
     def test_release_engine_pin_has_an_audited_skill_import_contract(self):
         lock=json.loads((ROOT/'simulation/source-lock.json').read_bytes())
         self.assertTrue(audited_build({'sourceCommit': None if lock.get('pendingReview') else lock['revision'],
@@ -143,6 +187,46 @@ class InstalledCatalogTests(unittest.TestCase):
         config=self.sim.bindings({'bundles':[bundle]},'test')[0][bundle['engine_id']].config
         return manifest,bundle,config,references(config)
 
+    def test_global_master_coverage_on_prepared_engine(self):
+        from game_race_data import offline_projection
+        from master_metadata import engine_rows
+        # Use the packaged base definitions but the target build's import rules.
+        # A developer may still be running the previous released executable.
+        refs = ReferenceData.load(ROOT / self.base['appRoot'], ROOT / self.base['resourceRoot'], self.base['profile'])
+        lock = json.loads((ROOT / 'simulation/source-lock.json').read_bytes())
+        compiler = Compiler.for_source(refs.skill_data, lock['preparedSourceSha256'])
+        rows = engine_rows(offline_projection()['skills'])
+        accepted, _, rejected = compiler.additions(rows, refs.skill_data)
+        missing = set(rows) - set(refs.skill_data) - set(accepted)
+        inactive = {sid for sid, skill in {**refs.skill_data, **accepted}.items()
+                    if sid in rows and skill.get('raceInactive')}
+        self.assertEqual(inactive, {'1000011', '1000012', '1000013'})
+        self.assertEqual(rows['1000013']['condition_groups'], rows['1000012']['condition_groups'])
+        self.assertEqual(accepted.get('1000013', refs.skill_data.get('1000013')), refs.skill_data['1000012'])
+        self.assertFalse(missing, {sid: (rows[sid].get('name_en'), rejected.get(sid)) for sid in sorted(missing)})
+
+        # Imports never replace IDs in a signed base bundle. Check for new
+        # conditions or numeric effects under those IDs as well as new IDs.
+        active = {sid: rows[sid] for sid in (rows.keys() & refs.skill_data.keys()) - inactive}
+        compiled, _, errors = compiler.additions(active, {})
+        self.assertFalse(errors, errors)
+        for sid, proposed in compiled.items():
+            pinned = refs.skill_data[sid]
+            with self.subTest(sid=sid, name=rows[sid].get('name_en')):
+                for key in ('rarity', 'wisdomCheck', 'priority'):
+                    self.assertEqual(pinned[key], proposed[key])
+                # The worker reads only the green-skill bit from tag IDs.
+                self.assertEqual(any(601<=tag<=615 for tag in pinned['tags']), bool(proposed['tags']))
+                for a, b in zip(pinned['alternatives'], proposed['alternatives'], strict=True):
+                    self.assertEqual({k:v for k,v in a.items() if k!='effects'},
+                                     {k:v for k,v in b.items() if k!='effects'})
+                    for old, new in zip(a['effects'], b['effects'], strict=True):
+                        # Purchased non-unique skills use level 1, even at max hint.
+                        if pinned['rarity'] not in (3,4,5):
+                            old = {**old, 'levelModifiers': old['levelModifiers'][:1]}
+                            new = {**new, 'levelModifiers': new['levelModifiers'][:1]}
+                        self.assertEqual(old, new)
+
     def test_unchanged_catalog_skips_snapshot_and_tracks_refresh_during_read(self):
         catalog = self.sim.service.catalog
         original = catalog.engine_snapshot
@@ -176,6 +260,35 @@ class InstalledCatalogTests(unittest.TestCase):
         # A restarted service retains old catalog identities even offline.
         self.sim.skill_catalog=EngineSkillCatalog(self.sim)
         self.assertIn(first,self.current()[0]['bundles'])
+
+    def test_custom_draws_keep_shared_skills_aligned_without_awarding_missing_skills(self):
+        from test_sandbox import setup
+        from advisor_solo_draws import matched
+        from advisor_time_trial import Trials
+        from globalsim_bridge.skill_catalog import GRANDMASTERS_SOURCE
+        _,_,config,refs = self.current()
+        if (config.skill_catalog or {}).get('mechanicsSource')!=GRANDMASTERS_SOURCE:
+            self.skipTest('Current single-runner worker required')
+        template = setup()['participants'][0]
+        def runner(*extra):
+            inventory = (110061,200331,200572,201352,201571,201611,*extra)
+            skills = [dict(id=i,level=5 if i==110061 else 1) for i in sorted(inventory)]
+            return dict(template,uma=dict(template['uma'],charaId=1006,cardId=100602,skills=skills))
+        course = dict(courseId=10506,weather=1,ground=1,season=1,time=2,grade=100)
+        trials = Trials(config,refs,dict(course=course,mood=5,seed=15537,stress=0,kind='custom'),lambda _:None)
+        self.addCleanup(trials.close)
+        seeds = trials.draws(64)
+        # Uma Stan needs another runner. Concentration modifies start delay.
+        control,crowd,start = matched([runner(),runner(201591),runner(200431)])
+        before = trials.race(control,seeds)
+        inactive = trials.race(crowd,seeds)
+        early = trials.race(start,seeds)
+        self.assertEqual(before,inactive)
+        self.assertEqual(before.splits,inactive.splits)
+        self.assertEqual(before.health,inactive.health)
+        self.assertFalse(any(200431 in row[2] or 201591 in row[2] for row in before))
+        self.assertTrue(any(200431 in row[2] for row in early))
+        self.assertTrue(any(a[0]!=b[0] for a,b in zip(before,early,strict=True)))
 
     def test_rival_aggregates_match_the_same_runner_in_the_player_slot(self):
         from test_sandbox import setup
@@ -221,6 +334,111 @@ class InstalledCatalogTests(unittest.TestCase):
             self.assertAlmostEqual(row[5]/1000,player['time'],delta=.00051)
             self.assertAlmostEqual(row[7]/1e6,player['start'],delta=.00000051)
             self.assertEqual(row[9:],[int(s in player['activated']) for s in (200431,200332)])
+
+    def test_carnival_bonus_is_inactive_but_retained_in_the_learned_skill_count(self):
+        from game_race_data import offline_projection
+        from master_metadata import engine_rows
+        from globalsim_bridge.skill_catalog import GRANDMASTERS_SOURCE
+        from test_sandbox import setup
+        rows = engine_rows(offline_projection()['skills'])
+        self.rows = {sid: rows[sid] for sid in ('1000013', '210281')}
+        _, _, config, refs = self.current()
+        if (config.skill_catalog or {}).get('mechanicsSource') != GRANDMASTERS_SOURCE:
+            self.skipTest('Requires a worker with event-only import support')
+        self.assertEqual(refs.skill_data['1000013'], refs.skill_data['1000012'])
+        value = setup()
+        value.update(courseId=10903, keepSeed=True, shuffleGates=False, seed=4)
+        for runner in value['participants']:
+            runner['uma']['skills'] = [dict(id=200431, level=1)]
+
+        def race(bonus, own_skill=200431):
+            skills = [dict(id=own_skill, level=1)]
+            if bonus:
+                skills.append(dict(id=bonus, level=1))
+            value['participants'][0]['uma']['skills'] = skills
+            spec, _ = prepare(value, refs)
+            spec['retainAllFrames'] = False
+            ordinary = _run_worker(config, _canonical(spec)+b'\n')[0]
+            spec.update(omitFrames=True, decisionTrace=False, traceConservePower=False)
+            spec.pop('dataSignature', None)
+            data = spec.pop('skillData')
+            payload = dict(threads=3, advisorRaces=[dict(spec, seed=i) for i in range(1,20)], skillData=data)
+            fast = _run_worker(config, _canonical(payload)+b'\n')[0]
+            from globalsim_bridge.decision_trace import expand_trace
+            applied = [e for e in expand_trace(ordinary['decisionTrace'])['events']
+                       if e['kind']=='effect-applied' and e['horseIndex']==0]
+            self.assertFalse(any(e['skillId']==str(bonus) for e in applied))
+            boost = next((e['data']['modifier'] for e in applied if e['skillId']=='210281'),None)
+            return ordinary['results'], ordinary['frames'], fast['advisorResults'], boost
+
+        baseline = race(None)
+        for bonus in (1000011, 1000012, 1000013):
+            self.assertEqual(race(bonus), baseline, bonus)
+
+        # Like both older bonus IDs, the learned entry can still strengthen
+        # Wisdom of the Earth, even though no Carnival effect fires.
+        self.assertAlmostEqual(race(None,210281)[-1], .35, places=6)
+        first = race(1000012,210281)
+        self.assertAlmostEqual(first[-1], .3535, places=6)
+        self.assertEqual(race(1000013,210281), first)
+
+    def test_global_speed_debuffs_reach_only_the_intended_rivals(self):
+        from game_race_data import offline_projection
+        from master_metadata import engine_rows
+        from globalsim_bridge.decision_trace import expand_trace
+        from globalsim_bridge.skill_catalog import GRANDMASTERS_SOLO_SOURCES
+        from test_sandbox import setup
+
+        # Exercise the unmodified Global definitions, including all self boosts.
+        speeds = {100851: -.05, 900851: -.025, 202541: -.15, 202542: -.035, 108501111: -.15, 108501211: -.15}
+        rows = engine_rows(offline_projection()['skills'])
+        self.rows = {str(i): rows[str(i)] for i in speeds}
+        _, _, config, refs = self.current()
+        if (config.skill_catalog or {}).get('mechanicsSource') not in GRANDMASTERS_SOLO_SOURCES:
+            self.skipTest('Requires a worker with top-four targeting')
+        value = setup()
+        value.update(courseId=10903, keepSeed=True, shuffleGates=False, seed=4)
+        # Same field, interchanging white and gold so each gets a chance to fire.
+        covered = set()
+        split_top_four = False
+        for white, gold in ((202542, 202541), (202541, 202542)):
+            ids = [None, None, None, 100851, 900851, gold, white, 108501111, 108501211]
+            for index, (runner, sid) in enumerate(zip(value['participants'], ids)):
+                runner.update(strategy=3 if index>=2 else 1, team=index//3)
+                runner['uma']['skills'] = [dict(id=sid, level=1)] if sid else []
+            spec, _ = prepare(value, refs)
+            spec['retainAllFrames'] = True
+            out = _run_worker(config, _canonical(spec)+b'\n')[0]
+            events = expand_trace(out['decisionTrace'])['events']
+            self.assertTrue(out['decisionTrace']['complete'])
+            for event in events:
+                if event['kind'] != 'effect-queued':
+                    continue
+                sid, owner = int(event['skillId']), event['horseIndex']
+                # Selection uses positions at the start of the activation tick.
+                horses = out['frames'][event['tick']-1]['horses']
+                order = sorted(range(9), key=lambda i: -horses[i]['pos'])
+                at = order.index(owner)
+                if sid in (100851, 900851):
+                    candidates = order[:4]
+                    split_top_four |= any(i//3==owner//3 for i in candidates) and order[4]//3!=owner//3
+                elif event['data']['ability']==1:
+                    count = 1 if sid==108501211 else 3
+                    candidates = order[max(0,at-count):at][::-1]
+                else:
+                    candidates = order[at+1:at+4]
+                self.assertEqual(event['data']['targets'], [i for i in candidates if i//3!=owner//3], sid)
+            for sid, speed in speeds.items():
+                queued = [i for e in events if e['kind']=='effect-queued' and e['skillId']==str(sid)
+                          for i in e['data']['targets']]
+                applied = [e for e in events if e['kind']=='effect-applied' and e['skillId']==str(sid)
+                           and e['data']['type']==21]
+                self.assertCountEqual(queued, [e['horseIndex'] for e in applied], sid)
+                for e in applied:
+                    self.assertAlmostEqual(e['data']['modifier'], speed, places=6)
+                    covered.add(sid)
+        self.assertEqual(covered, set(speeds))
+        self.assertTrue(split_top_four, 'Exercise teammate exclusion with a rival in fifth')
 
     def test_advisor_matches_standard_worker_and_isolates_start_modifier(self):
         from test_sandbox import setup
@@ -388,6 +606,9 @@ class InstalledCatalogTests(unittest.TestCase):
         self.assertEqual(updated.skill_data['202999']['alternatives'][0]['effects'][0]['modifier'],500000)
         self.assertNotIn('203999',updated.skill_data)
         self.assertIn('Unsupported condition',self.sim.skill_catalog.rejected['203999'])
+        self.assertIn('203999',self.sim.skill_catalog.issues_for(second['skillCatalog']))
+        self.assertEqual(self.sim.skill_catalog.issues_for(first['skillCatalog']),{})
+        self.assertEqual(self.sim.skill_catalog.issues_for(None),{})
 
 
 if __name__=='__main__':unittest.main()

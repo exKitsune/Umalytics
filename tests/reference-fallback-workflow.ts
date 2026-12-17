@@ -11,6 +11,7 @@ import { motionFor } from '../src/data/motion-analysis';
 import { effectValue } from '../src/data/effect-value';
 import { assembleReferenceData, skillName } from '../src/data/reference';
 import {skillSearch} from '../src/sandbox/search';
+import {outfitAvailableFrom} from '../src/data/installed-master';
 import {isOutfitReleased} from '../src/sandbox/outfit-release';
 import careerFallback from '../src/data/career-fallback.json';
 
@@ -59,9 +60,11 @@ assert.equal(JSON.parse(await readFile(career,'utf8')).supports[99999].name,'日
 assert.deepEqual(JSON.parse(await readFile(career,'utf8')).outfitGlobalReleases,{'100101':'2025-06-26','999101':'2099-01-01','999201':null});
 assert.equal(isOutfitReleased(100101,'2025-06-25T23:59:59.999Z'),false,'Scheduled Global outfits stay hidden before their release date.');
 assert.equal(isOutfitReleased(100101,'2025-06-26T00:00:00Z'),true,'The release boundary uses UTC consistently.');
-const unreleasedOutfit=Object.entries(careerFallback.outfitGlobalReleases).find(([,date])=>date===null);
+const unreleasedOutfit=Object.entries(careerFallback.outfitGlobalReleases).find(([id,date])=>date===null&&!outfitAvailableFrom(+id));
 assert.ok(unreleasedOutfit,'Catalog retains JP-only outfits.');
 assert.equal(isOutfitReleased(Number(unreleasedOutfit[0]),'2099-01-01'),false,'Missing Global release dates do not inherit the JP date.');
+assert.equal(isOutfitReleased(108501,'2026-12-14T21:59:59Z'),false);
+assert.equal(isOutfitReleased(108501,'2026-12-14T22:00:00Z'),true,'A live Global outfit with no editorial date is available at the installed unlock timestamp.');
 assert.equal(isOutfitReleased(99999999,'2099-01-01'),false,'Unknown outfits are not assumed released.');
 assert.equal(isOutfitReleased(100101,new Date(NaN)),false);
 assert.equal(fallbackRef.metadata.skills[860001].dataRegion,'JP');

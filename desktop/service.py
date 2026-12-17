@@ -68,6 +68,7 @@ class LocalServer(ThreadingHTTPServer):
 
 def settings_default():
     return {'schemaVersion': 1, 'collectionEnabled': True, 'anonymizeExports': True,
+            'openAdvisor': True, 'focusOnCareerEnd': False,
             'categories': {category: category not in ('career', 'team-trials') for category in CATEGORIES},
             'preferences': {'theme': 'dark', 'fontScale': 100, 'courseAssignments': {}, 'browserMigrationComplete': False}}
 
@@ -371,7 +372,8 @@ class Service:
             pass
 
     def update_settings(self, patch, persist=True):
-        if not isinstance(patch, dict) or set(patch) - {'schemaVersion', 'collectionEnabled', 'categories', 'preferences', 'exportDirectory', 'anonymizeExports'}:
+        if not isinstance(patch, dict) or set(patch) - {'schemaVersion', 'collectionEnabled', 'categories', 'preferences', 'exportDirectory', 'anonymizeExports',
+                                                      'openAdvisor', 'focusOnCareerEnd'}:
             raise ValueError('Unknown setting.')
         if 'schemaVersion' in patch and patch['schemaVersion'] != 1:
             raise ValueError('Unsupported settings version.')
@@ -387,6 +389,11 @@ class Service:
         candidate = deepcopy(self.settings)
         if 'collectionEnabled' in patch:
             candidate['collectionEnabled'] = patch['collectionEnabled']
+        for key in ('openAdvisor', 'focusOnCareerEnd'):
+            if key in patch:
+                if type(patch[key]) is not bool:
+                    raise ValueError('Career-end options must be boolean.')
+                candidate[key] = patch[key]
         if 'anonymizeExports' in patch:
             candidate['anonymizeExports'] = patch['anonymizeExports']
         candidate['categories'].update(categories)
@@ -399,6 +406,14 @@ class Service:
             atomic_json(self.settings_path, candidate)
         self.settings = candidate
         return self.public_settings()
+
+    def career_notification(self):
+        # Deliver the preferences with the signal, even on the first poll
+        # before the webview loads settings. Never modify the cached signal.
+        settings = self.settings
+        signal = self.advisor.signal() if settings['collectionEnabled'] else None
+        if signal:
+            return dict(signal, openAdvisor=settings['openAdvisor'], focus=settings['focusOnCareerEnd'])
 
     def public_settings(self):
         return dict(self.settings, categories=dict(self.settings['categories']),
@@ -1209,7 +1224,7 @@ def make_handler(service):
                                     'installedRaceRevision': service.game_race_data.read().get('installedGameRaceSource', {}).get('sha256'),
                                     'analysisService': service.analysis_service.available, 'analysisBackground': service.analysis_service.status(), 'analysisEvents': True,
                                     'storageOptimization': service.storage_optimizer.status(),
-                                    'advisorOpen': service.advisor.signal() if service.settings['collectionEnabled'] else None,
+                                    'advisorOpen': service.career_notification(),
                                     'csrfToken': service.csrf, 'debugCapture': service.debug_capture.status(), 'proxy': service.collector_health(), 'certificate': service.certificate(),
                                     'launchOption': steam_launch_option(service),
                                     'dataDirectory': str(service.data_dir),

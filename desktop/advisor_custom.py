@@ -2,7 +2,7 @@
 import re
 
 from advisor_plans import qualifies
-from career_shops import advisor_reference, fingerprint, offered_tiers
+from career_shops import advisor_reference, fingerprint, native_skills, offered_tiers
 from sandbox_inputs import aptitudes, boolean, build, integer
 
 
@@ -46,7 +46,7 @@ def custom_shop(data, master, definitions):
     focal = dict(uma=uma,strategy=integer(data.get('strategy'),'Strategy',1,4),aptitudeOverrides={})
     fast = boolean(data.get('fast'),'Fast Learner')
     budget = integer(data.get('budget'),'SP',0,99999)
-    rank = integer(data.get('rank'),'Awakening level',1,5)
+    rank = integer(data.get('rank'),'Potential level',1,5)
     career = master['career']
     skills = career['skills']
     owners = master.get('localCatalog',{}).get('skillOwners',{})
@@ -99,7 +99,7 @@ def custom_shop(data, master, definitions):
         hints[group,row['rarity']] = integer(offer.get('hint'),'Hint',0,5)
         if row['rarity']==2:
             hints[group,1] = integer(offer.get('white',0),'Prerequisite hint',0,5)
-    native = {i for i,level in advisor_reference()['offers'].get(str(card),[]) if level<=rank}
+    native = native_skills(career,card,rank)
     choices = [dict(c,evo=None) for c in offered_tiers(career,base_owned,hints,fast,native,set())
                if skills[str(c['id'])]['order']<=ceilings[c['group']]]
     if not {o['id'] for o in offers}<={c['id'] for c in choices}:

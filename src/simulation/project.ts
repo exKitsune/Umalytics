@@ -4,6 +4,7 @@ import {traceIndex,eventsOf} from './trace-index';
 import type { Race, Runner, Frame } from '../data/types';
 import type { RaceAnalysis, RunnerAnalysis, SkillRow, SkillActivation, StatusInterval } from '../data/analytics';
 import type { ReferenceData } from '../data/reference';
+import { effectNames } from '../data/skill-effect-names';
 import {resolveCourseIdentity} from '../data/course-detection';
 import type { PreparedRace, PreparedRunner } from '../analysis/prepared';
 import type { RunnerMotion, MotionSample, MotionBand } from '../data/race-motion';
@@ -140,8 +141,9 @@ function skills(runner:Runner,events:DecisionEvent[],modeled:JsonObject,referenc
     const add=(label:string,value:number|string,unit:string,detail:string)=>items.push({label,value,unit,detail,evidence:'simulated'});
     for(const check of wit)add('Wit check',check.data.checked?(check.data.passed?'Passed':'Failed'):'Not required','',`Actual engine check at ${check.time.toFixed(3)} s.`);
     for(const e of ownApplied){
-      const type=Number(e.data.type),names:Record<number,[string,string]>={1:['Speed stat',''],2:['Stamina stat',''],3:['Power stat',''],4:['Guts stat',''],5:['Wit stat',''],8:['Vision distance','m'],9:['HP effect','% max HP'],10:['Gate delay multiplier','×'],14:['Gate delay override','s'],21:['Current speed','m/s'],22:['Current speed','m/s'],27:['Target speed','m/s'],28:['Lane speed','m/s'],31:['Acceleration','m/s²']};
-      const [label,unit]=names[type]??[`Effect ${type}`,''];
+      const type=Number(e.data.type),names:Record<number,[string,string]>={1:['Speed stat',''],2:['Stamina stat',''],3:['Power stat',''],4:['Guts stat',''],5:['Wit stat',''],8:['Vision distance','m'],9:['HP effect','% max HP'],10:['Gate delay multiplier','×'],13:['Rushed reset timer','s'],14:['Gate delay override','s'],21:['Current speed','m/s'],22:['Current speed','m/s'],27:['Target speed','m/s'],28:['Lane speed','m/s'],29:['Rushed chance modifier','pp'],31:['Acceleration','m/s²']};
+      const [label,unit]=names[type]??[effectNames[type]??`Effect ${type}`,''];
+      if(type===6){add('Running style','Runaway','',`Applied at ${e.time.toFixed(3)} s.`);continue;}
       add(label,Number(e.data.modifier)*(type===9?100:1),unit,`Applied engine modifier at ${e.time.toFixed(3)} s.`);
     }
     if(activations.length)items.push({label:'Movement / finish-time gain',value:null,unit:'',detail:unavailable,evidence:'unknown',reason:unavailable});

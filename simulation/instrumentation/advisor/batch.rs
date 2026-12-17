@@ -31,6 +31,10 @@ fn native() -> bool {
     }
 }
 
+#[path = "solo.rs"]
+mod solo;
+pub(crate) use solo::Solo;
+
 fn host(t: &Track, s: &Start) -> Option<Outcome> {
     #[cfg(advisor_native)]
     {
@@ -66,6 +70,7 @@ struct Batch {
     native: bool,
     summary: Summary,
     observe: bool,
+    watch: [i32; 8],
     shared: Option<Value>,
     draws: Option<Value>,
 }
@@ -98,6 +103,8 @@ enum Path {
 struct Meta {
     perm: [usize; 12],
     path: Path,
+    finish_hp: Option<f64>,
+    opportunity: u32,
     focal: usize,
     runners: usize,
     log: Option<Box<FieldLog>>,
@@ -137,6 +144,18 @@ impl Job<'_> {
         if let Some(log) = &mut self.meta.log {
             log.layout(src, spec);
         }
+        // Bits 0..8 hold ranks. Two bits per requested skill distinguish
+        // passed, failed and missing (including unsupported initialization).
+        if self.batch.watch[0] != 0 {
+            for skill in &field.solvers[spec.player_horse_index].borrow().pending_skills {
+                if let Some(id) = skill.numeric_skill_id {
+                    if let Some(index) = self.batch.watch.iter().position(|&x| x > 0 && id as i64 == i64::from(x)) {
+                        let state = if skill.cooldown_cache.never_normal { 2 } else { 1 };
+                        self.meta.opportunity |= state << (9 + 2 * index);
+                    }
+                }
+            }
+        }
         self.meta.focal = spec.player_horse_index;
         self.meta.runners = field.n;
         self.meta.path = Path::Prepared;
@@ -148,6 +167,8 @@ impl Job<'_> {
 enum Summary {
     Full,
     Cm,
+    // Identical races and draw schedules to Cm, with one extra outcome bit.
+    Rematch,
     Points,
 }
 
@@ -160,13 +181,14 @@ fn report(
     time: Value,
     empty: bool,
     spurt: bool,
+    rushed: bool,
 ) -> Value {
     json::arr(vec![
         json::num(place as f64),
         json::num(ally as f64),
         skills,
         time,
-        json::num((empty as u8 + 2 * spurt as u8) as f64),
+        json::num((empty as u8 + 2 * spurt as u8 + 4 * rushed as u8) as f64),
     ])
 }
 // A points race can include practice runners filling vacant allied slots.
@@ -257,6 +279,8 @@ fn compact(row: Value, summary: Summary) -> Result<Value, String> {
                 .ok_or("Missing penalty")? as i32,
         ));
     }
+    let rushed = summary == Summary::Rematch
+        && map.get("rush").and_then(Value::as_i64).ok_or("Missing rush")? > 0;
     Ok(report(
         place(0)?,
         place(1)?.min(place(2)?),
@@ -264,6 +288,7 @@ fn compact(row: Value, summary: Summary) -> Result<Value, String> {
         time,
         empty,
         spurt,
+        rushed,
     ))
 }
 impl Meta {
@@ -291,6 +316,8 @@ impl Meta {
         if let Some(log) = &mut self.log {
             log.finish(o, n);
         }
+        self.opportunity |= o.spurt_ranks;
+        self.finish_hp = Some(o.finish_hp as f64);
         self.path = path;
         if summary != Summary::Full {
             let place = |slot| {
@@ -330,6 +357,7 @@ impl Meta {
                 time,
                 o.empty != 0,
                 o.spurt != 0,
+                summary == Summary::Rematch && o.rush > 0,
             );
             return true;
         }
@@ -512,6 +540,9 @@ fn prepare(
             }
         }
         if meta.path == Path::Reference {
+            if let Value::Object(map) = &mut answer {
+                meta.finish_hp = map.remove("finishHp").and_then(|v| v.as_f64());
+            }
             if batch.native {
                 data[j].n = 0;
             }
@@ -594,6 +625,31 @@ fn next_balance(old: f64, host: f64, device: f64) -> f64 {
         return old;
     }
     ((1.0 + old) * (device / host).sqrt().clamp(0.80, 1.25) - 1.0).clamp(-0.5, 0.75)
+}
+
+#[cfg(test)]
+mod rematch_tests {
+    use super::{compact, json, Summary, Value};
+
+    #[test]
+    fn only_rematches_report_rushed_and_keep_the_original_finish_bits() {
+        for mask in 0..8 {
+            let row = json::obj(vec![
+                ("results", json::arr((0..9).map(|i| json::num(i as f64)).collect())),
+                ("time", json::num(92.5)),
+                ("activated", json::arr(vec![])),
+                ("empty", Value::Bool(mask & 1 != 0)),
+                ("spurt", Value::Bool(mask & 2 != 0)),
+                ("rush", json::num((mask >> 2) as f64)),
+            ]);
+            for (kind, expected) in [(Summary::Cm, mask & 3), (Summary::Rematch, mask)] {
+                let result = compact(row.clone(), kind).unwrap();
+                let fields = result.as_array().unwrap();
+                assert_eq!(fields.len(), 5);
+                assert_eq!(fields[4].as_i64(), Some(expected));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -773,30 +829,31 @@ impl Pool {
         let summary = match map.get("advisorSummary") {
             None | Some(Value::Bool(false)) => Summary::Full,
             Some(Value::Bool(true)) if all_nine => Summary::Cm,
+            Some(Value::String(mode)) if mode == "rematch" && all_nine => Summary::Rematch,
             Some(Value::String(mode)) if mode == "points" && twelve => Summary::Points,
             _ => return Err("Invalid summary format for lineup".into()),
         };
+        let mut watch = [0; 8];
+        if let Some(value) = map.get("advisorSpurtWatch") {
+            let ids = value.as_array().ok_or("Expected spurt skill ids")?;
+            if !matches!(summary, Summary::Cm | Summary::Rematch) || ids.is_empty() || ids.len() > watch.len() {
+                return Err("Invalid spurt watch for CM".into());
+            }
+            for (slot, id) in watch.iter_mut().zip(ids) {
+                *slot = id.as_i64().filter(|&n| (1..=2147483647).contains(&n))
+                    .ok_or("Invalid spurt skill id")? as i32;
+            }
+        }
         // Validate once per packet. The same batch can contain ordinary
         // checks, omissions and a screening heat, selected per compact row.
         let draws = if let Some(value) = map.remove("advisorRolls") {
-            if summary != Summary::Cm || !matches!(shared, Some(Value::Object(_))) {
+            if !matches!(summary, Summary::Cm | Summary::Rematch)
+                || !matches!(shared, Some(Value::Object(_)))
+            {
                 return Err("Skill draw schedules require compact CM races".into());
             }
-            let keys = value.as_array().ok_or("Expected a skill draw schedule")?;
-            if keys.is_empty() || keys.len() > 192 {
-                return Err("Invalid skill draw schedule length".into());
-            }
-            let mut previous = 0.;
-            let mut ids = Vec::with_capacity(keys.len());
-            for key in keys {
-                let id = key.as_f64().ok_or("Expected a numeric skill ID")?;
-                if !(id > previous && id <= i32::MAX as f64 && id.fract() == 0.) {
-                    return Err("Skill draw IDs must be positive, unique and sorted".into());
-                }
-                ids.push(Value::String((id as i32).to_string()));
-                previous = id;
-            }
-            Some(Value::Shared(Arc::new(Value::Array(ids))))
+            let schedule = retail_initialization::draw_schedule(&value, 192)?;
+            Some(Value::Shared(Arc::new(schedule)))
         } else {
             None
         };
@@ -946,6 +1003,7 @@ impl Pool {
             gpu,
             end: n,
             block,
+            watch,
             summary,
         });
         let mut ordered = match self.collect(&batch, threads, allow_device) {
@@ -981,6 +1039,7 @@ impl Pool {
                 gpu: 0,
                 end: missing.len(),
                 block: 2,
+                watch,
                 summary,
             });
             for (i, row) in missing
@@ -997,6 +1056,10 @@ impl Pool {
             }
             ordered = restored;
         }
+        // Optional sidecar preserves existing compact result and margin layouts.
+        let mut opportunities = (watch[0] != 0).then(|| Vec::with_capacity(n));
+        let mut health = (map.get("advisorFinishHp").and_then(Value::as_bool) == Some(true))
+            .then(|| Vec::with_capacity(n));
         let mut output = Vec::with_capacity(n);
         let (mut gpu, mut reference) = (0, 0);
         for (mut row, meta) in ordered {
@@ -1008,6 +1071,18 @@ impl Pool {
             }
             if let Some(panel) = &mut panel {
                 panel.add(output.len(), &meta, margins.then_some(&mut row))?;
+            }
+            if let Some(values) = &mut opportunities {
+                values.push(if meta.path == Path::Reference {
+                    Value::Null
+                } else {
+                    json::num(meta.opportunity as f64)
+                });
+            }
+            if let Some(values) = &mut health {
+                let hp = meta.finish_hp.filter(|v| (0.0..=1.0).contains(v))
+                    .ok_or("Missing finish HP")?;
+                values.push(json::num((hp * 10000.).round()));
             }
             output.push(row);
         }
@@ -1022,6 +1097,12 @@ impl Pool {
             ),
             ("reference", json::num(reference as f64)),
         ];
+        if let Some(values) = opportunities {
+            response.push(("advisorSpurtRanks", Value::Array(values)));
+        }
+        if let Some(values) = health {
+            response.push(("advisorFinishHp", Value::Array(values)));
+        }
         if let Some(panel) = panel {
             response.push(("advisorObservations", panel.report()));
         }

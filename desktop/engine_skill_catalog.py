@@ -22,9 +22,18 @@ class EngineSkillCatalog:
         self.simulation = simulation
         self.directory = simulation.service.data_dir / 'engine-skill-catalogs'
         self.memo = None
-        self.rejected = {}
+        self._report = (None, {})
         self.display_cache = {}
         self.display_lock = threading.Lock()
+
+    @property
+    def rejected(self):
+        return self._report[1]
+
+    def issues_for(self, key):
+        """Only describe a failed import for the catalog that attempted it."""
+        active, issues = self._report
+        return issues if key and key == active else {}
 
     def path(self, key, display=False):
         if not re.fullmatch(r'[a-f0-9]{64}', str(key)):
@@ -78,7 +87,7 @@ class EngineSkillCatalog:
             rows.update(engine_rows(installed['skills']))
         mechanics = build.get('instrumentation', {}).get('sourceSha256')
         gm = mechanics in GRANDMASTERS_SOURCES
-        additions, presentation, self.rejected = Compiler(refs.skill_data, gm).additions(rows, refs.skill_data)
+        additions, presentation, rejected = Compiler.for_source(refs.skill_data, mechanics).additions(rows, refs.skill_data)
         snapshot = dict(contract=CONTRACT, artifact=base['artifact_sha256'], baseData=refs.fingerprint,
             source=source or SOURCE, rows={sid:rows[sid] for sid in additions}, definitions=additions, presentation=presentation)
         if gm:
@@ -108,6 +117,7 @@ class EngineSkillCatalog:
             except (ValueError, OSError, KeyError, TypeError):
                 if file.stem == key: raise
                 continue
+        self._report = (key, rejected)
         self.memo = (stamp, extended)
         return deepcopy(extended)
 

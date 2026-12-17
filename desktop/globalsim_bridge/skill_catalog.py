@@ -19,8 +19,13 @@ AUDITED_SOURCE_COMMITS = frozenset((SOURCE_COMMIT, 'b8cd8842259cc90f90be6d8640e0
 # scaling. Its runtime fixes are exercised by the upstream and importer panels.
 # A pending local build is identified by its exact source, never by claiming
 # the unmodified upstream commit already contains our instrumentation.
-GRANDMASTERS_SOURCE = '97c93f125eaf20da53b180af4eb2bb2ff88c471b2c124bd6be87cd8b69d751b1'
-GRANDMASTERS_MARGIN_SOURCES = (GRANDMASTERS_SOURCE, '77f3cee5e3d1deeb6ec20bcd1084dc935bae9ca09175334fd4cd36daf2b173d5')
+GRANDMASTERS_SOURCE = '32599b949a582ab58b87caeff2dad91d6074dc8ae8573ce59750eb3b82abd807'
+GRANDMASTERS_HP_SOURCES = (GRANDMASTERS_SOURCE, 'd5d4018b20dafeaff01dd8862a939eb80587b211229a2bb9bc921caf317bf939')
+# Keep the prior hash in the capability set when advancing the current worker.
+GRANDMASTERS_RUSH_SOURCES = (*GRANDMASTERS_HP_SOURCES, '37d984ad745c8ea6715db6366254b5557f5f84f1b62118ff6fd3f94ff3094081')
+GRANDMASTERS_TIER_SOURCES = (*GRANDMASTERS_RUSH_SOURCES, '071d3f4f018c6577ae972d411f6d403ad9e038d88f928487a41feca1356248c6')
+GRANDMASTERS_SOLO_SOURCES = (*GRANDMASTERS_TIER_SOURCES, '214d0d3b1441a7bfd7f091f0a61cdaf56a311ebdf386b409a89610da1ed74330')
+GRANDMASTERS_MARGIN_SOURCES = (*GRANDMASTERS_SOLO_SOURCES, '97c93f125eaf20da53b180af4eb2bb2ff88c471b2c124bd6be87cd8b69d751b1', '77f3cee5e3d1deeb6ec20bcd1084dc935bae9ca09175334fd4cd36daf2b173d5')
 GRANDMASTERS_DRAW_SOURCE = '88eb9e6d293ebfdcc664089718a1ccc31ff582104c346cf24c8414d801b7a893'
 GRANDMASTERS_OBSERVATIONS_SOURCE = '032d5ed401309e0f0126dba5f93bb38d7beb8bb30307dca575db11ea6db6d646'
 GRANDMASTERS_OBSERVER_SOURCE = '52413a6b64539656c395b6b54bfc6e68b1a589c31e1e2d88cd3fcd0995d751ab'
@@ -84,9 +89,38 @@ def catalog_rows(originals):
     return result
 
 
+def _carnival_bonus(row):
+    # This Global entry has exactly the same event-only definition as v77's
+    # 1000012. Never drop a race effect from a changed or mixed definition.
+    if (row.get('id') != 1000013 or row.get('dataRegion') != 'Global'
+            or row.get('rarity') != 1 or row.get('activation') != 0
+            or row.get('unsupportedFields')):
+        return False
+    effects = [dict(type=kind, value=10000, value_scale=1, target=1, target_details=0,
+                    additional_activation=0) for kind in (502, 503)]
+    return row.get('condition_groups') == [dict(condition='', precondition='', base_time=-1,
+        time_scale=1, cd=0, effects=effects)]
+
+
 class Compiler:
+    @classmethod
+    def for_source(cls, installed, mechanics):
+        # Historical snapshots must validate with their original targeting rules.
+        result = cls(installed, mechanics in GRANDMASTERS_SOURCES)
+        if mechanics in GRANDMASTERS_SOLO_SOURCES:
+            # Negative CurrentSpeed to ranks 1–4 or nearest runners ahead/behind.
+            result.debuff_only = {(21, target, limit, 0, 1) for target, limit in
+                                  ((7, 5), (9, 3), (10, 3), (9, 1))} - result.effects
+            result.effects.update(result.debuff_only)
+        if mechanics in GRANDMASTERS_RUSH_SOURCES:
+            inactive = installed.get('1000012', {})
+            if inactive.get('raceInactive') is True and inactive.get('alternatives') == []:
+                result.carnival = inactive
+        return result
+
     def __init__(self, installed, grandmasters=False):
         self.grandmasters = grandmasters
+        self.debuff_only, self.carnival = set(), None
         self.ops, self.effects, self.durations = set(), set(), set()
         for skill in installed.values():
             for alt in skill['alternatives']:
@@ -121,6 +155,8 @@ class Compiler:
         return value
 
     def compile(self, row):
+        if self.carnival and _carnival_bonus(row):
+            return deepcopy(self.carnival)
         if row.get('unsupportedFields'):
             raise ValueError('Unknown skill fields: ' + ', '.join(row['unsupportedFields']))
         rarity, activation = row.get('rarity'), row.get('activation')
@@ -155,6 +191,8 @@ class Compiler:
                 value = raw.get('value')
                 if type(value) not in (int, float) or not math.isfinite(value) or abs(value) > 100000000:
                     raise ValueError('Invalid effect value')
+                if signature in self.debuff_only and value >= 0:
+                    raise ValueError('Unsupported effect/target/scaling: expected a speed debuff')
                 kind = signature[0]
                 curve = [1]*10 if kind == 37 else CURVES['stat' if kind in range(1, 6) else 'target' if kind == 27 else 'accel' if kind == 31 else 'other']
                 effects.append(dict(type=kind, target=signature[1], targetValue=signature[2], additionalActivate=signature[3], valueUsage=signature[4], modifier=value, levelModifiers=curve))

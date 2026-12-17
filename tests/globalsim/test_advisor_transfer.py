@@ -234,6 +234,27 @@ class ContextTests(unittest.TestCase):
                     self.assertGreater(forward[name][1],delta)
                     self.assertEqual(forward[name],[-x for x in reversed(back[name])])
 
+    def test_exhaustion_is_paired_across_packets_and_missing_flags_stay_unknown(self):
+        from advisor_comparison import Comparison
+        from advisor_interval import paired_win_interval
+        def row(value):
+            return False,3,(),value,0,dict(seconds=91.,spurt=False),()
+        for goal in ('solo','team'):
+            panel = Comparison([('Keep SP',[],0,None),('Your plan',[3],80,None),
+                                ('Build A',[1],80,None),('Build B',[2],90,None)],120,goal)
+            for lo,hi in ((0,7),(7,75),(75,120)):
+                panel.add((row(flag) for i in range(lo,hi)
+                           for flag in (False,i<10,5<=i<65,None if i==5 else False)),hi-lo)
+            rows = panel.finish()
+            self.assertEqual([r['empty'] for r in rows],[0,10,60,None])
+            a = panel.comparisons(1)['Build A']
+            b = panel.comparisons(2)['Your plan']
+            self.assertEqual(a['exhaustion'],list(paired_win_interval(5,55,120,.05/3)))
+            self.assertEqual(b['exhaustion'],[-x for x in reversed(a['exhaustion'])])
+            self.assertLess(a['exhaustion'][1],0)
+            self.assertNotIn('exhaustion',panel.comparisons(1)['Build B'])
+            self.assertNotIn('exhaustion',panel.comparisons(3)['Your plan'])
+
     def test_conditioned_search_isolated_by_owner_and_checkout(self):
         """Even low-WR skills remain eligible and get matched controls.
 
@@ -255,7 +276,7 @@ class ContextTests(unittest.TestCase):
         def build(ids):
             return runner(2,skills=[500,*ids],cardId=8301),[]
 
-        def experiment(goal):
+        def experiment(goal,align=True,exchanges=True):
             class Engine:
                 large = aligned = True
                 refs = SimpleNamespace(course_data={'30':track()})
@@ -263,6 +284,7 @@ class ContextTests(unittest.TestCase):
                 def __init__(self):
                     self.draws = 0
                     self.validate = set()
+                    self.rolls = set()
                     self.train = set()
                 def submit(self, batch, prefix=None):
                     return batch
@@ -272,7 +294,11 @@ class ContextTests(unittest.TestCase):
                         inventory = {s['id'] for s in p['uma']['skills']}
                         held = final and j>=skip
                         if held:
-                            assert '_rolls' not in p and '_omit' not in p
+                            assert '_omit' not in p
+                            assert ('_rolls' in p)==align
+                            if align:
+                                assert inventory<=set(json.loads(p['_rolls']))
+                                self.rolls.add(p['_rolls'])
                         group = self.validate if held else self.train
                         group.update(r['uma']['group'] for r in others[2:])
                         won = {7,12}<=inventory
@@ -286,21 +312,65 @@ class ContextTests(unittest.TestCase):
             with patch('advisor_optimizer.planner',return_value=build), \
                     patch('advisor_optimizer.evolution_plan',return_value=(focal,[])):
                 variants,panel,scores,n = optimize(engine,shop,career,metadata,params,teams,mates,
-                                                    [],lambda *_:None,collect=Comparison)
+                                                    [],lambda *_:None,collect=Comparison,align_final=align,
+                                                    exchanges=exchanges)
             self.assertEqual(40000,engine.draws)
+            self.assertEqual(params.get('matchedComparison',False),align)
+            self.assertEqual(len(engine.rolls),int(align))
+            self.assertTrue(all('_rolls' not in v[3] and '_draws' not in v[3] for v in variants))
+            if align:
+                self.assertEqual(json.loads(engine.rolls.pop()),
+                                 sorted({s['id'] for v in variants for s in v[3]['uma']['skills']}))
             self.assertTrue(params['search']['conditioned'])
             self.assertTrue(params['search']['matchedDraws'])
+            self.assertEqual(params['search']['seed'],47)
+            self.assertEqual(params['search']['locked'],[1])
+            self.assertEqual(params['search']['excluded'],[3])
+            from advisor_comparison import inventory_key
+            counts = params['search']['screening']
+            builds = [v for v in variants if v[0].startswith('Build ')]
+            self.assertEqual(len(builds),4)
+            reinvest = align and exchanges
+            self.assertEqual('Keep SP' in {r[0] for r in variants},not reinvest)
+            self.assertEqual(params['search'].get('finalistsOnly',False),reinvest)
+            self.assertEqual('exchanges' in params['search'],reinvest)
+            self.assertEqual(params['search']['validation'],len(variants)*n)
+            self.assertEqual(params['search']['training']+params['search']['validation'],40000)
+            self.assertTrue(all(counts[inventory_key(v[3])]>0 for v in builds))
+            self.assertLessEqual(sum(counts.values()),params['search']['training'])
             self.assertTrue(engine.train and engine.validate and engine.train.isdisjoint(engine.validate))
             self.assertEqual(set(scores),set(range(4,18)))
             self.assertTrue(all(s['pairs']>=2 for s in scores.values()))
             self.assertTrue(any({7,12}<=set(row[1]) for row in variants))
-            for _,ids,price,_ in variants[1:]:
+            for _,ids,price,_ in builds:
                 self.assertLessEqual(price,shop['budget'])
                 self.assertIn(1,ids)
                 self.assertFalse({2,3}.intersection(ids))
             return [(r['ids'],r['solo'],r['team'],n) for r in panel.finish()]
 
-        self.assertEqual(experiment('solo'),experiment('team'))
+        control = experiment('solo',False)
+        self.assertEqual(experiment('solo',exchanges=False),control)
+        updated = experiment('solo')
+        self.assertEqual(experiment('team'),updated)
+        self.assertGreaterEqual(updated[0][-1],control[0][-1])
+        self.assertEqual(max(r[1] for r in updated),updated[0][-1])
+
+    def test_search_log_counts_same_inventory_but_distinguishes_form_and_level(self):
+        from advisor_comparison import inventory_key, screening_counts
+        original = runner(skills=[120,170])
+        changes = runner(skills=[170,120])
+        changes['uma'].update(id='another',name='Not part of the index')
+        evolved = runner(skills=[120,190])
+        upgrade = runner(skills=[170,120])
+        upgrade['uma']['skills'][0]['level'] = 5
+        counts = screening_counts({(1,):30,(2,):17,(3,):0,(4,):47},
+                                  {(1,):original,(2,):changes,(3,):evolved,(4,):upgrade})
+        self.assertEqual(len(counts),2)
+        self.assertEqual(counts[inventory_key(original)],47)
+        self.assertEqual(inventory_key(original),inventory_key(changes))
+        self.assertNotEqual(inventory_key(original),inventory_key(upgrade))
+        self.assertNotIn(inventory_key(evolved),counts)
+        self.assertNotIn('another',json.dumps(counts))
 
     def test_common_schedule_never_changes_real_inventory(self):
         entries = [runner(skills=[5,2,9]),runner(skills=[7,2])]

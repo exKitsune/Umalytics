@@ -2,7 +2,7 @@
   import {tick} from 'svelte';
   import type {ReferenceData} from '../data/reference';
   import {evolutionFor,fitsOutfit} from '../data/installed-master';
-  import {displaySkills,withOwnUnique,equipSkill,outfitUniques,ownInherited,editorSkillName} from '../sandbox/editor';
+  import {displaySkills,withOwnUnique,defaultOutfitSkills,equipSkill,outfitUniques,ownInherited,editorSkillName} from '../sandbox/editor';
   import SkillFilters from './SkillFilters.svelte';
   import SaveAsDialog from './SaveAsDialog.svelte';
   import {totalSkillCost} from '../data/skill-cost';
@@ -24,16 +24,33 @@
   export let onTemplate:(name:string,skills:UmaBuild['skills'])=>Promise<void>;
   export let onClose:()=>void;
   export let applyLabel='Use build';
-  export let onDraft:(draft:UmaBuild)=>void=()=>{};
+  export let onDraft:(draft:UmaBuild,defaults:number[])=>void=()=>{};
+  export let outfitDefaults:number[]=[];
+  let defaults=outfitDefaults;
   let draft=withOwnUnique(structuredClone(value),reference),query='',loadOpen=false,tagText=(value.tags??[]).join(', '),template='',templateName='',failure='',showUnreleased=false;
   draft.aptitudes=buildAptitudes(draft);
   if(draft.name==='New Uma')draft.name=reference.metadata.characters[draft.charaId]||'Uma';
   let filters=emptySkillFilters(),saveAs=false,closeAfterSave=false,savingBuild=false;
-  $: onDraft({...draft,tags:parseTags(tagText)});
+  $: onDraft({...draft,tags:parseTags(tagText)},defaults);
   const skillName=(ref:ReferenceData,id:number)=>editorSkillName(ref,id);
   $: ownUnique=outfitUniques(reference,draft.cardId).find(id=>draft.skills.some(s=>s.id===id));
   function snapshot(){const normalized=withOwnUnique(structuredClone(draft),reference);return {...normalized,aptitudes:buildAptitudes(normalized),tags:parseTags(tagText),skills:normalized.skills.map(s=>({...s,level:hasLevel(s.id)?s.level:1}))};}
-  function chooseOutfit(cardId:number){if(cardId===draft.cardId)return;const automatic=draft.name===reference.metadata.characters[draft.charaId];draft=withOwnUnique({...draft,cardId,charaId:Math.floor(cardId/100),aptitudes:defaultAptitudes(cardId)},reference);if(automatic)draft.name=reference.metadata.characters[draft.charaId]||'Uma';}
+  function chooseOutfit(cardId:number){
+    if(cardId===draft.cardId)return;
+    const automatic=draft.name===reference.metadata.characters[draft.charaId];
+    const next=defaultOutfitSkills({...draft,cardId,charaId:Math.floor(cardId/100),
+      aptitudes:defaultAptitudes(cardId)},reference,defaults);
+    draft=next.uma;defaults=next.automatic;
+    if(automatic)draft.name=reference.metadata.characters[draft.charaId]||'Uma';
+  }
+  function removeSkill(id:number){
+    draft.skills=draft.skills.filter(x=>x.id!==id);
+    defaults=defaults.filter(i=>i!==id);
+  }
+  function replaceSkills(skills:UmaBuild['skills']){
+    draft=withOwnUnique({...draft,skills:structuredClone(skills)},reference);
+    defaults=[];
+  }
   let search:HTMLInputElement;
   let visibleSkills=120;
   $: visibleSkills=(results,120);
@@ -43,11 +60,11 @@
   const hasLevel=(id:number)=>id===ownUnique;
   const stats=['speed','stamina','power','guts','wisdom'] as const;
 
-  async function add(id:number){if(draft.skills.some(s=>s.id===id))return;draft=equipSkill(draft,id,reference);query='';await tick();search.focus();}
+  async function add(id:number){if(draft.skills.some(s=>s.id===id))return;draft=equipSkill(draft,id,reference);defaults=defaults.filter(i=>draft.skills.some(s=>s.id===i));query='';await tick();search.focus();}
   async function save(close=false){if(savingBuild)return;if(close&&library.umas.some(u=>u.id===draft.id)){savingBuild=true;failure='';try{const value=snapshot();await onSave(value);onApply(value);}catch(e){failure=String(e);}finally{savingBuild=false;}return;}closeAfterSave=close;saveAs=true;}
   async function saveNamed(name:string,id:string){const value={...snapshot(),name,id};await onSave(value);draft=value;if(closeAfterSave)onApply(value);}
   function useBuild(){if(!ownUnique||savingBuild)return;if(applyLabel==='Save & close')void save(true);else onApply(snapshot());}
-  function load(saved:UmaBuild){draft=withOwnUnique({...structuredClone(saved),aptitudes:buildAptitudes(saved)},reference);tagText=(saved.tags??[]).join(', ');loadOpen=false;}
+  function load(saved:UmaBuild){defaults=[];draft=withOwnUnique({...structuredClone(saved),aptitudes:buildAptitudes(saved)},reference);tagText=(saved.tags??[]).join(', ');loadOpen=false;}
   async function saveTemplate(){try{await onTemplate(templateName,draft.skills);templateName='';}catch(e){failure=String(e);}}
   function focus(node:HTMLElement){
     const previous=document.activeElement as HTMLElement;node.focus();
@@ -75,7 +92,7 @@
       <UmaAptitudes value={draft.aptitudes!} onChange={(key,grade)=>{draft.aptitudes={...draft.aptitudes!,[key]:grade};}}/>
       <section class="equipped-panel" aria-label="Equipped skills">
       <div class="skill-editor-heading"><h3>Equipped skills <small>{draft.skills.length}</small></h3><span>{cost.total.toLocaleString()} SP{cost.unknown?' + unknown costs':''}</span></div>
-      <div class="owned-skills">{#each displaySkills(draft,reference) as s (s.id)}<div class="owned-skill" class:unique={s.id===ownUnique} class:unsupported={reference.engineSkillIds?.has(String(s.id))===false}><GameIcon name={skillIconKey(reference,s.id)} size={24}/><span>{skillName(reference,s.id)}{#if evolutionFor(s.id)}<small title="Sandbox assumes evolution requirements are met">Evolved · {skillName(reference,evolutionFor(s.id)!.gold)}</small>{/if}{#if reference.engineSkillIds?.has(String(s.id))===false}<small>Unsupported by installed engine</small>{/if}</span>{#if hasLevel(s.id)}<label>Lv<input type="number" min="1" max="6" bind:value={s.level} aria-label={`${skillName(reference,s.id)} level`}/></label>{/if}{#if s.id===ownUnique}<span class="unique-lock" title="This outfit’s unique skill" aria-label="Unique skill locked">◆</span>{:else}<button aria-label={`Remove ${skillName(reference,s.id)}`} onclick={()=>draft.skills=draft.skills.filter(x=>x.id!==s.id)}>×</button>{/if}</div>{/each}</div>
+      <div class="owned-skills">{#each displaySkills(draft,reference) as s (s.id)}<div class="owned-skill" class:unique={s.id===ownUnique} class:unsupported={reference.engineSkillIds?.has(String(s.id))===false}><GameIcon name={skillIconKey(reference,s.id)} size={24}/><span>{skillName(reference,s.id)}{#if evolutionFor(s.id)}<small title="Sandbox assumes evolution requirements are met">Evolved · {skillName(reference,evolutionFor(s.id)!.gold)}</small>{/if}{#if reference.engineSkillIds?.has(String(s.id))===false}<small>Unsupported by installed engine</small>{/if}</span>{#if hasLevel(s.id)}<label>Lv<input type="number" min="1" max="6" bind:value={s.level} aria-label={`${skillName(reference,s.id)} level`}/></label>{/if}{#if s.id===ownUnique}<span class="unique-lock" title="This outfit’s unique skill" aria-label="Unique skill locked">◆</span>{:else}<button aria-label={`Remove ${skillName(reference,s.id)}`} onclick={()=>removeSkill(s.id)}>×</button>{/if}</div>{/each}</div>
       </section>
       </section><section class="skills-column" aria-label="Uma skills">
       <label>Memo<textarea rows="2" maxlength="10000" placeholder="Build notes, intended races, comparisons…" bind:value={draft.memo}></textarea></label>
@@ -85,7 +102,7 @@
       {#if !ownUnique}<p class="notice error">Unique skill data is unavailable for this outfit. Choose another outfit before saving or running.</p>{/if}
       <div class="skill-search"><input bind:this={search} type="search" bind:value={query} placeholder="Find skill or unique skill’s Uma…" title="Enter adds the first result; Tab returns to search after adding." aria-label="Search skills" onkeydown={e=>{if(e.key==='Enter'&&results[0]){e.preventDefault();void add(results[0].id);}}}/><small>{results.length} skills</small></div>
       <div class="skill-search-results" role="group" aria-label="Available skills">{#each results.slice(0,visibleSkills) as item (item.id)}<button onclick={()=>add(item.id)} onkeydown={e=>{if(e.key==='Tab'&&!e.shiftKey){e.preventDefault();search.focus();}}}><GameIcon name={skillIconKey(reference,item.id)} size={26}/><span class="search-copy">{item.name}{#if evolutionFor(item.id)}<em title="Sandbox assumes evolution requirements are met">Evolves from {skillName(reference,evolutionFor(item.id)!.gold)} · Potential {evolutionFor(item.id)!.rank}</em>{/if}{#if isUnreleased(item.skill)}<em>Unreleased</em>{/if}<small>{item.skill.description??''}</small></span>{#if item.supported===false}<span class="unsupported-label">Unsupported</span>{/if}</button>{/each}{#if visibleSkills<results.length}<button class="more-skills" use:loadMore onclick={()=>visibleSkills+=120}>Show more · {visibleSkills} / {results.length}</button>{/if}{#if !results.length}<p>No matching skills.</p>{/if}</div>
-      <details><summary>Skill templates</summary><div class="editor-load"><select aria-label="Skill template" bind:value={template}><option value="">Choose a template…</option>{#each library.templates as t}<option value={t.id}>{t.name}</option>{/each}</select><button disabled={!template} onclick={()=>{const t=library.templates.find(t=>t.id===template);if(t)draft=withOwnUnique({...draft,skills:structuredClone(t.skills)},reference);}}>Replace skills</button></div><div class="editor-load"><input placeholder="Template name" aria-label="New skill template name" bind:value={templateName}/><button disabled={!templateName.trim()} onclick={saveTemplate}>Save template</button></div></details>
+      <details><summary>Skill templates</summary><div class="editor-load"><select aria-label="Skill template" bind:value={template}><option value="">Choose a template…</option>{#each library.templates as t}<option value={t.id}>{t.name}</option>{/each}</select><button disabled={!template} onclick={()=>{const t=library.templates.find(t=>t.id===template);if(t)replaceSkills(t.skills);}}>Replace skills</button></div><div class="editor-load"><input placeholder="Template name" aria-label="New skill template name" bind:value={templateName}/><button disabled={!templateName.trim()} onclick={saveTemplate}>Save template</button></div></details>
       </section></div>
     </div>
     <footer><span class="muted">Race settings can override saved aptitudes.</span><div><button disabled={!ownUnique||savingBuild} onclick={()=>save()}>Save As</button><button class="primary" disabled={!ownUnique||savingBuild} onclick={useBuild}>{applyLabel}</button></div></footer>

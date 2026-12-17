@@ -443,7 +443,7 @@
     }
     advisorOpened=signal.career;
     advisorRevision=signal.revision;
-    if(workspaceMode!=='advisor')switchWorkspace('advisor');
+    if(signal.openAdvisor!==false&&workspaceMode!=='advisor')switchWorkspace('advisor');
   }
   async function pollHealth(){if(dataDeleted)return;debugNow=Date.now();if(!['localhost','127.0.0.1'].includes(location.hostname)||healthPolling)return;healthPolling=true;try{health=await api<Health>('health');healthReconnecting=false;certificate=health.certificate??null;if(health.mode==='desktop'){if(!desktopSession)storageReady=false;desktopSession=true;await prepareDesktopStorage();if(storageReady)openFinalShop(health.advisorOpen);}}catch{healthReconnecting=true;}finally{healthPolling=false;}}
   async function poll() {
@@ -615,6 +615,11 @@ ${date(entry.race?.racedAt??entry.racedAt??entry.receivedAt)}`} style={`--catego
           <div class="setting-row"><div><strong>Collect races</strong><small>Only game API traffic is inspected.</small></div><input aria-label="Enable background collection" type="checkbox" checked={settings.collectionEnabled} disabled={!health?.csrfToken||busy} onchange={e=>updateSettings({collectionEnabled:e.currentTarget.checked})}/></div>
           {#each categories as c}<label class="setting-row"><span><i style={`background:${c.color}`}></i>{c.label}</span><input type="checkbox" checked={settings.categories[c.id]} disabled={!health?.csrfToken||busy} onchange={e=>updateSettings({categories:{...settings.categories,[c.id]:e.currentTarget.checked}})}/></label>{/each}
           <small>Changes apply to new captures.</small>
+        </section>
+        <section>
+          <h3>At career end</h3>
+          <label class="setting-row"><span>Open the Advisor tab</span><input type="checkbox" checked={settings.openAdvisor??true} disabled={!health?.csrfToken||busy} onchange={e=>updateSettings({openAdvisor:e.currentTarget.checked})}/></label>
+          <label class="setting-row"><span>Bring Umalytics to the foreground</span><input type="checkbox" checked={settings.focusOnCareerEnd??false} disabled={!health?.csrfToken||busy} onchange={e=>updateSettings({focusOnCareerEnd:e.currentTarget.checked})}/></label>
         </section>{@render certSection()}{@render steamSection()}{:else}<section><h3>Collection</h3><p>Open the desktop app to collect races.</p></section>{/if}
 </div>
 <div class="settings-page" hidden={settingsCategory!=='appearance'}><section>

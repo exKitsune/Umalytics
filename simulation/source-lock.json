@@ -5,8 +5,8 @@
   "upstreamRevision": "95f1416fb8c130dd2ef4b53c3b8277c6ba4c8055",
   "sourceSha256": "52f17d5c8cc36ca6345ea1e5e30a43469654d8cb431fd92c2c2fdc445acf44e9",
   "version": "v77",
-  "preparedSourceSha256": "97c93f125eaf20da53b180af4eb2bb2ff88c471b2c124bd6be87cd8b69d751b1",
+  "preparedSourceSha256": "32599b949a582ab58b87caeff2dad91d6074dc8ae8573ce59750eb3b82abd807",
   "mechanicsPatchSha256": "ff9631862a140006a7536a6193971523716d5b41de58fa2c3ffe1ef5be262089",
   "advisorBaseSha256": "e0f0a3c4cf440b59c9e6bfd0cedf55ff14df00b02a165f2717dc2409eea0dea4",
-  "advisorPatchSha256": "8c9fe1091c50aa9884ba0a50f08e362f4b9861604e88a1e98baaa86d5732cd6d"
+  "advisorPatchSha256": "5661aba3dfdf655848ef09b70c09fd75be784a1ced625ebd606290f0a5dee039"
 }

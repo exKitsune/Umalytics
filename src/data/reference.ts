@@ -1,3 +1,4 @@
+import { effectName } from './skill-effect-names';
 import type { Runner } from './types';
 import { projectGeometry, readGeometry, type CourseGeometry, type GeometryData } from './geometry';
 import additions from './grandmasters.json';
@@ -147,13 +148,6 @@ export function runnerName(data: ReferenceData | null, runner: Runner): string {
 export function runnerOutfit(data: ReferenceData | null, runner: Runner): string | null {
   return runner.cardId === null ? null : data?.metadata.outfits[runner.cardId] ?? null;
 }
-const effectNames: Record<number, string> = {
-  1: 'Speed stat', 2: 'Stamina stat', 3: 'Power stat', 4: 'Guts stat', 5: 'Wit stat',
-  9: 'Recovery', 10: 'Start-delay multiplier', 14: 'Start-delay override',
-  21: 'Current speed', 22: 'Current speed · coast',
-  27: 'Target speed', 28: 'Lane movement speed', 31: 'Acceleration',
-  35: 'Lane change', 37: 'Random gold activation', 42: 'Evolved duration extension',
-};
 export function getSkillReference(data: ReferenceData | null, id: number): SkillReference | null {
   return data?.metadata.skills[id] ?? null;
 }
@@ -161,9 +155,21 @@ export function getSkillReference(data: ReferenceData | null, id: number): Skill
 export function skillSummary(data: ReferenceData | null, id: number): string {
   const skill = getSkillReference(data, id);
   if (!skill) return skillName(data, id);
-  const effects = [...new Set(skill.branches.flatMap(b => b.effects.map(e => effectNames[e.type] ?? `Effect ${e.type}`)))];
+  const effects = [...new Set(skill.branches.flatMap(b => b.effects.map(e => {
+    const label = effectName(e.type, e.rawValue, e.valueUsage);
+    if(e.valueUsage!==1||e.levelUsage!==1||e.additionalActivateType||e.targetType!==1)return label;
+    // Static modifiers are reference values. Variable branches are expanded in the details.
+    if([1,2,3,4,5,29,32].includes(e.type)){
+      const value=e.rawValue/10000;
+      return label+' '+(value>0?'+':'')+value+(e.type===29?' pp':'');
+    }
+    return label;
+  })))];
   const times = [...new Set(skill.branches.filter(b => b.rawDuration > 0).map(b => b.rawDuration / 10000))];
-  return [skillName(data, id), effects.join(', '), times.length ? `Base duration ${times.join('/')} s; actual duration is conditional` : 'Reference skill effect; observed duration unknown']
+  const timing = times.length ? `Base duration ${times.join('/')} s`
+    : !skill.branches.length ? '' : skill.branches.every(b=>b.rawDuration<0) ? 'Passive'
+    : skill.branches.every(b=>b.rawDuration===0) ? 'Instant' : '';
+  return [skillName(data, id), effects.join(', '), timing]
     .filter(Boolean).join(' · ');
 }
 export function coursePhases(distance: number): CourseBand[] {

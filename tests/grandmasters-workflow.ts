@@ -4,8 +4,10 @@ import {skillCandidates,reviewSkillCandidates} from '../src/ocr/recognition';
 import {skillCost,totalSkillCost} from '../src/data/skill-cost';
 import {equipSkill,withOwnUnique} from '../src/sandbox/editor';
 import {effectValue} from '../src/data/effect-value';
-import {canUseSavedTeams,needsOpponentUpdate} from '../src/data/advisor-download';
-import {catalogFamilies,skillFamilies,shopView,type ShopStatus,selectTier,selectForm,evolutionAction,buildForms,tierAction,shopBudget,raceFitFirst,type Choice} from '../src/data/advisor-shop';
+import {effectRecipient,carnivalOnly} from '../src/data/skill-details';
+import {canUseSavedTeams,needsOpponentUpdate,availabilityLabel,skippedSkills} from '../src/data/advisor-download';
+import type {SearchScore} from '../src/data/advisor-impact';
+import {catalogFamilies,skillFamilies,shopView,type ShopStatus,selectTier,selectForm,evolutionAction,buildForms,tierAction,shopBudget,cheaperBoost,fundedSwap,raceFitFirst,type Choice} from '../src/data/advisor-shop';
 import {parseRoute,routeHash} from '../src/sandbox/navigation';
 import type {ReferenceData} from '../src/data/reference';
 import type {UmaBuild} from '../src/sandbox/model';
@@ -20,6 +22,17 @@ for(const skill of Object.values(gm.skills)){
 }
 Object.assign(metadata.skillNames,gm.skillNames);
 const ref={metadata} as ReferenceData;
+for(const [sid,skill] of Object.entries(ref.metadata.skills)){
+  for(const branch of skill.branches) for(const effect of branch.effects)
+    assert.notEqual(effectRecipient(effect,ref),'Target unknown',`Review the target of Global skill ${sid}`);
+}
+assert.deepEqual(Object.entries(ref.metadata.skills).filter(([,s])=>carnivalOnly(s)).map(([id])=>id),
+  ['1000011','1000012','1000013']);
+const recipients=(id:number)=>ref.metadata.skills[id].branches[0].effects.map(e=>effectRecipient(e,ref));
+for(const id of [100851,900851])assert.deepEqual(recipients(id),['Self','Rivals in places 1–4']);
+for(const id of [202541,202542,108501111])
+  assert.deepEqual(recipients(id),['Self','Rivals within 3 places ahead','Rivals within 3 places behind']);
+assert.deepEqual(recipients(108501211),['Self','Rival immediately ahead']);
 // Higher tiers often precede their prerequisites in the game's display order.
 const offer=(id:number,price:number,display:number):Choice=>({
   id,group:Math.floor(id/10),display,base:price,price,hint:1,gold:[200014,200371].includes(id),
@@ -28,6 +41,42 @@ const offer=(id:number,price:number,display:number):Choice=>({
 const single=offer(200012,81,2),double=offer(200011,180,1),gold=offer(200014,310,9);
 const white=offer(200372,170,7),gale=offer(200371,289,3);
 const shop=[gale,gold,double,single,white];
+// Same boost for this race. Check both tiers, both rule states and the current list.
+const end=offer(201451,91,1),medium=offer(201101,71,2),otherTier=offer(201102,51,3);
+{
+  const scores:Record<number,SearchScore>={};
+  const from=offer(301,210,1),to=offer(302,110,2),speed=offer(401,112,3);
+  const options=[from,to,speed];
+  for(const c of options)scores[c.id]={score:c===from ? .05 : c===to ? .048 : .03,activated:80,pairs:100,se:.002,
+    builds:5,contexts:5,pairedBuilds:5,tournamentBuilds:5};
+  const idea=(sp:number,lock:number[]=[],ban:number[]=[])=>fundedSwap(options,[from.id],lock,ban,sp,scores,()=>true);
+  assert.deepEqual(idea(12)?.ids,[to.id,speed.id]);
+  assert.equal(idea(11),undefined);
+  assert.equal(idea(112),undefined);
+  assert.equal(idea(12,[from.id]),undefined);
+  assert.equal(idea(12,[],[speed.id]),undefined);
+  scores[speed.id].traffic=true;
+  assert.equal(idea(12),undefined);
+  scores[speed.id].traffic=false;
+  scores[to.id].score=.03;
+  assert.equal(idea(12),undefined);
+}
+const savingOffers=[...shop,end,medium,otherTier];
+const cheaper=(selected:number[],locked:number[]=[],excluded:number[]=[])=>cheaperBoost([[end.id,medium.id]],savingOffers,selected,locked,excluded,65);
+const beforeSavings=[white.id,end.id];
+assert.deepEqual(cheaper(beforeSavings),{from:end,to:medium,saved:20,ids:[white.id,medium.id],unlocks:[single]});
+assert.equal(cheaperBoost([[end.id,medium.id]],savingOffers,beforeSavings,[],[],0),undefined);
+assert.equal(cheaperBoost([[end.id,medium.id]],savingOffers,beforeSavings,[],[],81),undefined);
+assert.equal(cheaper(beforeSavings,[],[single.id]),undefined);
+assert.deepEqual(beforeSavings,[white.id,end.id]);
+assert.equal(cheaper([...beforeSavings,medium.id]),undefined);
+assert.equal(cheaper([...beforeSavings,otherTier.id]),undefined);
+assert.equal(cheaper(beforeSavings,[end.id]),undefined);
+assert.equal(cheaper(beforeSavings,[gold.id]),undefined);
+assert.equal(cheaper(beforeSavings,[],[medium.id]),undefined);
+assert.equal(cheaper([white.id,medium.id]),undefined);
+assert.equal(cheaperBoost(undefined,savingOffers,beforeSavings,[],[],65),undefined);
+assert.equal(cheaperBoost([[end.id,medium.id]],[end,{...medium,price:95}],[end.id],[],[],65),undefined);
 assert.deepEqual(catalogFamilies(shop,[gale,single,double]),[[gale,white],[gold,double,single]]);
 const families=skillFamilies([110041],shop);
 const steps=(family:typeof families[number])=>family.steps.map(s=>s.id);
@@ -129,7 +178,7 @@ assert.deepEqual(buildForms([queen],[],[maven.id],[queen.id],[queen.id]),[]);
 assert.deepEqual(buildForms([queen],[maven.id],[],[],[]),[queen.id]);
 assert.deepEqual(buildForms([queen],[],[plan.id],[],[]),[]);
 const evolution=Object.entries(gm.career.evolutions);
-assert.equal(evolution.length,236);
+assert.equal(evolution.length,238);
 for(const [key,{gold,card}] of evolution){
   const id=Number(key);
   const wrong=card===100101?100201:100101;
@@ -177,4 +226,12 @@ assert.ok(!needsOpponentUpdate({...downloaded,checkedAt:new Date(today).toISOStr
 assert.ok(needsOpponentUpdate({...downloaded,checkedAt:'bad date'},today));
 assert.ok(needsOpponentUpdate(downloaded,yesterday-1));
 assert.ok(!needsOpponentUpdate({complete:false,local:true},today));
-console.log('Shop upgrades, 236 evolution families, OCR, SP, scaling boundaries, Advisor route and download policy passed.');
+assert.deepEqual(skippedSkills({31:2,32:1,33:7,34:0},{31:'effect',33:'supported'}),[
+  {id:33,count:7,status:'supported'},{id:31,count:2,status:'effect'},{id:32,count:1,status:undefined}
+]);
+assert.equal(availabilityLabel('unknown'),'Missing definition');
+assert.match(availabilityLabel('condition'),/activation/);
+assert.match(availabilityLabel('effect'),/effect/);
+assert.equal(availabilityLabel('supported'),'Now supported');
+assert.equal(availabilityLabel(undefined),'Unavailable in this simulator');
+console.log('Shop upgrades, 238 evolution families, OCR, SP, scaling boundaries, Advisor route and download policy passed.');

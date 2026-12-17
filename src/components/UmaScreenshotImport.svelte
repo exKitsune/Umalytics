@@ -29,7 +29,7 @@
                        only:boolean,discount:boolean,skills:ImportResult['skills']){
     const d=only&&base?structuredClone(base):customRunner(reference,
       selection.cardId?reviewedRunner(selection,skills,reference):undefined);
-    if(only&&base&&selection.cardId&&selection.cardId!==base.uma.cardId)changeOutfit(d,selection.cardId,reference);
+    if(only&&base&&selection.cardId&&selection.cardId!==base.uma.cardId)changeOutfit(d,selection.cardId,reference,false);
     if(only&&base)for(const {id,level} of skills){
       if(nativeUnique(reference.metadata.skills[id])){
         const unique=d.uma.skills.find(s=>s.id===id);

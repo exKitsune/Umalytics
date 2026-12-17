@@ -10,7 +10,11 @@ from sandbox_popularity import BonusCache, attributes, judge, standardize, rank_
 from advisor_trials import TrialAwards, performance
 from globalsim_bridge.runtime import _canonical, _run_worker, _WorkerFailure
 from globalsim_bridge.worker_pool import WorkerPool
-from globalsim_bridge.skill_catalog import GRANDMASTERS_ROSTER_SOURCE, GRANDMASTERS_ACCELERATED_SOURCES, GRANDMASTERS_MARGIN_SOURCES, GRANDMASTERS_DRAW_SOURCE, GRANDMASTERS_OBSERVATIONS_SOURCE, GRANDMASTERS_OBSERVER_SOURCE
+from globalsim_bridge.skill_catalog import (
+    GRANDMASTERS_SOURCE, GRANDMASTERS_HP_SOURCES, GRANDMASTERS_RUSH_SOURCES, GRANDMASTERS_TIER_SOURCES, GRANDMASTERS_ROSTER_SOURCE, GRANDMASTERS_ACCELERATED_SOURCES,
+    GRANDMASTERS_MARGIN_SOURCES, GRANDMASTERS_DRAW_SOURCE, GRANDMASTERS_OBSERVATIONS_SOURCE,
+    GRANDMASTERS_OBSERVER_SOURCE,
+)
 from sandbox_inputs import build, integer, race_aptitudes, prepare
 from globalsim_bridge.adapter import STYLE
 
@@ -50,6 +54,8 @@ def outcome(raw, task, params, definitions, rates, metric):
         value = sum(parts.values())
     else:
         parts = dict(seconds=raw['time'],spurt=raw['spurt'],ally=min(order[1:3]))
+        if 'finishHp' in raw:
+            parts['finishHp'] = raw['finishHp']
     rivals = []
     if params['field']:
         # Count an opposing composition at most once per race, even when
@@ -220,9 +226,37 @@ class Popularity:
         return self.ranks[stats]
 
 
+def tier_schedule(union, entries, metadata, definitions):
+    """Give mutually exclusive upgrades one trigger window and one Wit draw.
+
+    The game catalog establishes the family. The engine's own definitions
+    determine whether both tiers use exactly the same lottery. Effects and
+    durations are deliberately left to the equipped skill.
+    """
+    slots = {}
+    for sid in union:
+        key = str(sid)
+        group = metadata.get(key,{}).get('groupId')
+        skill = definitions.get(key,{})
+        checks = tuple((a.get('precondition',''),a.get('condition',''))
+                       for a in skill.get('alternatives',()))
+        tag = (group,skill.get('wisdomCheck'),checks) if group and checks else sid
+        slots.setdefault(tag,[]).append(sid)
+    if len(slots)==len(union):
+        return union
+    # Never merge skills that can be equipped together, even if an older
+    # master places them in the same group. Fall back to the flat schedule.
+    families = [set(slot) for slot in slots.values() if len(slot)>1]
+    for runner in entries:
+        active = {s['id'] for s in runner['uma']['skills']}
+        if any(len(family & active)>1 for family in families):
+            return union
+    return [slot if len(slot)>1 else slot[0] for slot in slots.values()]
+
+
 class Races:
     """Prepare one batch while the native pool evaluates the preceding batch."""
-    def __init__(self,runtime,refs,params,rates,metric,update,templates=None):
+    def __init__(self,runtime,refs,params,rates,metric,update,templates=None,*,tier_metadata=None):
         self.pool = WorkerPool()
         self.runtime = replace(runtime,worker_pool=self.pool,decode_frames=False)
         self.refs,self.params,self.rates,self.metric,self.update = refs,params,rates,metric,update
@@ -235,6 +269,7 @@ class Races:
         self.loaded = templates
         mechanics = (runtime.skill_catalog or {}).get('mechanicsSource')
         self.opponents = None
+        self.report_hp = mechanics in GRANDMASTERS_HP_SOURCES and params.get('goal') in ('solo','team')
         self.can_observe = mechanics in (*GRANDMASTERS_MARGIN_SOURCES, GRANDMASTERS_DRAW_SOURCE, GRANDMASTERS_OBSERVATIONS_SOURCE, GRANDMASTERS_OBSERVER_SOURCE)
         self.accelerate = mechanics in GRANDMASTERS_ACCELERATED_SOURCES
         self.compact = self.accelerate or mechanics == GRANDMASTERS_ROSTER_SOURCE
@@ -242,6 +277,11 @@ class Races:
         self.large = bool(self.accelerate and count>=5500)
         self.fast = self.large and params.get('goal') in ('solo','team')
         self.aligned = self.fast and mechanics in (*GRANDMASTERS_MARGIN_SOURCES, GRANDMASTERS_DRAW_SOURCE)
+        self.tier_draws = self.aligned and mechanics in GRANDMASTERS_TIER_SOURCES
+        self.report_rush = self.fast and mechanics in GRANDMASTERS_RUSH_SOURCES and params.get('rematch') is True
+        self.report_windows = self.fast and mechanics == GRANDMASTERS_SOURCE
+        self.spurt_watch = ()
+        self.tier_metadata = tier_metadata
         self.margins = self.fast and mechanics in GRANDMASTERS_MARGIN_SOURCES
         self.inventory = Templates(refs,self.large)
         self.table = None
@@ -279,12 +319,14 @@ class Races:
         return self.inventory.template(participant,settings)
 
     def matched(self, entries):
-        """Hold trigger and Wit slots stable across legal purchases for screening."""
+        """Hold trigger and Wit slots stable across the compared inventories."""
         if not self.aligned or len(entries)<2:
             return entries
         union = sorted({skill['id'] for p in entries for skill in p['uma']['skills']})
         if not union or len(union)>192:
             return entries
+        if getattr(self,'tier_draws',False) and self.tier_metadata:
+            union = tier_schedule(union,entries,self.tier_metadata,self.refs.skill_data)
         rolls = _canonical(union)
         return [dict(p, _rolls=rolls, _draws=p) for p in entries]
 
@@ -401,9 +443,11 @@ class Races:
                 chunk = base + chunk
             people = (b',"advisorParticipants":[' + b','.join(self.dictionary) + b']'
                       if self.dictionary else b'')
-            options = b''
+            options = b'"advisorFinishHp":true,' if self.report_hp else b''
+            if self.spurt_watch:
+                options += b'"advisorSpurtWatch":'+_canonical(self.spurt_watch)+b','
             if self.accelerate:
-                options = b'"accelerate":true,'
+                options += b'"accelerate":true,'
                 if self.host_hint is not None and len(chunk)>=5500:
                     options += b'"advisorHostHint":%.6f,' % self.host_hint
             if self.opponents:
@@ -411,7 +455,8 @@ class Races:
             if self.large:
                 options += b'"advisorPopularity":'+self.table.packet()+b','
             if self.fast:
-                options += b'"advisorSummary":true,"advisorCourse":' + self.header + b','
+                summary = b'"rematch"' if self.report_rush else b'true'
+                options += b'"advisorSummary":'+summary+b',"advisorCourse":' + self.header + b','
                 if self.rolls is not None:
                     options += b'"advisorRolls":'+self.rolls+b','
                     if self.margins and self.opponents:
@@ -543,9 +588,23 @@ class Races:
             self.counts['reference'] += reference
         if self.opponents:
             self.opponents.consume(reply,chunk)
-        for raw,task in zip(reply['advisorResults'], chunk):
+        health = reply.get('advisorFinishHp')
+        if health is not None and (not isinstance(health,list) or len(health)!=len(chunk)
+                or any(type(v) is not int or not 0<=v<=10000 for v in health)):
+            raise ValueError('Invalid finish HP readings.')
+        ranks = reply.get('advisorSpurtRanks')
+        if ranks is not None and (not self.spurt_watch or not isinstance(ranks,list) or len(ranks)!=len(chunk)
+                or any(v is not None and (type(v) is not int or not 0<=v<1<<(9+2*len(self.spurt_watch))) for v in ranks)):
+            raise ValueError('Invalid last-spurt readings.')
+        for i,(raw,task) in enumerate(zip(reply['advisorResults'],chunk)):
             self.update()
-            yield raw,task
+            yield raw,task,health[i] if health is not None else None,ranks[i] if ranks is not None else None
+
+    def full(self, packet):
+        for raw, task, hp, _ in self.consume(*packet):
+            if hp is not None:
+                raw['finishHp'] = hp
+            yield outcome(raw, task, self.params, self.refs.skill_data, self.rates, self.metric)
 
     def points(self, pending, left):
         """Keep the adjudicated finish places, winning slot and award events.
@@ -557,7 +616,7 @@ class Races:
         last = None
         rivals = ()
         for future,chunk in pending:
-            for raw,(focal,others,_,_) in self.consume(future,chunk):
+            for raw,(focal,others,_,_),_,_ in self.consume(future,chunk):
                 place,a,b,winner,ids,seconds,flags,delay,phases,rush,penalty = raw
                 if (not 0<=place<12 or not 0<=a<12 or not 0<=b<12 or not 0<=winner<12
                         or place==a or a==b or place==b or not 0<seconds<=401 or flags not in range(4)
@@ -589,6 +648,12 @@ class Races:
             # while Python decodes the finals. One executor guarantees the
             # close cannot run before the final request has returned.
             self.io.submit(self.pool.close)
+        if not self.large:
+            # A small submitted panel returns full result objects. Only large
+            # Trials / League requests use the compact points array.
+            for packet in pending:
+                yield from self.full(packet)
+            return
         if not self.fast:
             yield from self.points(pending,pilot)
             return
@@ -596,8 +661,9 @@ class Races:
         last = None
         goal = self.params['goal']
         rivals = ()
+        flags_allowed = range(8 if self.report_rush else 4)
         for future,chunk in pending:
-            for raw,task in self.consume(future,chunk):
+            for raw,task,hp,window in self.consume(future,chunk):
                 observed = len(raw)==7
                 if observed:
                     place, ally, ids, seconds, flags, rival, partner = raw
@@ -606,15 +672,19 @@ class Races:
                         raise ValueError('Invalid finish margins.')
                 else:
                     place, ally, ids, seconds, flags = raw
-                if (not 0<=place<9 or not 0<=ally<9 or ally==place or flags not in range(4)
+                if (not 0<=place<9 or not 0<=ally<9 or ally==place or flags not in flags_allowed
                         or not 0<seconds<=401):
                     raise ValueError('Incomplete race. No partial comparison was saved.')
+                detail = {'ally':ally,'seconds':seconds,'spurt':bool(flags&2)}
+                if window is not None:
+                    detail['spurtRanks'] = window
+                if hp is not None:
+                    detail['finishHp'] = hp
                 won = place==0 or ally==0
                 value = int(place==0 if goal=='solo' else won)
                 if left is None or left:
                     if left:
                         left -= 1
-                    detail = {'ally':ally,'seconds':seconds,'spurt':bool(flags&2)}
                     if observed:
                         detail.update(rival=rival*.0001,partner=partner*.0001)
                     yield won,place,ids,bool(flags&1),value,detail,()
@@ -625,23 +695,22 @@ class Races:
                         if self.params['field']:
                             rivals = {tuple(sorted(strategy(q) for q in others[j:j+3])) for j in (2,5)}
                     # Repeated activations count once per skill per race.
-                    yield won,place,set(ids),bool(flags&1),value,{'ally':ally,'seconds':seconds,'spurt':bool(flags&2)},rivals
+                    if self.report_rush:
+                        detail['rushed'] = bool(flags&4)
+                    yield won,place,set(ids),bool(flags&1),value,detail,rivals
 
     def batch(self,tasks):
         if self.large:
             yield from self.resolve(self.submit(tasks),0)
             return
-        def full(item):
-            for raw,task in self.consume(*item):
-                yield outcome(raw,task,self.params,self.refs.skill_data,self.rates,self.metric)
         pending = None
         for payload,chunk in self.packets(tasks):
             future = self.io.submit(_run_worker,self.runtime,payload)
             if pending:
-                yield from full(pending)
+                yield from self.full(pending)
             pending = future,chunk
         if pending:
-            yield from full(pending)
+            yield from self.full(pending)
 
     def close(self):
         self.io.shutdown(wait=True,cancel_futures=True)

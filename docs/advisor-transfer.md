@@ -1,8 +1,8 @@
 # Does the Advisor transfer across events?
 
-[Per-runner purchases and rematches](advisor-transfer.csv) · [Search mechanics](advisor-performance.md) · [Previous 200-ace experiment](advisor-repurchase.md)
+[Per-runner purchases and rematches](advisor-transfer.csv) · [Search mechanics](advisor-performance.md) · [Latest multi-skill swap test](#searching-for-multi-skill-swaps) · [Previous 200-ace experiment](advisor-repurchase.md)
 
-**The new search improves both measures on all eight event averages against the previous Advisor.** The improvement persisted on courses excluded from training. Against uma.moe the **24 fresh shops were too close to call**, even after extending the test to 12,288 rematches per build. Comparing the two on GlobalSim can favor the search optimized on GlobalSim. The smaller independent comparison below tests for that concern.
+**The original transfer benchmark improved both measures on all eight event averages against the previous Advisor.** The improvement persisted on courses excluded from training. Against uma.moe the **24 fresh shops were too close to call**, even after extending the test to 12,288 rematches per build. Comparing the two on GlobalSim can favor the search optimized on GlobalSim. The smaller independent comparison below tests for that concern.
 
 ## Results on fresh runners
 
@@ -118,9 +118,9 @@ The search uses five steps.
 2. Summarize course geometry, phases, eligibility, weather, ground, runner attributes, team composition and rivals. Sample up to 384 training trios for field features such as pace, stat gaps, skill counts and potential stamina drain. Historical popularity and outcomes from rival simulations are additional sources of proposals.
 3. Solve many versions of a grouped SP knapsack. A forward and backward pass can price a completion with each skill forced in. Simulate legal inventories and matched omissions on common fields. Measure speed, placement, spurt, stamina, activation and changed winners. Shrink noisy measurements with small regression trees. For comparable tiers, share information only about a common effect with matching trigger rules. Keep an independent estimate too.
 4. Race complete alternatives. A timing calculation considers when enough recoveries are likely to activate, including backups. Other proposals explore activators, simultaneous upgrades and downgrades, paid substitutions, empirical skill interactions, and exchanges around the leaders. In training heats, compare finishes with the best rival and teammate and with other draws from this field. A close alternative can survive by winning different races from the leaders.
-5. Compare up to four finalists with fresh opponent trios, ordinary skill draws and the actual checkout. Count personal and team wins directly. The search model gives no credit in the reported win rates. A winner breakdown distinguishes skill swaps that turn a loss into a team win from those that change which teammate finishes first.
+5. Compare up to four finalists with fresh opponent trios and the actual checkout. Finalists share draws for unchanged skills and [compatible upgrades](#comparing-upgrades). Independent benchmark rematches retain ordinary skill draws unless specified. Count personal and team wins directly. The search model gives no credit in the reported win rates. A winner breakdown distinguishes skill swaps that turn a loss into a team win from those that change which teammate finishes first.
 
-The small-shop path still enumerates all legal checkouts when they fit its limit. The large-shop path is a bounded search. Pair coverage means skills appeared together in a legal purchase, with no promise that every interaction or spending plan received a precise estimate. The group model and timing calculations approximate values for screening. The simulator still decides actual triggers and race results. Quick can step below 20,000 on slower machines. Debuffer, League of Heroes, Team Trials and solo time-trial objectives use their own search paths.
+The small-shop path still enumerates all legal checkouts when they fit its limit. The large-shop path is a bounded search. Pair coverage means skills appeared together in a legal purchase, with no promise that every interaction or spending plan received a precise estimate. The group model and timing calculations approximate values for screening. The simulator still decides actual triggers and race results. Quick can step below 20,000 on slower machines. Debuffer, League of Heroes, Team Trials and [Custom race](advisor-solo.md) objectives use their own search paths.
 
 ## Training without future opponents
 
@@ -289,6 +289,76 @@ The first command reconstructs the shops and prices every list. The second can r
 | CM23 Pisces | Nakayama 2,000 m turf | 6,591 | 8,192 |
 
 Numbers count trios. Each search further separates its pool for proposal generation and finalist comparisons. Across partitions within an event the code rejects an identical outfit, strategy, stat line and inventory even when seen in two different trios. Public archives do not identify every owner across events. The original 100 Pisces searches retain their historical 7,791-trio pool, which includes the trios later reserved for sampling. This makes those results unsuitable for estimating transfer to new runners. The 48 fresh Pisces searches use the reduced pool.
+
+## Precision of a close comparison
+
+CM comparisons and final rankings reuse the same gates, opponents, teammates and initial random draws for common skills. Each runner keeps its own inventory. Eligibility, actual activations, traffic and the rest of the race can still diverge. A skill absent from a purchase cannot trigger or satisfy a requirement. For workers without this feature or panels covering more than 192 distinct skill IDs, the app falls back to the ordinary draw order. Each comparison is a fresh sample.
+
+A narrow lead can reverse on the next panel. The comparison breaks out wins taken from opponents and wins that moved between teammates. It reports the change in HP depletion with a separate simultaneous interval. A difference in activation rate alone cannot establish a difference in wins. The original screen stores a digest and trial count for each final inventory it actually raced, including skill levels and evolutions. “Outside the original search” refers to the whole build. Its pieces may each have been tried. Older saves have no such record.
+
+Use **Rematch** for a fresh comparison of two CM finalists or a tested My Build. It runs 20,000 new races per build and samples the eligible teams in shuffled passes. Each race uses the same rival trios, allies and conditions for both builds. Each keeps its own purchase and evolution choices. The count reports distinct opposing teams across passes. **Original** restores the initial figures. The app keeps the existing order and the saved original comparison, including when the rematch is stopped. The fresh check is separate from the search budget. Treat a rematch after selecting the most favorable of several results as exploratory.
+
+### Two independent checks
+
+When the dataset includes roles, **By rival debuffer count** splits a rematch by zero, one, or at least two debuffers on the opposing teams. The number of races in each group reflects the current event sample. A negative HP difference means fewer exhausted finishes. Each comparison uses the same opponents and seeds on both sides. The table uses simultaneous 95% intervals across its three groups and three outcomes. These groups can differ in other ways, including strategy and team strength. The comparison cannot isolate the effect of adding one debuffer.
+
+The [precision test](advisor-pairing.csv) fixed four finalists for eight runners from each of CM16–23 and compared ordinary and shared draws over 2,048 matched fields per method. It used 1,048,576 simulated starts. Within each runner, we averaged the sample variance of differences in win indicators over all six pairs. Shared draws reduced this variance by 37.39% for personal wins [34.47, 40.42], 41.98% for team wins [38.75, 45.30] and 41.46% for exhaustion [36.71, 46.17]. The intervals are 95% bootstrap ranges from resampling runners within each event. No average shift in any of those three rates was resolved.
+
+The [selection test](advisor-pairing-ranking.csv) repeated the final panels of all 384 archived 40,000-race searches with the four original contenders, team draws and seeds held fixed. The first runner of each event also reproduced all original win counts with ordinary draws. The new panel covered 5,690,376 finalist starts. We selected a winner by each objective, breaking ties by lower SP and then the original order. We scored both picks on the same [independent 8,192-race rematches](advisor-transfer-ranking.csv).
+
+| Objective on fixed finalists | Pick changed | Ordinary wins | Shared draws | Change in percentage points, 95% interval |
+| --- | ---: | ---: | ---: | ---: |
+| Runner | 169 of 384 | 24.582% | 24.610% | +0.028 [−0.025, +0.082] |
+| Team | 201 of 384 | 41.615% | 41.674% | +0.060 [+0.004, +0.115] |
+
+The team column ranks the same four contenders by team wins. Both intervals are pointwise and conditional on these events. The main reason to share draws is greater precision. The personal gain is uncertain and even the team gain is small. The historical replay scripts pin the original final-round protocol for existing records.
+
+Run `python -B scripts/validate-advisor-pairing.py` to audit the saved precision results. Add `--selection` to audit the selection test. To regenerate either report, add `--root <sealed archive> --withheld <CM16 and CM17 directory> --bundle <worker bundle> --output <new CSV>` with the pinned course catalog, NumPy and the compact worker.
+
+### Comparing upgrades
+
+A higher tier can replace an otherwise identical lower tier. For a CM comparison, assign both versions the same random activation window and Wit draw if they share a shop group, check the same conditions in the same order and cannot appear together in any of the compared builds. Each equipped version keeps its own effects, duration and targets. Conditional alternatives, missing catalog entries and conflicting schedules keep separate draws. This does not force either version to activate.
+
+The [upgrade test](advisor-tier-pairing.csv) compared four legal upgrades on each of 128 runners from CM16–23. It covered 84 distinct upgrades across 512 comparisons and 2,097,152 starts. For each comparison we verified the effective loadout differed only by those two tiers. A purchase which automatically became a different evolution at checkout was ineligible. Both methods used 1,024 matched races per tier and identical opponent draws. The reference method already shared all unchanged skills.
+
+Sharing eligible tier draws reduced the variance of the paired personal win difference by 25.19% [22.77, 27.62] and team wins by 25.35% [23.07, 27.70]. The corresponding changes in the mean upgrade estimates were −0.007 percentage points [−0.122, 0.115] and +0.032 points [−0.090, 0.158]. These are 95% bootstrap ranges from resampling runners within each event. The precision gain applies to the tested tier comparisons. It does not measure search quality or establish how often a different list wins.
+
+Run `python -B scripts/validate-advisor-tiers.py` to audit this archive. To regenerate it, supply the same `--root`, `--withheld`, `--bundle` and `--output` arguments as for the precision test with a worker that supports tier draws.
+
+### Searching for multi-skill swaps
+
+A good skill can be a poor purchase at its price. Conversely, replacing a gold with its white tier can finance a better combination. In a large CM ace shop the search now tries to pay for one or two additions or upgrades with as many as three cuts or downgrades. It considers several estimates of value and more than one starting list. A sufficiently complete My Build can provide one starting list. No particular skill or runner gets special treatment. Shortlists, including their cost and eligibility, still pass through checkout and race as complete purchases.
+
+For the accelerated event search at 40,000 races or more, the comparison can reinvest up to 4,300 starts that would have gone to an unshown list with no discretionary spending. The search can race up to 13 extra proposals. Unused starts go to the surviving lists. Screening and the final comparison stay separate. Shops with more than 160 choices or very large starting lists skip this extra proposal step. The search remains approximate. The benchmark measures the combined effect of the new proposals and the change in how races are allocated.
+
+Both tests below used CM16–23. Each search spent 40,000 races, ranked four finalists and selected the list with the most wins for each objective, breaking ties by lower cost and then by label. All selected lists faced 4,096 new, matched races per runner with ordinary skill draws. The runner column uses the personal-win pick and the team column uses the team-win pick. Differences are in percentage points. Brackets are pointwise 95% ranges from 20,000 bootstrap samples of runners within events. They describe those event populations and the simulator. They do not account for selection among research ideas or predict success on a future event.
+
+| Panel and method | Mean lists raced | Mean races per finalist | Personal wins | Team wins |
+| --- | ---: | ---: | ---: | ---: |
+| [Standard](advisor-exchanges.csv), paired tiers | 97.53 | 3,705 | 24.659% | 41.702% |
+| Standard, paired tiers and swaps | 110.49 | 3,743 | 24.781% | 41.798% |
+| Change | | | +0.122 [0.038, 0.206] | +0.096 [0.008, 0.184] |
+| [Varied shops](advisor-exchanges-hints.csv), paired tiers | 97.56 | 3,368 | 33.833% | 49.493% |
+| Varied shops, paired tiers and swaps | 109.36 | 3,400 | 34.029% | 49.567% |
+| Change | | | +0.196 [0.072, 0.323] | +0.074 [−0.046, 0.196] |
+
+* The 384 standard cases reuse the transfer benchmark inventories, both teammates and the cost to repurchase the runner’s skills at hint level zero. Against the earlier method that shared draws for unchanged skills only, the combined improvement was +0.145 [0.046, 0.245] personal and +0.137 [0.039, 0.239] team. The extra swaps improved mean personal wins in all eight events relative to paired tiers alone. Individual runners can still lose. In 132 of 384 comparisons the personal pick won more often, in 159 it tied and in 93 it won less often.
+* The 192 additional cases skip the first 248 eligible teams in each event and reject shared runners. Set two lower tiers as learned, sample hint levels from zero to five and recompute the exact remaining cost of the source purchases. Half have Fast Learner. Half each have a manual build, a lock or an exclusion, in overlapping groups. Rotate zero, one and two fixed teammates equally. This sample contains 119 Pace Chasers. The mean improvement in personal wins was positive in seven events. The team result remains uncertain.
+* Across the two panels, picking by team wins instead of personal wins changed mean team wins by +0.008 and −0.016 points respectively. Neither difference was resolved. Even a better search can have a noisy final order. Where it matters, rematch specific finalists under the intended team setup.
+
+Run `python -B scripts/validate-advisor-exchanges.py` and repeat with `--panel discounts` to audit the archives. Supply the same `--root`, `--withheld` and `--bundle` inputs as the tier test and pass `--archive docs/advisor-exchanges.csv` or its hints counterpart to compare a fresh replay against the archived selections and outcomes. Use `--cases 1601 1801 2301` for a spot check.
+
+### Checking a close result
+
+Rematch compares two saved finalists on 20,000 new fields each. Both sides face the same teams, gates and race conditions. This sample stays separate from the original ranking. The win counts tell you whether the runner took wins from opponents or teammates. A gain at a teammate’s expense increases personal wins without improving team wins. The 95% ranges cover the two win measures together. The HP check and the two other race conditions have separate error budgets. "Rushed" counts a race once, regardless of duration. "Full spurt" means there was enough stamina for maximum speed at the first spurt decision. It can still be followed by exhaustion. A missing measurement is never reported as zero.
+
+Activation percentages count races in which the skill triggered at least once, including losses. A shared skill can become easier or harder to activate after a swap. For example, preventing Rushed can satisfy the precondition of a later acceleration skill. For shared skills at the same level, Rematch counts fields where just one copy activated. It reports the differences whose paired 95% intervals exclude zero after adjusting for every shared skill, including those that never activated. The note under the name describes a condition common to all its activation paths. These shifts cannot establish how many wins a trigger produced. There is no extra simulation or per-race storage for this check.
+
+**Where wins changed** groups personal wins gained and lost by the place the other build finished in the corresponding race. For example, a second-place gain means the selected build won on a field where the reference finished second. Both versions ran separately.
+
+**Results by lineup** uses entry information. Count rival debuffers as zero, one or two or more. Count other runners with the same base strategy as zero or at least one, including teammates. Runaway counts as Front Runner here. A debuffer can also have the same strategy. The three views adjust for up to nine, six and eighteen comparisons respectively within each view. Missing metadata suppresses the affected tables. Different lineups can also differ in strength, so the splits alone cannot identify the effect of adding a particular runner.
+
+**Same speed boost** compares direct straight or corner velocity upgrades under the selected distance and strategy. It checks the original tier, race effects, activation rules, popularity bonuses and relevant evolution requirements. The cheaper list is a suggestion for My Build. It does not inherit the original win rate. Spending the savings can change activation order, linked skills and results.
 
 ## Updating the model
 

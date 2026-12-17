@@ -46,7 +46,7 @@ fn generate(out: &Path) {
     }
     cpp.push_str("};\n");
     rs.push_str("}\n");
-    for (name, size) in [("Start", 54848), ("Track", 130424), ("Outcome", 564)] {
+    for (name, size) in [("Start", 54848), ("Track", 130424), ("Outcome", 572)] {
         cpp.push_str(&format!("static_assert(sizeof({name}) == {size});\n"));
         rs.push_str(&format!("#[cfg(target_arch=\"x86_64\")]\nconst _: [(); {size}] = [(); std::mem::size_of::<{name}>()];\n"));
     }

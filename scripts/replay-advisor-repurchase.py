@@ -88,7 +88,7 @@ def search(k,mode,expected,ctx,params,train,mates,shop,master):
             races.opponents = OpponentStudy(train,p,shop)
         _,panel,_,_ = optimize(races,shop,master['career'],master['skills'],p,train['teams'],
                                 mates,[],lambda *args:None,collect=Comparison,
-                                joint_search=mode.startswith('new-'),adaptive=False)
+                                joint_search=mode.startswith('new-'),adaptive=False,align_final=False)
         builds = sorted((r for r in panel.finish() if r['label'].startswith('Build ')),
                         key=lambda r:(-r['value'],r['cost']))
         count = sum(races.counts.values())

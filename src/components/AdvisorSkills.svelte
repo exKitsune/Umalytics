@@ -118,7 +118,7 @@
             <span class="identity">
               <b class:gold={isGold||c?.gold}>{name}</b>
               {#if c}
-                <small>{c.recorded?'In-game pick · ':c.native?'Outfit · ':''}{c.gold?'Gold':c.id>=900000?'Inherited':'Standard'}{c.conflict==='Unsupported'?' · Unsupported':c.conflict?' · '+c.conflict+' mismatch':''}</small>
+                <small>{c.recorded?'In-game pick · ':c.native?'Outfit · ':''}{c.gold?'Gold':c.id>=900000?'Inherited':'Standard'}{c.via?' · Requires '+skillName(reference,c.via):c.conflict==='Unsupported'?' · Unsupported':c.conflict?' · '+c.conflict+' mismatch':''}</small>
               {/if}
             </span>
             {#if c}
@@ -187,10 +187,10 @@
   .identity b{font-size:var(--font-13)}
   .gold{color:color-mix(in srgb,#f2aa2c 70%,var(--text))}
   .score:empty{display:none}
-  .score{max-width:26%;min-width:0;text-align:right;overflow-wrap:anywhere}
+  .score{width:clamp(176px,31%,215px);flex:none;min-width:0;text-align:right;overflow-wrap:anywhere}
   small{display:block;color:var(--subtle);font-size:var(--font-11)}
   .hint{font-size:var(--font-11);white-space:nowrap;color:var(--subtle)}
-  .price{flex:none;width:7.4em;font-size:var(--font-12);text-align:right}
+  .price{flex:none;width:6.4em;font-size:var(--font-12);text-align:right}
   .evolution{background:linear-gradient(100deg,color-mix(in srgb,#c58aff 9%,transparent),transparent 75%)}
   .evolution .identity b{color:color-mix(in srgb,#ce87f2 60%,var(--text))}
   .evolution.blocked{background:color-mix(in srgb,var(--bg) 48%,var(--panel-raised))}
@@ -243,7 +243,7 @@
     .symbol{grid-row:1 / span 2;align-self:center}
     .price{grid-area:1/3}
     .hint{grid-area:2/3;text-align:right;padding:0}
-    .score{grid-area:2/2;max-width:none;text-align:left}
+    .score{grid-area:2/2;width:100%;max-width:208px;text-align:left}
     .pick:not(:has(.score:not(:empty))) .price{grid-row:1 / span 2}
     .pick:not(:has(.score:not(:empty))) .hint{grid-area:2/2;text-align:left}
     .identity b{display:block}

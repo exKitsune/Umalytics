@@ -171,8 +171,7 @@ struct Filter {
             v |= up;
         if (at <= r.prev[i])
             v |= down;
-        if (!h.spurt && !(h.phase >= 2 && (h.spurt_result == 1 || h.spurt_result == 2) && h.spurt_at > 0 &&
-                          !h.pending && h.position >= h.spurt_at))
+        if (!in_last_spurt(h))
             v |= spurt;
         return ~v;
     }
@@ -496,6 +495,12 @@ FN u32 select_targets(const Start &src, Race &r, const State *all, const Side &s
             }
         }
         break;
+    case 7:
+        // First four places, before team and immunity checks.
+        for (int k = 0; k < N && k < 4; ++k)
+            if (r.order[k] != i)
+                mask |= bit(r.order[k]);
+        break;
     case 9:
         for (int k = rank - 2; k >= 0 && limit > 0; k--, limit--)
             mask |= bit(r.order[k]);
@@ -548,7 +553,7 @@ FN u32 select_targets(const Start &src, Race &r, const State *all, const Side &s
 }
 template <int N>
 SLOW void fire(const Detail &d, const Track &t, const Start &src, Race &r, State *all, History &a,
-               Effects *fx, const Side &side, Outcome &out, int i) {
+               Effects *fx, const Side &side, Outcome &out, int i, float *times) {
     auto &h = all[i];
     auto &f = fx[i];
     double gap = double(r.before[r.order[0]].pos) - h.position;
@@ -606,6 +611,8 @@ SLOW void fire(const Detail &d, const Track &t, const Start &src, Race &r, State
             r.failed = 227;
             return;
         }
+        if (N == 1 && times)
+            times[out.count] = r.time;
         out.activations[out.count++] = d.sid;
     }
     f.blocked |= d.siblings;
@@ -619,7 +626,7 @@ SLOW void fire(const Detail &d, const Track &t, const Start &src, Race &r, State
 }
 template <int N>
 FN void skills(const Track &t, const Start &src, Race &r, State *all, History *past, Effects *fx, Side *sides,
-               Outcome &out) {
+               Outcome &out, float *times) {
     // Priority is field-specific. Never put a warp barrier inside this loop.
     for (int pass = r.has_priority; pass >= 0; pass--) {
         for (int i = 0; i < N; i++) {
@@ -668,7 +675,7 @@ FN void skills(const Track &t, const Start &src, Race &r, State *all, History *p
                     (!(f.active & (1u << j)) ||
                      !qualifies<N>(d.formula, t, src, r, all, past[i], sides[i], i, j)))
                     continue;
-                fire<N>(d, t, src, r, all, past[i], fx, sides[i], out, i);
+                fire<N>(d, t, src, r, all, past[i], fx, sides[i], out, i, times);
                 u32 higher = ~((1u << j) | ((1u << j) - 1u));
                 test = ((next & ~f.filter.counting(all[i])) | force) & higher & ~f.blocked;
             }

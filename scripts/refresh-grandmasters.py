@@ -15,7 +15,7 @@ def compare_references(bundled, installed):
               "installed": installed["installedGameRaceSource"]["sha256"], "tables": {}}
     for table in ("skills", "skillNames", "racePrograms", "raceInstances", "raceInstanceConditions",
                   "characters", "outfits", "career.evolutions", "career.skills", "career.programs",
-                  "career.scenarios", "localCatalog.skillOwners", "localCatalog.aptitudes"):
+                  "career.scenarios", "career.outfitSkills", "career.outfitAvailability", "localCatalog.skillOwners", "localCatalog.aptitudes"):
         before, after = bundled, installed
         for key in table.split("."):
             before, after = before.get(key, {}), after.get(key, {})
@@ -38,6 +38,7 @@ if __name__ == "__main__":
     if args.check:
         if not discovery.stamp or installed.get("installedGameRaceSource", {}).get("bundled"):
             raise SystemExit("No readable installed Global master. Offline data cannot verify itself.")
+        discovery.offline['career']['outfitSkills'] = json.loads((ROOT/'src/data/advisor-reference.json').read_bytes())['offers']
         report = compare_references(discovery.offline, installed)
         print(json.dumps(report, indent=2))
         sys.exit(1 if any(len(row) > 1 for row in report["tables"].values()) else 0)
@@ -55,9 +56,7 @@ if __name__ == "__main__":
     import sqlite3
     with closing(sqlite3.connect(discovery.stamp[0].as_uri()+'?mode=ro&immutable=1', uri=True)) as db:
         pack['mobNames'] = dict(db.execute('SELECT m.mob_id,t.text FROM mob_data m JOIN text_data t ON t.[index]=m.mob_id AND t.category=59 ORDER BY m.mob_id'))
-        offers = {}
-        for card, sid, rank in db.execute('SELECT c.id,a.skill_id,a.need_rank FROM card_data c JOIN available_skill_set a ON c.available_skill_set_id=a.available_skill_set_id ORDER BY c.id,a.id'):
-            offers.setdefault(card, []).append([sid,rank])
+        offers = installed["career"]["outfitSkills"]
         descriptions = dict(db.execute('SELECT [index],text FROM text_data WHERE category=290 ORDER BY [index]'))
         passive = [i for i, in db.execute('SELECT id FROM skill_data WHERE skill_category=0 AND rarity IN (1,2) ORDER BY id')]
         # Sparse event NPC tables on Global. Use named, unmodified Career mob builds for practice.
@@ -77,7 +76,7 @@ if __name__ == "__main__":
         (ROOT/'src/data/advisor-reference.json').write_bytes((public_json(json.dumps(advisor,ensure_ascii=False,separators=(',',':')))+'\n').encode('utf-8'))
     pack["source"] = installed["installedGameRaceSource"]
     pack["career"] = delta(installed["career"], career, ["turns","programs","skills","supports",
-                                                          "scenarios","evolutions","factors","g1Artwork","g1Races"])
+                                                          "scenarios","evolutions","factors","g1Artwork","g1Races","outfitAvailability"])
     pack["localCatalog"] = {key:installed["localCatalog"][key] for key in ("skillOwners","aptitudes")}
     path = ROOT / "src/data/grandmasters.json"
     path.write_bytes((json.dumps(pack, ensure_ascii=False, separators=(",",":"))+"\n").encode("utf-8"))

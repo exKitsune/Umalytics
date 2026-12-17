@@ -7,7 +7,7 @@
   import {catalogFamilies} from '../data/advisor-shop';
   import {skillSearch} from '../sandbox/search';
   import {statColors} from '../sandbox/stat-colors';
-  import {addOffer,available,changeOutfit,customRunner,isManual,learn,learned,milestone,
+  import {addOffer,available,changeOutfit,changePotential,manualOffer,offerOutfit,customRunner,isManual,learn,learned,milestone,
     nativeOffers,priceSteps,rebuild,removeOffer,tier,type SandboxRunner} from '../data/advisor-custom';
   import GameIcon from './GameIcon.svelte';
   import UmaAptitudes from './UmaAptitudes.svelte';
@@ -109,7 +109,7 @@
       </div>
       <div class="fields">
         <label>Available SP<input type="number" min="0" max="99999" bind:value={draft.budget}/></label>
-        <label>Awakening<select bind:value={draft.rank}>{#each [1,2,3,4,5] as n}<option value={n}>Lv. {n}</option>{/each}</select></label>
+        <label>Potential<select value={draft.rank} onchange={e=>{changePotential(draft,+e.currentTarget.value,reference);draft=draft}}>{#each [1,2,3,4,5] as n}<option value={n}>Lv. {n}</option>{/each}</select></label>
         <label class="check"><input type="checkbox" bind:checked={draft.fast}/>Fast Learner</label>
       </div>
       <div class="strategy" role="group" aria-label="Running strategy">
@@ -187,7 +187,7 @@
         {#if tab==='shop'}
           <h3>Shop &amp; hints</h3>
           <button disabled={busy||!native.some(i=>tier(i).order>Math.max(ceiling.get(tier(i).group)??0,floor.get(tier(i).group)??0))}
-            onclick={()=>native.forEach(i=>add(i,'shop'))}>+ Outfit skills</button>
+            onclick={()=>{offerOutfit(draft,reference);draft=draft}}>+ Outfit skills</button>
         {:else}
           <h3>Learned skills</h3>
           <button disabled={busy||!inventory.some(s=>available(baseSkill(s.id),reference))}
@@ -218,7 +218,7 @@
                   <label class="hint" title={chain.some((s,k)=>k!==j&&tier(s.id).rarity===tier(step.id).rarity)?'The ○ and ◎ tiers share a hint level.':undefined}>
                     <select aria-label={'Hint for '+name}
                       value={step.white?o.white:o.hint}
-                      onchange={e=>{draft.offers[i][step.white?'white':'hint']=+e.currentTarget.value}}>
+                      onchange={e=>{manualOffer(o,step.id);draft.offers[i][step.white?'white':'hint']=+e.currentTarget.value}}>
                       {#each grades as level}<option value={level}>Lv. {level}</option>{/each}
                     </select>
                   </label>

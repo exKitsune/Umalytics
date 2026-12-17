@@ -164,7 +164,7 @@ def check(case,mode,shop,mates,train,runtime,refs,templates,master,expected):
             races.opponents = OpponentStudy(train,p,shop)
         _,panel,_,_ = optimize(races,shop,master['career'],master['skills'],p,train['teams'],mates,[],
                                 lambda *args:None,collect=Comparison,
-                                refine_proposals=refine,joint_search=False)
+                                refine_proposals=refine,joint_search=False,align_final=False)
         rows = sorted((r for r in panel.finish() if r['label'].startswith('Build ')),
                       key=lambda r:(-r['value'],r['cost']))
         count = sum(races.counts.values())

@@ -1,4 +1,5 @@
 """Paired skill effects, full-build tournaments and independent validation."""
+from collections import Counter
 from functools import lru_cache
 from itertools import islice
 import advisor_search as search
@@ -6,6 +7,7 @@ import advisor_ranking as ranking
 from advisor_trials import activation_points, award, draw_course
 from advisor_interval import paired_win_interval
 from advisor_screen import select_builds, sparse_alternative
+from advisor_comparison import Comparison, LineupSplits, RaceConditions, screening_counts, finish_profiles, hp_profiles
 from advisor_combinations import neighbors, recovery_packages
 from advisor_sampling import CM_PILOT_BUDGET, cm_screen_size, ace_screen_size, TeamDeck, cm_panel_size, partition
 import random
@@ -156,11 +158,68 @@ def omission(row,after,base,evos,sid):
     return base,before,target
 
 
+def rematch(races,variants,params,teams,partners,n):
+    """New paired fields for exactly two completed CM checkouts.
+
+    Both directions use the same discordances. Never combine these fresh
+    draws with the sample used to choose the pair or change its ranking.
+    """
+    if len(variants)!=2 or params['goal'] not in ('solo','team') or len(teams)<2:
+        raise ValueError('Choose two different CM builds with available opponents.')
+    results = Comparison(variants,n,params['goal'])
+    if not results.changes:
+        raise ValueError('Choose two finalists to rematch.')
+    runners = races.matched([v[3] for v in variants])
+    style,other = map(LineupSplits.style,runners)
+    splits = LineupSplits(roles=bool(params.get('rivalRoles')),strategy=style if style==other else None)
+    results.watch(races,variants,params)
+    conditions = RaceConditions()
+    rng = random.Random(params['seed'])
+    deck = TeamDeck(teams,params['seed'] ^ 0xBD69)
+    # Hold only one block of fields in memory. The opponent permutation,
+    # rotating teammates and paired intervals span block boundaries.
+    while results.done<n:
+        count = min(4096,n-results.done)
+        tasks = []
+        for j in range(results.done,results.done+count):
+            lineup = draw_lineup(rng,deck,partners,(),(),j)
+            tasks.extend((p,*lineup) for p in runners)
+        stream = races.batch(tasks)
+        if splits.roles or splits.strategy:
+            # Both builds face the same two teammates and six opponents.
+            stream = splits.observe((tasks[i][1] for i in range(0,len(tasks),2)),stream)
+        results.add(conditions.observe(stream),count)
+    # Compare shared skills at identical levels, separate from purchases.
+    first,second = ({s['id']:s.get('level',1) for s in v[3]['uma']['skills']} for v in variants)
+    changed = first.keys() ^ second.keys()
+    shared = {sid for sid in first.keys() & second.keys() if first[sid]==second[sid]}
+    rows = []
+    for i,row in enumerate(results.rows):
+        fields = ('label','samples','solo','team','empty')
+        out = dict(against=results.comparisons(i),**{k:row[k] for k in fields})
+        if row['activations'] is not None:
+            out['activations'] = {str(s):row['activations'][s] for s in changed & (first,second)[i].keys()}
+        rows.append(out)
+    result = dict(rows=rows,teams=len(deck.seen),matchedRolls='_rolls' in runners[0],
+                  conditions=conditions.report(),otherPlaces=conditions.other_places)
+    finish_profiles(rows,results.times,n)
+    hp_profiles(rows,results.remaining,n)
+    shifts = conditions.shared_activations(shared,results.rows)
+    if shifts:
+        result['sharedActivations'] = shifts
+    if results.windows:
+        result['spurtWindows'] = results.windows.report()
+    result.update(splits.tables())
+    return result
+
+
 def compare_evolution(races,params,teams,mates,npcs,schedule,ordinary,evolved,n):
     """Hold purchases, mood, gates, opponent trios and course fixed within pairs."""
     rng = random.Random(params['seed'])
     schedule = rng.sample(schedule,len(schedule)) if schedule else []
     runners = (ordinary,evolved)
+    if getattr(races,'aligned',False):
+        runners = races.matched(runners)
     deck = TeamDeck(teams,params['seed'] ^ 0xE761)
     fields = [draw_lineup(rng,deck,mates,npcs,schedule,i) for i in range(n)]
     results = list(races.batch([(p,*field) for field in fields for p in runners]))
@@ -205,6 +264,14 @@ def explain_list(races,shop,career,metadata,params,teams,mates,npcs,schedule,ids
         control,before,target = omission(row,after,base,evos,sid)
         runners.append(control)
         targets.append((sid,target,sorted(after-before-{target})))
+    if getattr(races,'aligned',False):
+        # A downgrade or a lost evolution changes the effective inventory.
+        # Give every actual control the same draw schedule, including the
+        # simpler omissions. Keep the old ghost controls for older workers.
+        forms = [{k:v for k,v in runner.items() if k not in ('_omit','_draws')} for runner in runners]
+        matched = races.matched(forms)
+        if '_rolls' in matched[0]:
+            runners = matched
     # Bound the separate, on-demand check even on very large shops.
     n = impact_sample_size(len(ids),budget)
     if schedule:
@@ -230,13 +297,17 @@ def explain_list(races,shop,career,metadata,params,teams,mates,npcs,schedule,ids
 
 
 def optimize(races,shop,career,metadata,params,teams,mates,npcs,progress,schedule=(),rates=None,*,
-             collect=None,refine_proposals=None,joint_search=True,adaptive=True):
+             collect=None,refine_proposals=None,joint_search=True,adaptive=True,align_final=True,
+             exchanges=True):
     """Learn local substitution values, then race whole, interacting purchases."""
     rates = rates or {}
     rng = random.Random(params['seed'])
     budget = search.validate_budget(params['budget'])
     scale = search.breadth(budget)
     accelerated = bool(getattr(races, 'large', False))
+    if getattr(races,'tier_draws',False):
+        # Archived search replays also retain the original screening rolls.
+        races.tier_metadata = metadata if align_final else None
     # Smaller CM jobs can share a packet for the pilot and validation.
     # Deep searches use paired effects before the second training heat.
     concurrent = accelerated and params['goal'] in ('solo','team')
@@ -360,6 +431,9 @@ def optimize(races,shop,career,metadata,params,teams,mates,npcs,progress,schedul
     jobs = []
     comparisons = []
     samples = {sid:[] for sid in by_id}
+    # Keep the search pooled. Only the shop needs a split by the form
+    # actually equipped on each run. Reuse the pilot's observation tuples.
+    form_samples,form_builds = {},{}
     quota = dict.fromkeys(by_id,pairs)
     draw_index = 0
     contexts = set()
@@ -478,8 +552,13 @@ def optimize(races,shop,career,metadata,params,teams,mates,npcs,progress,schedul
         reserve = min(screen//2,max(5680,reserve)) if refine else 0
         screen_cap = screen-reserve
 
+    # The paired collector compares every finalist directly. On a full
+    # CM ace search, reinvest the empty checkout's share in screening,
+    # while preserving its skill roll slots and historical replay support.
+    finalists_only = bool(exchanges and context and collect and align_final and refine)
+    extra_screen = 0
     def design():
-        nonlocal draw_index, cut, pilot
+        nonlocal draw_index, cut, pilot, extra_screen
         cancel = getattr(getattr(races,'runtime',None),'cancel_event',None)
         while max(quota.values()):
             if cancel is not None and cancel.is_set():
@@ -528,6 +607,8 @@ def optimize(races,shop,career,metadata,params,teams,mates,npcs,progress,schedul
                     base,_ = make(tuple(i for i in ids if i!=sid))
                     base,_,target = omission(row,after,base,evos,sid)
                 tested[sid].add(ids)
+                if by_id[sid].get('evo'):
+                    form_builds.setdefault((sid,target),set()).add(ids)
                 comparisons.append((sid,target,j,len(jobs)))
                 jobs.append((base,*field))
                 quota[sid]-=1
@@ -556,6 +637,11 @@ def optimize(races,shop,career,metadata,params,teams,mates,npcs,progress,schedul
             nonlocal screen,screen_cap,reserve
             final_min = max((len(left)+len(right)+1)//2*plans,int(.41*budget))
             screen = min(screen,max(int(.26*budget),budget-final_min-len(jobs)))
+            if finalists_only:
+                # Leave at least 120 additional races to absorb whole-heat
+                # rounding. Keep the original opener and the last heat.
+                extra_screen = min(4300,max(0,(budget-screen-len(jobs))//plans-120))
+                screen += extra_screen
             reserve = min(reserve,screen//2)
             screen_cap = screen-reserve
         if len(jobs)>pilot_limit:
@@ -627,6 +713,8 @@ def optimize(races,shop,career,metadata,params,teams,mates,npcs,progress,schedul
                 net = full[5]['skills']-base[5]['skills']
             samples[sid].append((diff,target in full[2],active,net,expected,
                                  base[5]['seconds']-full[5]['seconds'] if percent and len(full)>5 else 0))
+            if by_id[sid].get('evo'):
+                form_samples.setdefault((sid,target),[]).append(samples[sid][-1])
 
     progress('Testing skill combinations',0,len(jobs) or budget)
     candidates = {}
@@ -649,7 +737,17 @@ def optimize(races,shop,career,metadata,params,teams,mates,npcs,progress,schedul
         boost = 250 if goal=='trials' else .65
         seed_lists({c['id']:weights[c['id']]+boost*targets_rivals(c,metadata) for c in choices})
 
+    # One count per contender per heat, never per draw. Preserve enough
+    # information for a subsequent My Build comparison to answer whether
+    # that exact configuration was tested, even when an evolution changed.
+    screen_draws = Counter()
+    def account(order,n):
+        if percent and n:
+            for ids in order:
+                screen_draws[ids] += n
+
     def heat(order,draws):
+        account(order,len(draws))
         totals = dict.fromkeys(order,0.)
         selection = dict(totals)
         team,solo = dict.fromkeys(order,0),dict.fromkeys(order,0)
@@ -893,7 +991,7 @@ def optimize(races,shop,career,metadata,params,teams,mates,npcs,progress,schedul
         # pilot. Both can inform the next proposals, neither sees validation.
         if deep_cm:
             fraction = (.217 if refine else .32) if context else .38 if tournament else 1 if exact else .60
-            count = max(2,min(int(300*scale), int(fraction*screen_cap)//len(standings)))
+            count = max(2,min(int(300*scale), int(fraction*(screen_cap-extra_screen))//len(standings)))
         else:
             count = min(84 if percent else int(42*scale), max(8, int((.092 if budget<=40000 else .13)*budget)//len(standings)))
         count -= count % 2
@@ -903,6 +1001,7 @@ def optimize(races,shop,career,metadata,params,teams,mates,npcs,progress,schedul
         if context and getattr(races,'aligned',False):
             rosters = races.matched(rosters)
         tasks = [(runner,*field) for field in draws for runner in rosters]
+        account(standings,count)
         pending = races.submit(tasks+jobs if deep_cm else tasks)
         spent += len(tasks)
         if concurrent and not deep_cm:
@@ -944,6 +1043,7 @@ def optimize(races,shop,career,metadata,params,teams,mates,npcs,progress,schedul
             anchors = standings[:int(9*scale**.5)]
             proposals,evaluated = ranking.suggest(shop,fixed,choices,metadata,remaining,models,model,
                                                   anchors,candidates,rng,target,scale,fill)
+            portfolio = None
             if context:
                 tournament.approx = {i:.15*models[0][i]+.3*models[1][i]+.35*models[2][i]+.20*models[3][i]
                                      for i in by_id}
@@ -957,6 +1057,27 @@ def optimize(races,shop,career,metadata,params,teams,mates,npcs,progress,schedul
                 proposed = [*extra,*alternatives,*candidates_extra[:10],*substitutions[:int(9*scale)],
                             *proposals,*candidates_extra,*substitutions]
                 proposals = list(dict.fromkeys(proposed))[:target]
+                if extra_screen>=1300:
+                    from advisor_exchanges import propose as trade_offers
+                    swaps = trade_offers(context,models,anchors,params['ids'],
+                                         set(candidates)|set(proposals),min(13,extra_screen//260))
+                    report['exchanges'] = len(swaps)
+                    proposals.extend(swaps)
+                if refine and len(by_id)<=128 and remaining<=8500:
+                    from advisor_portfolio import from_field
+                    portfolio = from_field(context,models,races.refs,params)
+                    if portfolio:
+                        seats = min(len(proposals)//4,int(7*scale**.5))
+                        plans_new = portfolio.propose(candidates,seats)
+                        distinct = [x for x in plans_new if x not in proposals]
+                        if distinct:
+                            # Replace seats, never spend the finalist panel.
+                            # Keep funded packages and the manual exchanges.
+                            end = max(0,len(proposals)-report.get('exchanges',0))
+                            start = max(0,end-len(distinct))
+                            proposals[start:end] = distinct[:end-start]
+                        report['mechanical'] = len(plans_new)
+                        report['priced'] = len(portfolio.cache)
             for ids in proposals:
                 add(ids)
             if study:
@@ -977,6 +1098,10 @@ def optimize(races,shop,career,metadata,params,teams,mates,npcs,progress,schedul
             for step,(order,allocation) in enumerate(batches):
                 if step:
                     order = standings[:min(len(standings),int((8 if context else 12 if step==1 else 7)*scale**.5))]
+                    if portfolio and step==1:
+                        adjusted = portfolio.reconsider(standings,selection,tournament,len(order))
+                        report['rescued'] = int(order!=adjusted)
+                        order = adjusted
                     if step==1:
                         # Re-open the neighborhood of the actual winners.
                         # These exchanges can undo an unnecessary downgrade.
@@ -1022,10 +1147,11 @@ def optimize(races,shop,career,metadata,params,teams,mates,npcs,progress,schedul
                 if context and getattr(races,'aligned',False):
                     rosters = races.matched(rosters)
                 second = [(runner,*field) for field in draws for runner in rosters]
+                account(order,count)
                 pending = races.submit(second)
                 spent += len(second)
                 if step==len(batches)-1:
-                    expected,tail = divmod(budget-spent,plans)
+                    expected,tail = divmod(budget-spent,plans-int(finalists_only))
                     fields_ready = final_fields(expected-int(tail==1))
                 totals,selection,team,solo = tournament.heat(order,races.resolve(pending))
                 standings = tournament.rank(order,selection)
@@ -1093,6 +1219,7 @@ def optimize(races,shop,career,metadata,params,teams,mates,npcs,progress,schedul
                 draws = [draw(learning,draw_index+j) for j in range(count)]
                 draw_index += count
                 second = [(candidates[ids],*field) for field in draws for ids in order]
+                account(order,count)
                 pending = races.submit(second)
                 spent += len(second)
                 # Preparing the independent draws overlaps the second heat.
@@ -1124,6 +1251,7 @@ def optimize(races,shop,career,metadata,params,teams,mates,npcs,progress,schedul
                         count = reserve//(2*len(order))
                         draws = [draw(learning,draw_index+j) for j in range(count)]
                         draw_index += count
+                        account(order,count)
                         extra = [(candidates[ids],*field) for field in draws for ids in order]
                         totals,selection,team,solo = select_builds(order,races.resolve(races.submit(extra)),goal,role)
                         spent += len(extra)
@@ -1188,6 +1316,11 @@ def optimize(races,shop,career,metadata,params,teams,mates,npcs,progress,schedul
                     add(ids)
                     standings.append(ids)
                     checked.add(ids)
+    finalists = standings[:4]
+    if finalists_only and tournament and tournament.masks and budget>=40000:
+        from advisor_finalists import cm_options
+        finalists = cm_options(standings,selection,tournament,budget-spent,
+                                int(recorded)+int(bool(params['ids'])))
     variants = []
     def include(label,ids,focal):
         signature = {s['id'] for s in focal['uma']['skills']}
@@ -1198,10 +1331,16 @@ def optimize(races,shop,career,metadata,params,teams,mates,npcs,progress,schedul
     if not shop.get('pending') and not shop.get('modified'):
         include('Recorded',[c['id'] for c in shop['choices'] if c['recorded']],shop['focal'])
     include('Keep SP',[],evolution_plan(shop,[],career,metadata)[0])
-    if params['ids'] and set(params['ids']) not in [set(locked)|set(ids) for ids in standings[:4]]:
+    if params['ids'] and set(params['ids']) not in [set(locked)|set(ids) for ids in finalists]:
         include('Your plan',params['ids'],evolution_plan(shop,params['ids'],career,metadata)[0])
-    for i,ids in enumerate(standings[:4]):
+    for i,ids in enumerate(finalists):
         include('Build '+chr(65+i),locked+list(ids),candidates[ids])
+    control = None
+    if finalists_only and len(variants)>=3:
+        control = next((v for v in variants if v[0]=='Keep SP'),None)
+        if control is not None:
+            variants.remove(control)
+            report['finalistsOnly'] = True
     # Keep the reporting panel paired. Spend the remainder on a fresh
     # replication of preselected pilot contrasts, independent of their score.
     n, residual = divmod(budget-spent,len(variants))
@@ -1254,7 +1393,21 @@ def optimize(races,shop,career,metadata,params,teams,mates,npcs,progress,schedul
     else:
         stream,panels = final_schedule(n)
     data = collect(variants,n,goal) if collect else [[] for _ in variants]
+    if isinstance(data,Comparison):
+        data.watch(races,variants,params)
     width = len(variants)
+    # Match the whole reporting panel, including manual and baseline
+    # checkouts, once across all worker packets. Never add unequipped
+    # skills to the inventory. Archived searches can replay the old draws.
+    contenders = [v[3] for v in variants]
+    if percent and align_final and getattr(races,'aligned',False):
+        # Preserve the initial roll slots of any replaced owned tiers,
+        # without equipping or racing the empty purchase.
+        if control is not None:
+            contenders = races.matched([control[3],*contenders])[1:]
+        else:
+            contenders = races.matched(contenders)
+        params['matchedComparison'] = '_rolls' in contenders[0]
     # Bound the packet in whole fields. A worker packet accepts at most
     # 40,960 races even when the number of finalists does not divide it.
     capacity = 40960//width
@@ -1262,7 +1415,8 @@ def optimize(races,shop,career,metadata,params,teams,mates,npcs,progress,schedul
     size = (n+packets-1)//packets
     for start in range(0,n,size):
         count = min(size,n-start)
-        tasks = [(v[3],*field) for field in islice(stream,count) for v in variants]
+        fields = list(islice(stream,count))
+        tasks = [(runner,*field) for field in fields for runner in contenders]
         if accelerated:
             if start==0:
                 outcomes = races.resolve(races.submit(jobs[prepared:]+tasks,prefix),len(jobs)-cut,final=count==n)
@@ -1273,7 +1427,10 @@ def optimize(races,shop,career,metadata,params,teams,mates,npcs,progress,schedul
         else:
             outcomes = races.batch(tasks)
         if collect:
-            data.add(outcomes,count)
+            if percent and isinstance(data,Comparison):
+                data.add(outcomes,count,fields=fields,roles=params.get('rivalRoles',False))
+            else:
+                data.add(outcomes,count)
         else:
             for i,result in enumerate(outcomes):
                 data[i%width].append(result)
@@ -1284,10 +1441,19 @@ def optimize(races,shop,career,metadata,params,teams,mates,npcs,progress,schedul
             exposure = sum(len(d.seen) for d in panels)
         params['coverage'] = dict(eligible=len(teams),training=len(learning.seen),finalists=exposure)
     report.update(validation=n*width,training=spent,perBuild=n)
-    for sid,target,_,_ in comparisons:
-        if by_id[sid].get('evo'):
-            s = scores[sid]
-            s['evolvedPairs'] = s.get('evolvedPairs',0)+int(target!=sid)
+    if percent:
+        # The last comparison has its own fresh seed and may change the
+        # constraints. Keep the original search inputs with its diagnostics.
+        report.update(seed=params['seed'],ids=params['ids'],locked=locked,excluded=excluded,
+                      screening=screening_counts(screen_draws,candidates))
+    for (sid,target),observations in form_samples.items():
+        scores[sid].setdefault('forms',{})
+        scores[sid].setdefault('evolvedPairs',0)
+        if target!=sid:
+            scores[sid]['evolvedPairs'] += len(observations)
+    for (sid,target),part in estimate(form_samples).items():
+        part['pairedBuilds'] = len(form_builds[sid,target])
+        scores[sid]['forms'][str(target)] = part
     coverage = search.Coverage(choices,remaining)
     for ids in checked:
         coverage.observe(ids)

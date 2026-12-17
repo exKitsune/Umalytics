@@ -2,6 +2,7 @@
 from pathlib import Path
 import sys
 import unittest
+import sqlite3
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'desktop'))
 from advisor_custom import custom_shop
@@ -29,6 +30,28 @@ class CustomAdvisorTests(unittest.TestCase):
 
     def plan(self,shop,ids,keep=()):
         return evolution_plan(shop,ids,self.career,self.metadata,keep)[0]['uma']['skills']
+
+    def test_native_skills_follow_installed_rank_and_fallback(self):
+        from contextlib import closing
+        from master_metadata import outfit_skills, outfit_availability
+        from career_shops import native_skills
+        with closing(sqlite3.connect(':memory:')) as db:
+            self.assertEqual(outfit_skills(db),{})
+            self.assertEqual(outfit_availability(db),{})
+            db.executescript("""
+                CREATE TABLE card_data(id,available_skill_set_id);
+                INSERT INTO card_data VALUES(100201,3),(900000,0);
+                CREATE TABLE skill_upgrade_description(card_id,start_date);
+                INSERT INTO skill_upgrade_description VALUES(100201,1720000000),(100201,1740000000),(900000,1730000000);
+                CREATE TABLE available_skill_set(id,available_skill_set_id,skill_id,need_rank);
+                INSERT INTO available_skill_set VALUES(1,3,200432,0),(2,3,200431,5),(3,4,200552,1);
+            """)
+            self.assertEqual(outfit_availability(db),{'100201':1720000000})
+            career = dict(self.career,outfitSkills=outfit_skills(db))
+        self.assertEqual(native_skills(career,100201,4),{200432})
+        self.assertEqual(native_skills(career,100201,5),{200432,200431})
+        self.assertEqual(len(native_skills(career,100101,5)),7)
+        self.assertEqual(native_skills(career,9001,5),set())
 
     def test_chain_discounts_and_partial_upgrade(self):
         shop = self.shop()

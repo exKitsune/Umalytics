@@ -1,4 +1,4 @@
-import {baseSkill,fitsOutfit} from '../data/installed-master';
+import {baseSkill,fitsOutfit,installedCareer,nativeOffers} from '../data/installed-master';
 import type {ReferenceData,SkillReference} from '../data/reference';
 import {skillName} from '../data/reference';
 import {catalog as fallback,catalogRevision} from '../data/catalog';
@@ -33,6 +33,24 @@ export function withOwnUnique(uma:UmaBuild,ref:ReferenceData):UmaBuild {
   }
   return {...uma,skills:[...(id?[{id,level:old?.level??1}]:[]),...equipped]};
 }
+/** Potential unlocks contain both prerequisites and upgrades. A simulator
+ * runner can equip only one endpoint, and never starts with an evolution. */
+export function defaultOutfitSkills(uma:UmaBuild,ref:ReferenceData,automatic:number[]=[]){
+  const prices=installedCareer.skills as Record<number,{order:number;group:number;rarity:number}>;
+  const manual=withOwnUnique({...uma,skills:uma.skills.filter(s=>!automatic.includes(s.id))},ref);
+  const groups=new Set(manual.skills.map(s=>prices[baseSkill(s.id)]?.group));
+  const chosen=new Map<number,number>();
+  for(const id of nativeOffers(uma.cardId)){
+    const skill=prices[id];
+    if(!skill||skill.order<=0||![1,2].includes(skill.rarity)||groups.has(skill.group)
+        ||!ref.metadata.skills[id]||ref.engineSkillIds?.has(String(id))===false)continue;
+    const current=chosen.get(skill.group);
+    if(!current||skill.order>prices[current].order)chosen.set(skill.group,id);
+  }
+  const added=[...chosen.values()].slice(0,Math.max(0,100-manual.skills.length));
+  return {uma:{...manual,skills:[...manual.skills,...added.map(id=>({id,level:1}))]},automatic:added};
+}
+
 /** A newly chosen tier replaces the equipped tier from the same catalog group. */
 export function equipSkill(uma:UmaBuild,id:number,ref:ReferenceData):UmaBuild {
   if(!fitsOutfit(id,uma.cardId)||uma.skills.some(s=>s.id===id))return uma;

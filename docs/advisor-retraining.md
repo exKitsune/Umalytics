@@ -6,7 +6,7 @@ Run this from the Umalytics checkout with the Advisor code. Start with the [acti
 
 The ledger names the active export by SHA-256 with LF endings, each training corpus by digest, the case count and the reserved events. CM18 through CM23 contributed 528 aces, 2,640 inventories and 47,164 paired skill measurements from 17,531,008 simulated races. CM16 and CM17 stay outside fitting. They have already been studied, so reserve a future CM for a genuinely new event test.
 
-This model proposes purchases for larger Runner and Team win searches. It uses runner and course features, the current inventory, teammate context, the event field and early simulations. Finalist races decide the order. Offline time trials, Team Trials points and League scoring use separate logic. An update here does not validate them.
+This model proposes purchases for larger Runner and Team win searches. It uses runner and course features, the current inventory, teammate context, the event field and early simulations. Finalist races decide the order. [Custom race](advisor-solo.md), Team Trials points and League scoring use separate logic. An update here does not validate them. When adding an event, also run the Custom race comparison with the old weights before allowing the new event into either fit. Keep those pre-update results for future regressions.
 
 Keep the untracked archive under `.cache/advisor-training` in the primary checkout so it can be shared across worktrees. Back up that directory before cleaning caches or moving machines. The ledger alone cannot recreate vanished &#72;akuraku snapshots. Keep team records, API responses, private data and the full archive out of Git.
 

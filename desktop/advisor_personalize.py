@@ -68,6 +68,9 @@ class MatchedEffects:
 
 def predict(model,features):
     values = [features[k] for k in model['features']]
+    if 'packed' in model:
+        from advisor_forest import predict_packed
+        return predict_packed(model,values)
     result = 0.
     for node in model['trees']:
         while isinstance(node,list):
