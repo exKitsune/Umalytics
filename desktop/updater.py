@@ -10,6 +10,7 @@ import base64
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -25,8 +26,12 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 try:
     from .app_components import read_components, release_version
+    from . import update_blocks
+    from .update_transfer import Transfer
 except ImportError:
     from app_components import read_components, release_version
+    import update_blocks
+    from update_transfer import Transfer
 
 REPOSITORY = 'https://github.com/exKitsune/Umalytics'
 LATEST = REPOSITORY + '/releases/latest/download/'
@@ -120,6 +125,13 @@ def release_opener():
     return build_opener(ProxyHandler({}), ReleaseRedirects())
 
 
+def matches_download(marker, identity):
+    if not marker.is_file():
+        return False
+    with marker.open('rb') as stream:
+        return stream.read(len(identity) + 1) == identity
+
+
 def verify_manifest(raw, signature, public_key):
     """Verify the original bytes before parsing; never reserialize for signing."""
     from cryptography.exceptions import InvalidSignature
@@ -163,6 +175,7 @@ class UpdateController:
         self.collector_ready = collector_ready
         self.reopen_check_at = 0.0
         self.opener = opener or release_opener()
+        self.asset_opener = opener  # Normal executable transfers use per-worker HTTPS connections.
         self.launch = launch or subprocess.Popen
         self.lock = threading.RLock()
         self.closed = threading.Event()
@@ -176,7 +189,8 @@ class UpdateController:
         self.etag = None
         self.checked = None
         self.next_check = time.time()
-        self.progress = 0
+        self.transfer = {}
+        self.last_progress = 0
         self.phase = 'idle'
         self.error = None
         self.restart_token = None
@@ -220,11 +234,14 @@ class UpdateController:
         with self.lock:
             self.refresh_app_identity()
             available = self.manifest if self._newer_release() else None
+            transfer = dict(self.transfer)
+            if time.monotonic() - self.last_progress > 4 or self.phase != 'downloading':
+                transfer['downloadBytesPerSecond'] = 0
             return {'phase': self.phase, 'currentVersion': self.version,
                     'availableVersion': available['version'] if available else None,
                     'checkedAt': utc(self.checked) if self.checked else None,
-                    'nextCheckAt': utc(self.next_check), 'downloadBytes': self.progress,
-                    'downloadTotal': available['bytes'] if available else 0,
+                    'nextCheckAt': utc(self.next_check), 'downloadBytes': 0,
+                    'downloadTotal': available['bytes'] if available else 0, **transfer,
                     'error': self.error, 'gameActive': bool(self.game_active()), 'collectorChanged': not self.app_only,
                     'reopenGameRequired': self.reopen_required(),
                     'canInstall': bool(available and not self.busy and self.desktop_exe and not self.closed.is_set())}
@@ -339,6 +356,7 @@ class UpdateController:
                 return self.status()
             self.busy = True
             self.phase = 'checking'
+            self.transfer = {}
             self.error = None
             self.worker = threading.Thread(target=self._run, args=(install,), name='release-download', daemon=True)
             self.worker.start()
@@ -376,6 +394,7 @@ class UpdateController:
         try:
             raw, etag = self._read(LATEST + 'release-manifest.json', MAX_METADATA, headers)
         except HTTPError as error:
+            error.close()
             if error.code != 304 or not self.manifest:
                 raise
         else:
@@ -383,10 +402,26 @@ class UpdateController:
             manifest = verify_manifest(raw, signature, self.public_key)
             with self.lock:
                 self.manifest, self.raw, self.signature, self.etag = manifest, raw, signature, etag
+        saved = self._has_partial() if self._newer_release() else False
         with self.lock:
+            self.transfer = {'canResume': saved}
             self.checked = time.time()
             self.next_check = self.checked + INTERVAL
             self.phase = 'available' if self._newer_release() else 'idle'
+
+    def _has_partial(self):
+        folder = self.data_dir / 'cache' / 'update'
+        partial, marker = folder / 'Umalytics.exe.partial', folder / 'download.sha256'
+        try:
+            if any(linked(p) for p in (folder.parent, folder, partial, marker)):
+                return False
+            if not partial.is_file():
+                return False
+            info = partial.stat()
+            return (info.st_nlink == 1 and 0 < info.st_size <= self.manifest['bytes']
+                    and matches_download(marker, bytes.fromhex(self.manifest['sha256'])))
+        except OSError:
+            return False
 
     def _run(self, install):
         try:
@@ -394,7 +429,9 @@ class UpdateController:
             if install and self._newer_release() and not self.closed.is_set():
                 self._download()
         except Exception as error:
+            saved = self._has_partial() if self._newer_release() else False
             with self.lock:
+                self.transfer['canResume'] = saved
                 self.restart_token = None
                 self.phase = 'error'
                 # Never surface request URLs (asset redirects contain credentials).
@@ -403,6 +440,28 @@ class UpdateController:
         finally:
             with self.lock:
                 self.busy = False
+
+    def _progress(self, stage, received, total, reused=0, resumed=0, speed=0):
+        with self.lock:
+            self.last_progress = time.monotonic()
+            self.phase = 'downloading'
+            self.transfer = {'downloadStage': stage, 'downloadBytes': received, 'downloadTotal': total,
+                             'downloadReused': reused, 'downloadResumed': resumed,
+                             'downloadBytesPerSecond': round(speed) if stage == 'transfer' else 0}
+
+    def _plan(self, base, manifest):
+        size = manifest['bytes']
+        try:
+            if size >= 1024 * 1024 and 0 < self.desktop_exe.stat().st_size <= MAX_EXECUTABLE:
+                raw, _ = self._read(base + 'Umalytics.blocks', update_blocks.map_limit(size))
+                entries = update_blocks.verify_map(raw, manifest, self.public_key)
+                return update_blocks.plan_download(self.desktop_exe, entries)
+        except HTTPError as error:
+            error.close()
+        except (ValueError, OSError, HTTPException):
+            # Block maps are optional. The signed executable remains mandatory.
+            pass
+        return [(0, size, None)]
 
     def _download(self):
         manifest = dict(self.manifest)
@@ -422,49 +481,28 @@ class UpdateController:
             if linked(receipt) or receipt.exists() and not receipt.is_file():
                 raise ValueError('Unexpected update cleanup receipt.')
             receipt.unlink(missing_ok=True)
-        stage = folder / 'Umalytics.exe'
-        partial = folder / 'Umalytics.exe.partial'
-        if any(linked(path) for path in (stage, partial)):
-            raise ValueError('Update staging files must not be symbolic links.')
-        partial.unlink(missing_ok=True)
-        with self.lock:
-            self.phase, self.progress = 'downloading', 0
-        asset = REPOSITORY + f"/releases/download/v{manifest['version']}/Umalytics.exe"
-        digest = hashlib.sha256()
-        started = time.monotonic()
-        try:
-            request = Request(validated_url(asset), headers={'User-Agent': 'Umalytics-release-client', 'Accept': 'application/octet-stream'})
-            with self.opener.open(request, timeout=TIMEOUT) as response, partial.open('xb') as target:
-                validated_url(response.geturl())
-                length = response.headers.get('Content-Length')
-                if length is not None and length != str(manifest['bytes']):
-                    raise ValueError('Release executable size does not match its signature.')
-                total = 0
-                while True:
-                    if self.closed.is_set():
-                        raise ValueError('Update download was cancelled.')
-                    if time.monotonic() - started > MAX_DOWNLOAD_SECONDS:
-                        raise ValueError('Release executable download timed out.')
-                    read = getattr(response, 'read1', response.read)
-                    block = read(min(256 * 1024, manifest['bytes'] + 1 - total))
-                    if not block:
-                        break
-                    total += len(block)
-                    if total > manifest['bytes']:
-                        raise ValueError('Release executable exceeds its signed size.')
-                    target.write(block)
-                    digest.update(block)
-                    with self.lock:
-                        self.progress = total
-                target.flush()
-                os.fsync(target.fileno())
-            if total != manifest['bytes'] or digest.hexdigest() != manifest['sha256']:
-                raise ValueError('Release executable verification failed; the current app is unchanged.')
+            stage = folder / 'Umalytics.exe'
+            partial = folder / 'Umalytics.exe.partial'
+            marker = folder / 'download.sha256'
+            if any(linked(path) for path in (stage, partial, marker)):
+                raise ValueError('Update staging files must not be symbolic links.')
+            identity = bytes.fromhex(manifest['sha256'])
+            if not matches_download(marker, identity):
+                partial.unlink(missing_ok=True)
+                atomic_bytes(marker, identity)
+            self._progress('planning', 0, manifest['bytes'])
+            base = REPOSITORY + f"/releases/download/v{manifest['version']}/"
+            transfer = Transfer(manifest, base + 'Umalytics.exe', self.asset_opener, validated_url,
+                                self.closed, self._progress, TIMEOUT, time.monotonic() + MAX_DOWNLOAD_SECONDS)
+            try:
+                transfer.run(partial, self.desktop_exe, self._plan(base, manifest))
+            finally:
+                if partial.is_file() and partial.stat().st_size == 0:
+                    partial.unlink()
             partial.replace(stage)
-        finally:
-            partial.unlink(missing_ok=True)
-        atomic_bytes(folder / 'release-manifest.json', self.raw)
-        atomic_bytes(folder / 'release-manifest.sig', self.signature)
+            marker.unlink(missing_ok=True)
+            atomic_bytes(folder / 'release-manifest.json', self.raw)
+            atomic_bytes(folder / 'release-manifest.sig', self.signature)
         self.app_only = self.can_keep_collector(stage)
         self.await_game_restart = not self.app_only and bool(self.game_active())
         with self.lock:

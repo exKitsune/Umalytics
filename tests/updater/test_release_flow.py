@@ -25,6 +25,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from updater import LATEST, REPOSITORY, UpdateController, staging_lock
 from service import LocalServer, Service, make_handler
+from update_blocks import verify_map
 
 OPENER = build_opener(ProxyHandler({}))
 KEY = Ed25519PrivateKey.generate()
@@ -68,7 +69,14 @@ class Releases(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
             return
-        self.send_response(200)
+        requested = self.headers.get('Range')
+        if requested and self.path.endswith('/Umalytics.exe') and state['mode'] == 'valid':
+            first, last = map(int, requested.removeprefix('bytes=').split('-'))
+            self.send_response(206)
+            self.send_header('Content-Range', f'bytes {first}-{last}/{len(content)}')
+            content = content[first:last+1]
+        else:
+            self.send_response(200)
         self.send_header('Content-Length', str(len(content)))
         if etag:
             self.send_header('ETag', etag)
@@ -84,6 +92,7 @@ class FixtureResponse:
     def __init__(self, response, original):
         self.response, self.original = response, original
         self.headers = response.headers
+        self.status = response.status
 
     def __enter__(self):
         return self
@@ -164,23 +173,32 @@ while not Path(sys.argv[6]).exists(): time.sleep(.02)
 def packaging_flow(folder):
     """Run the actual release CLI in an isolated source tree with a fixture key."""
     tree = folder / 'release-source'
-    for name in ('scripts/release.py', 'desktop/updater.py', 'desktop/app_components.py', 'package.json', 'package-lock.json',
+    for name in ('scripts/release.py', 'scripts/next-release.py', 'desktop/updater.py', 'desktop/update_blocks.py',
+                 'desktop/update_transfer.py', 'desktop/update_http.py', 'desktop/app_components.py', 'package.json', 'package-lock.json',
                  'src-tauri/Cargo.toml', 'src-tauri/Cargo.lock', 'src-tauri/tauri.conf.json',
                  'public/data/update-manifest.json'):
         destination = tree / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, destination)
+    package = json.loads((tree / 'package.json').read_text())
+    (tree / 'package.json').write_text(json.dumps(dict(package, version='0.3.0')))
     (tree / 'desktop/update-public-key.txt').write_text(PUBLIC.hex())
     executable = tree / '.cache/dist/Umalytics.exe'
     executable.parent.mkdir(parents=True)
     executable.write_bytes(PAYLOAD)
     command = [sys.executable, str(tree / 'scripts/release.py')]
-    prepared = subprocess.run([*command, 'prepare', '--build-number', '7', '--commit', 'a' * 40],
+    # Exercise the same resolver used by CI, including future patches and reruns.
+    for tag, sha, expected in [('v0.2.104', 'b', '0.3.0'), ('v0.3.0', 'b', '0.3.1'),
+                               ('v0.3.12', 'a', '0.3.12')]:
+        resolution = subprocess.run([sys.executable, str(tree / 'scripts/next-release.py'), tag,
+                                     sha * 40, 'a' * 40], capture_output=True, text=True, timeout=10)
+        assert resolution.returncode == 0 and resolution.stdout.strip() == 'version=' + expected, resolution.stderr
+    prepared = subprocess.run([*command, 'prepare', '--build-number', '7', '--commit', 'a' * 40, '--version', '0.3.0'],
                               capture_output=True, text=True, timeout=10)
     assert prepared.returncode == 0, prepared.stderr
     for name in ('package.json', 'package-lock.json', 'src-tauri/tauri.conf.json', 'desktop/build-info.json'):
-        assert json.loads((tree / name).read_text())['version'] == '0.2.7'
-    assert 'name = "umatrace"\nversion = "0.2.7"' in (tree / 'src-tauri/Cargo.lock').read_text()
+        assert json.loads((tree / name).read_text())['version'] == '0.3.0'
+    assert 'name = "umatrace"\nversion = "0.3.0"' in (tree / 'src-tauri/Cargo.lock').read_text()
     seed = KEY.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
     fixture_secret = base64.b64encode(seed).decode()
     result = subprocess.run([*command, 'sign'], env=dict(os.environ, UMALYTICS_UPDATE_SIGNING_KEY=fixture_secret),
@@ -191,7 +209,10 @@ def packaging_flow(folder):
     signature = (executable.parent / 'release-manifest.sig').read_bytes()
     KEY.public_key().verify(base64.b64decode(signature), raw)
     manifest = json.loads(raw)
+    assert manifest['version'] == '0.3.0' and manifest['buildNumber'] == 7
+    assert manifest['releaseUrl'] == REPOSITORY + '/releases/tag/v0.3.0'
     assert manifest['sha256'] == hashlib.sha256(PAYLOAD).hexdigest()
+    assert verify_map((executable.parent / 'Umalytics.blocks').read_bytes(), manifest, PUBLIC)
     assert manifest['dataSha256'] == hashlib.sha256((tree / 'public/data/update-manifest.json').read_bytes()).hexdigest()
     failed = subprocess.run([*command, 'sign'], env=dict(os.environ, UMALYTICS_UPDATE_SIGNING_KEY=''),
                             capture_output=True, text=True, timeout=10)
@@ -267,14 +288,18 @@ def main():
                 failed = wait_status(url, 'error')
                 assert failed['error']
                 assert executable.read_bytes() == old and not launches
-                assert not (data / 'cache/update/Umalytics.exe.partial').exists()
+                partial = data / 'cache/update/Umalytics.exe.partial'
+                if mode == 'interrupted':
+                    assert partial.read_bytes() == PAYLOAD[:100]
+                else:
+                    assert not partial.exists()
                 for relative, raw in sentinels.items():
                     assert (data / relative).read_bytes() == raw
 
             state['mode'], state['generation'] = 'valid', state['generation'] + 1
             app.updater.start()
             available = wait_status(url, 'available')
-            assert available['availableVersion'] == '0.3.0' and available['canInstall']
+            assert available['availableVersion'] == '0.3.0' and available['canInstall'] and available['canResume']
             assert available['currentVersion'] == '0.2.101' and available['checkedAt']
             assert api(url, '/api/update/check', {}, token)[0] == 200
             wait_status(url, 'available')
@@ -314,6 +339,7 @@ def main():
             waiting = wait_status(url, 'waiting-for-game')
             assert not receipt.exists()
             assert waiting['gameActive'] and waiting['downloadBytes'] == len(PAYLOAD)
+            assert waiting['downloadResumed'] == 100 and not partial.exists()
             assert not launches and not report.exists()
             assert executable.read_bytes() == old
             active[0] = False

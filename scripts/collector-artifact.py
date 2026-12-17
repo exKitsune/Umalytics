@@ -52,7 +52,7 @@ def main():
     if args.action == 'restore':
         build = ROOT / '.cache/collector-build'
         build.mkdir(parents=True, exist_ok=True)
-        (build / 'build-info.json').write_text(json.dumps({'schemaVersion': 1, 'version': '0.2.0', 'buildNumber': 0, 'commit': '0' * 40}))
+        (build / 'build-info.json').write_text(json.dumps({'schemaVersion': 1, 'version': '0.3.0', 'buildNumber': 0, 'commit': '0' * 40}))
         (build / 'inputs.txt').write_text(key)
         try:
             identity = json.loads(record.read_bytes())

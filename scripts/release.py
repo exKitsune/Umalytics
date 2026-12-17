@@ -13,7 +13,8 @@ import sys
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from desktop.updater import REPOSITORY, verify_manifest
-from desktop.app_components import read_components
+from desktop.update_blocks import sign_map, verify_map
+from desktop.app_components import read_components, release_version
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -22,10 +23,14 @@ def write_json(path, value):
     path.write_text(json.dumps(value, indent=2) + '\n', encoding='utf-8')
 
 
-def prepare(build, commit):
+def prepare(build, commit, version=None):
     if not 1 <= build <= 2147483647 or not re.fullmatch('[0-9a-f]{40}', commit):
         raise ValueError('A positive release run number and full commit are required.')
-    version = f'0.2.{build}'
+    source = json.loads((ROOT / 'package.json').read_text(encoding='utf-8'))['version']
+    if version is None:
+        version = source
+    if release_version(version) is None or release_version(source) is None or release_version(version) < release_version(source):
+        raise ValueError('The release must be a stable version at least as high as package.json.')
     write_json(ROOT / 'desktop/build-info.json', {'schemaVersion': 1, 'version': version, 'buildNumber': build, 'commit': commit})
     for name in ('package.json', 'package-lock.json', 'src-tauri/tauri.conf.json'):
         path = ROOT / name
@@ -76,9 +81,12 @@ def sign(executable, output):
     raw = (json.dumps(manifest, sort_keys=True, separators=(',', ':')) + '\n').encode()
     signature = base64.b64encode(key.sign(raw)) + b'\n'
     verify_manifest(raw, signature, expected)
+    blocks = sign_map(raw_executable, key)
+    verify_map(blocks, manifest, expected)
     output.mkdir(parents=True, exist_ok=True)
     (output / 'release-manifest.json').write_bytes(raw)
     (output / 'release-manifest.sig').write_bytes(signature)
+    (output / 'Umalytics.blocks').write_bytes(blocks)
     print(f"Signed Umalytics {info['version']}: {len(raw_executable)} bytes, SHA-256 {manifest['sha256']}.")
 
 
@@ -88,13 +96,14 @@ def main():
     stamp = commands.add_parser('prepare')
     stamp.add_argument('--build-number', type=int, required=True)
     stamp.add_argument('--commit', required=True)
+    stamp.add_argument('--version')
     signer = commands.add_parser('sign')
     signer.add_argument('--executable', type=Path, default=ROOT / '.cache/dist/Umalytics.exe')
     signer.add_argument('--output', type=Path, default=ROOT / '.cache/dist')
     args = parser.parse_args()
     try:
         if args.command == 'prepare':
-            prepare(args.build_number, args.commit)
+            prepare(args.build_number, args.commit, args.version)
         else:
             sign(args.executable, args.output)
     except (OSError, ValueError, KeyError) as error:

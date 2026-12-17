@@ -24,9 +24,15 @@ Steam setup.
 
 ## Updates and reference data
 
-The app checks GitHub for updates once an hour. **Update and restart** installs
-the latest app and data. Update requests share normal connection information,
-such as your IP address, but do not upload your races or logs.
+The app checks GitHub once an hour. Choose **Update** in the sidebar or
+**Settings → Updates** to install the latest app and data. The updater reuses
+matching parts of your current installation when available and can download
+up to four parts at once. The progress bar tracks the bytes to download.
+If the connection drops, choose **Resume update** to continue the same
+version, even after restarting Umalytics.
+
+Update requests share normal connection information, such as your IP address,
+with GitHub. Your races and logs stay on your computer.
 
 Names, skills, outfits and course information come from the game's installed
 master database (MDB) where available. We open it read-only and use its public

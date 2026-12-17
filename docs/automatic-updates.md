@@ -82,9 +82,15 @@ day. The private signing secret is exposed only to the final signing step after
 all required validation succeeds. Pages and release publication each check that
 the commit is still the newest `master`.
 
-Each workflow run stamps `0.2.<run_number>` into the JavaScript package and lock,
-Cargo package and lock, Tauri configuration, and bundled `desktop/build-info.json`.
-The local source default is `0.2.0`. Stamping happens only in the runner checkout.
+The local source version is `0.3.0`. The release workflow uses the version
+from `package.json` when it exceeds the latest published version. Subsequent
+commits increment the latest patch number. Rerunning a published commit keeps
+its version. The workflow run number remains the independent build ID.
+
+The workflow resolves the release version once and stamps it into the JavaScript
+package and lock, Cargo package and lock, Tauri configuration and bundled
+`desktop/build-info.json` in the runner checkout. Signing and publication use
+that same version.
 `scripts/build-desktop.ps1` writes the single distributable to
 `.cache/dist/Umalytics.exe`; this build directory contains no installation data.
 Copy the EXE into a writable installation folder. App files use
@@ -94,8 +100,9 @@ directory or the legacy path during migration. The EXE can be on another drive:
 an atomic replacement uses a temporary swap file beside it and keeps recovery
 files in AppData. The temporary file is removed after the swap.
 
-The workflow uploads three assets to a draft release: `Umalytics.exe`,
-`release-manifest.json` and `release-manifest.sig`. It checks that its commit is
+The draft release includes `Umalytics.exe`, `Umalytics-source.zip`,
+`release-manifest.json`, `release-manifest.sig` and `Umalytics.blocks`.
+The workflow checks that its commit is
 still the current `master` before creating the draft and again before publishing
 it as latest. A build superseded during upload remains a draft. Published version
 assets are never replaced by a rerun. The workflow uses its temporary GitHub
@@ -136,9 +143,9 @@ Schema version 1 contains exactly these fields:
 | `dataSha256` | SHA-256 of bundled `public/data/update-manifest.json` |
 | `releaseUrl` | Official repository release tag URL for this version |
 
-The transition release still publishes under `0.2.x`. Install it before moving to
-`0.3.0`. Earlier clients only recognize `0.2.<buildNumber>`. If you miss the
-transition, download the new executable directly from the official release.
+The 0.2.104 updater accepts 0.3.0. Older clients that only recognize
+`0.2.<buildNumber>` can download the new executable directly from the official
+release. The first upgrade to 0.3.0 uses the previous full downloader.
 
 The collector and native updater compare all three numeric version components
 in order. For example, `0.3.0` follows `0.2.101` and `0.10.0` follows `0.9.9`.
@@ -153,15 +160,65 @@ It never follows a manifest-supplied executable URL. HTTPS redirects are bounded
 and restricted to the official repository and GitHub's release asset hosts.
 Metadata, executable size, socket waits and total download duration are bounded.
 
+## Delta downloads and resume
+
+On install, the updater looks for `Umalytics.blocks` next to the versioned
+executable. Earlier clients continue to use the same signed v1 manifest and
+full executable. Checking for an update only requests the manifest and signature.
+
+The release signer generates one block map for the target executable. Its
+Ed25519 signature covers a versioned binary prefix, the raw target SHA-256
+and an ordered sequence of little-endian 32-bit lengths and raw SHA-256
+digests. The signature occupies the final 64 bytes. The client checks the
+signature, target identity, block sizes and full coverage before use.
+Content-defined boundaries allow matching bytes to move between builds.
+The updater keeps up to 24 large matching runs to bound the number of
+requests. The source executable stays read-only. Clients with an older
+installation can skip versions without downloading intermediate patches.
+
+Full and delta downloads use the same scheduler. When at least 4 MiB remains
+to download, up to four workers request missing ranges concurrently. Smaller
+transfers run sequentially. Each worker reuses its HTTPS connection when the
+host allows it. The workers share the validated redirect in memory only for
+the current update. The updater checks the destination and exact response
+range before accepting any bytes.
+
+Segments start at up to 4 MiB. The scheduler targets half a second of data at
+the median recent rate per connection, with limits of 1 and 12 MiB. Gaps and
+final segments can be smaller. Only the coordinator writes the staging file,
+in order. At most four segments wait in memory. If the app exits, a retry
+can re-fetch segments that finished ahead of the saved prefix.
+
+After 0.7 seconds, a worker can switch to a new connection when a recent
+transfer was at least four times faster and the remaining data justifies
+the extra handshake. It retains the bytes already received. The limit is
+one switch per segment and four per update. A stalled parallel request
+gets a shorter initial socket timeout and the normal timeout on retry.
+
+The sidebar and Settings report progress against the network portion, a
+recent speed in Mbps and an estimated transfer time. Reused blocks and
+previously downloaded bytes do not contribute to speed. If the map is
+unavailable or invalid, the client requests the entire executable. If a
+server ignores ranges, its full response starts at byte zero. A malformed
+range triggers a clean full request.
+
+The updater retries transient errors up to twice per segment and eight times
+per update. The staging directory retains one sequential prefix in
+`Umalytics.exe.partial` and the signed
+target digest in `download.sha256`. **Resume update** rechecks the release
+and continues from the saved length if the target still matches. A different
+target starts fresh. The full staged size and SHA-256 must always match the
+signed manifest. A mismatch after reuse or resume triggers one clean download.
+The native helper independently verifies the result before replacement.
+
 ## Installation behavior
 
 The background service checks at startup, every hour, and on the next wake if a
 check became overdue during system sleep. Checking does not download an EXE and
 never installs it. When a newer version is available, Settings and the sidebar
-show **Update**. That button checks the newest release again, downloads its
-executable, and verifies the exact signed size and SHA-256 before preparing a
-restart. Active game connections and launcher activity defer the restart. The app downloads the executable and its bundled reference data as one
-version; there is no separate reference-data update action.
+show an update button. The app and its bundled reference data install together.
+Collector changes wait for the game to close. App-only updates can keep the
+existing collector running.
 
 The AppData `cache/update/` folder holds downloads and recovery files. The current
 EXE is copied there as `helper.exe`, with a transaction containing the exact
@@ -190,6 +247,8 @@ disconnects display restart progress instead of a connection error.
 Run the service and release packaging integration flow with the build Python:
 
 ```powershell
+.cache/proxy-venv/Scripts/python.exe tests/updater/test_transfer.py
+.cache/proxy-venv/Scripts/python.exe tests/updater/test_parallel.py
 .cache/proxy-venv/Scripts/python.exe tests/updater/test_release_flow.py
 ```
 

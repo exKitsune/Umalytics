@@ -1,6 +1,6 @@
 name: Windows desktop release
 
-# Keep this file: github.run_number is the monotonic desktop release number.
+# Keep this file so github.run_number remains the monotonic build identifier.
 on:
   push:
     branches: [master]
@@ -76,6 +76,8 @@ jobs:
 
   validate:
     name: Fast source and compatibility checks
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     if: github.ref == 'refs/heads/master' && github.repository == 'exKitsune/Umalytics'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -87,6 +89,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version-file: '.python-version'
+      - name: Resolve the release version once for build, signing and publication
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest="$(gh api repos/exKitsune/Umalytics/releases/latest --jq .tag_name)"
+          commit="$(gh api "repos/exKitsune/Umalytics/commits/$latest" --jq .sha)"
+          python scripts/next-release.py "$latest" "$commit" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
       - name: Audit public inputs and reference manifest
         run: node scripts/check-release.mjs --group inputs --staged
       - name: Install Advisor report test dependency
@@ -260,7 +270,7 @@ jobs:
       - name: Stamp and build app with independent collector
         id: desktop-build
         run: |
-          .cache/proxy-venv/Scripts/python.exe scripts/release.py prepare --build-number ${{ github.run_number }} --commit ${{ github.sha }}
+          .cache/proxy-venv/Scripts/python.exe scripts/release.py prepare --build-number ${{ github.run_number }} --commit ${{ github.sha }} --version ${{ needs.validate.outputs.version }}
           if ($LASTEXITCODE -ne 0) { throw 'Release version preparation failed.' }
           ./scripts/build-desktop.ps1 -SkipFrontend
           .cache/proxy-venv/Scripts/python.exe -c "from pathlib import Path; assert Path('public/data/update-manifest.json').read_bytes() == Path('dist/data/update-manifest.json').read_bytes(), 'Bundled reference manifest differs from signed source'"
@@ -407,7 +417,7 @@ jobs:
 
   publish:
     name: Sign and publish tested desktop
-    needs: [system, windows]
+    needs: [validate, system, windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -421,7 +431,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_COMMIT: ${{ github.sha }}
-          RELEASE_VERSION: 0.2.${{ github.run_number }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
           latest="$(gh api repos/exKitsune/Umalytics/commits/master --jq .sha)"
           if [ "$latest" != "$RELEASE_COMMIT" ]; then echo 'current=false' >> "$GITHUB_OUTPUT"; exit 0; fi
@@ -459,14 +469,14 @@ jobs:
         env:
           UMALYTICS_UPDATE_SIGNING_KEY: ${{ secrets.UMALYTICS_UPDATE_SIGNING_KEY }}
         run: |
-          python scripts/release.py prepare --build-number ${{ github.run_number }} --commit ${{ github.sha }}
+          python scripts/release.py prepare --build-number ${{ github.run_number }} --commit ${{ github.sha }} --version ${{ needs.validate.outputs.version }}
           python scripts/release.py sign
       - name: Publish only the newest passing master commit
         if: steps.latest.outputs.current == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_COMMIT: ${{ github.sha }}
-          RELEASE_VERSION: 0.2.${{ github.run_number }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
           latest="$(gh api repos/exKitsune/Umalytics/commits/master --jq .sha)"
           if [ "$latest" != "$RELEASE_COMMIT" ]; then
@@ -484,7 +494,7 @@ jobs:
             gh release create "$tag" --draft --target "$RELEASE_COMMIT" --title "Umalytics $RELEASE_VERSION" --notes 'Windows x64 desktop app. Download Umalytics.exe. Umalytics is AGPL-3.0-only, without warranty. Download Umalytics-source.zip alongside it for the corresponding application, modified GlobalSim, dependency sources, licenses, and build instructions. The signed manifest is verified by the built-in updater.'
           fi
           test -s .cache/dist/Umalytics-source.zip
-          gh release upload "$tag" .cache/dist/Umalytics.exe .cache/dist/Umalytics-source.zip .cache/dist/release-manifest.json .cache/dist/release-manifest.sig --clobber
+          gh release upload "$tag" .cache/dist/Umalytics.exe .cache/dist/Umalytics-source.zip .cache/dist/release-manifest.json .cache/dist/release-manifest.sig .cache/dist/Umalytics.blocks --clobber
           latest="$(gh api repos/exKitsune/Umalytics/commits/master --jq .sha)"
           if [ "$latest" != "$RELEASE_COMMIT" ]; then
             echo 'Master advanced while uploading; the release remains a draft.'

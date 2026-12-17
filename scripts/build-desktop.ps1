@@ -24,7 +24,10 @@ if ($LASTEXITCODE -ne 0) { throw 'Saved simulator source verification failed.' }
 & $python desktop/generate_manifest.py
 if ($LASTEXITCODE -ne 0) { throw 'Reference manifest generation failed.' }
 $buildInfo = Get-Content -LiteralPath 'desktop/build-info.json' -Raw | ConvertFrom-Json
-if ($buildInfo.version -ne "0.2.$($buildInfo.buildNumber)") { throw 'Desktop build version is invalid.' }
+$packageVersion = (Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json).version
+if ($buildInfo.version -cne $packageVersion -or $buildInfo.version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+    throw 'Desktop build version is invalid or differs from package.json.'
+}
 $releasePublicKey = (Get-Content -LiteralPath 'desktop/update-public-key.txt' -Raw).Trim()
 if ($releasePublicKey -notmatch '^[0-9a-f]{64}$') { throw 'Embedded update public key is invalid.' }
 if (-not $SkipFrontend) {

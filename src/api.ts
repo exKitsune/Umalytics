@@ -1,7 +1,15 @@
 import type { RaceCategory } from './data/types';
 export interface CollectionSettings { schemaVersion: number; collectionEnabled: boolean; openAdvisor?: boolean; focusOnCareerEnd?: boolean; categories: Record<RaceCategory, boolean>; anonymizeExports?: boolean; exportDirectory?: string | null; downloadsDirectory?: string }
 export interface CertificateStatus { exists: boolean; trusted: boolean; sha256?: string; sha1?: string; subject?: string; expiresAt?: string; replacedLegacy?: boolean; identityMode?: 'hostname-only'|'legacy'; keyProtection?: string|null }
-export interface UpdateStatus { phase:string; availableVersion:string|null; canInstall?:boolean; collectorChanged?:boolean;gameActive?:boolean;reopenGameRequired?:boolean }
+export interface UpdateStatus {
+  phase:string; currentVersion?:string; availableVersion:string|null; canInstall?:boolean;
+  collectorChanged?:boolean; gameActive?:boolean; reopenGameRequired?:boolean;
+  checkedAt?:string|null; nextCheckAt?:string|null; error?:string|null;
+  canResume?:boolean;
+  downloadStage?:'planning'|'transfer'|'retrying'|'paused'|'verifying';
+  downloadBytes?:number; downloadTotal?:number; downloadReused?:number;
+  downloadResumed?:number; downloadBytesPerSecond?:number;
+}
 export interface StorageOptimizationStatus {phase:'pending'|'waiting'|'running'|'complete'|'failed'|'stopped';stage:string;done:number;total:number;reclaimedBytes:number;skipped:number}
 export interface Health { advisorOpen?:{career:string;revision:string;openAdvisor?:boolean;evolving?:boolean}|null; debugCapture?:{enabled:boolean;mode?:'permanent'|'30m'|null;sessionMinutes:number|null;expiresAt?:number|null}; storageOptimization?:StorageOptimizationStatus; installedRaceRevision?:string; analysisService?:boolean; analysisBackground?:{available?:boolean;running:boolean;checked:number;total:number;failed:number}; ok: boolean; app?: string; version?: string; mode: string; csrfToken?: string; proxy?: {state:string;port:number;error?:string;running?:boolean;listening?:boolean;gameConnected?:boolean;gameRunning?:boolean|null;activeGameConnections?:number;lastGameTrafficAt?:string|null}; certificate?: CertificateStatus; launchOption?:string; dataDirectory?:string; update?:UpdateStatus }
 export const defaultSettings = (): CollectionSettings => ({schemaVersion:1,collectionEnabled:true,openAdvisor:true,focusOnCareerEnd:false,anonymizeExports:true,categories:{career:false,'team-trials':false,practice:true,'champions-meeting':true,'league-of-heroes':true,other:true}});

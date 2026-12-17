@@ -377,8 +377,8 @@
   async function uninstallCertificate() {if(!certificate?.sha256||!health?.csrfToken)return;busy=true;try{await api('certificate/uninstall',{sha256:certificate.sha256},health.csrfToken);pendingCertRemoval=false;await refreshCertificate();tell('Capture certificate and key removed.');}catch(e){error=String(e)}finally{busy=false}}
   async function installAvailableUpdate() {
     flushWorkspaceSession();
-    const current=health;if(!current?.csrfToken)return;openSettings();busy=true;
-    try{health={...current,update:await api('update/install',{},current.csrfToken)};tell('Installing update…');}catch(e){error=String(e)}finally{busy=false}
+    const current=health;if(!current?.csrfToken)return;busy=true;
+    try{health={...current,update:await api('update/install',{},current.csrfToken)};}catch(e){error=String(e)}finally{busy=false}
   }
   async function setTheme(value:'dark'|'light') {try{if(desktopSession){if(!storageReady||!health?.csrfToken)throw new Error('Desktop preferences are unavailable. Try again when it reconnects.');const result=await api<{theme:'dark'|'light'}>('preferences',{theme:value},health.csrfToken);theme=result.theme;}else{localStorage.setItem(THEME_KEY,value);theme=value;}}catch(e){error=String(e);}}
   async function saveFontScale(value=fontScale) {
