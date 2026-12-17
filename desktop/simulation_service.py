@@ -48,6 +48,8 @@ class SimulationService:
         self.skill_catalog = EngineSkillCatalog(self) if service is not None else None
         from globalsim_bridge.worker_pool import WorkerPool
         self.worker_pool = WorkerPool()
+        from globalsim_bridge.analysis_gate import ReferenceCache
+        self.reference_cache = ReferenceCache()
 
     def config(self):
         registry = read_json(self.root / 'simulation/engine-registry.json')
@@ -91,7 +93,7 @@ class SimulationService:
             if row['kind'] == 'simulation':
                 if inference_only or row['profile'] not in PROFILE_COMMITS:
                     continue  # This adapter implements exactly the audited profile.
-                binding = SimulatorBinding(**kwargs, config=RuntimeConfig(
+                binding = SimulatorBinding(**kwargs, reference_cache=self.reference_cache, config=RuntimeConfig(
                     profile=row['profile'],
                     skill_catalog=self.skill_catalog.read(row['skillCatalog']) if row.get('skillCatalog') else None,
                     engine_path=self.path(row['artifact']), umalytics_root=self.path(row['appRoot']),
@@ -226,8 +228,18 @@ class SimulationService:
                        identity=snap['identity'], snapshot=snap, accessed=time.monotonic(), transient=transient,
                        cancel=cancel_event if cancel_event is not None else threading.Event())
             self.jobs[job['jobId']] = job
-            self.executor.submit(self.run, job)
+            job['finished'] = threading.Event()
+            future = self.executor.submit(self.run, job)
+            future.add_done_callback(lambda _: job['finished'].set())
             return self.project(job)
+
+    def wait_for_completion(self, race_id, job_id, timeout):
+        # The caller still obtains and authorizes the result via get_job.
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if job is None or job['raceId'] != race_id:
+                raise StaleAnalysis('Analysis job does not belong to this race.')
+        return job['finished'].wait(timeout)
 
     def run(self, job):
         with self.lock:
@@ -296,10 +308,13 @@ class SimulationService:
             binding = sims[job['report']['binding']['simulation']['engineId']]
             paths = [binding.config.engine_path]
             if binding.config.skill_catalog:
-                paths.append(self.skill_catalog.path(digest(binding.config.skill_catalog)))
+                # bindings() already authenticated this content-addressed
+                # snapshot against its manifest key.
+                row = next(r for r in current['manifest']['bundles'] if r['engine_id'] == binding.engine_id and r['kind'] == 'simulation')
+                paths.append(self.skill_catalog.path(row['skillCatalog']))
             for folder in (binding.config.umalytics_root, binding.config.globalsim_root):
                 paths.extend(sorted(p for p in folder.rglob('*') if p.is_file()))
-            stamp = tuple((str(p), p.stat().st_mtime_ns, p.stat().st_ctime_ns, p.stat().st_size) for p in paths)
+            stamp = tuple((str(p), st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino) for p in paths for st in [p.stat()])
             key = (binding.artifact_sha256, binding.data_sha256)
             if self.integrity.get(key) != stamp:
                 if (hashlib.sha256(binding.config.engine_path.read_bytes()).hexdigest() != binding.artifact_sha256

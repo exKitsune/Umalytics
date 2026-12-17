@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'desktop'))
 import sandbox_inputs as inputs
-from sandbox_service import SandboxService, outcome_summary
+from sandbox_service import SandboxService, SkillPayload, outcome_summary
 from globalsim_bridge.runtime import RuntimeConfig
 from test_adapter import references
 
@@ -22,6 +22,15 @@ def setup():
             'strategy':2, 'mood':3, 'randomizeMood':True, 'gate':i+1, 'team':i, 'popularity':i+1} for i in range(9)]}
 
 class CustomInputs(unittest.TestCase):
+    def test_three_runner_limit_excludes_individuals(self):
+        value = setup()
+        for i,p in enumerate(value['participants']):
+            p['team'] = 0 if i<3 else None
+        self.assertEqual(len(inputs.setup(value)['participants']),9)
+        value['participants'][3]['team'] = 0
+        with self.assertRaisesRegex(ValueError,'three runners'):
+            inputs.setup(value)
+
     def test_outcome_input_cache_is_scoped_to_job_and_reference(self):
         with tempfile.TemporaryDirectory() as folder:
             store=SandboxService(SimpleNamespace(data_dir=Path(folder)))
@@ -64,8 +73,9 @@ class CustomInputs(unittest.TestCase):
         import time
         with tempfile.TemporaryDirectory() as folder:
             store=SandboxService(SimpleNamespace(data_dir=Path(folder)))
-            value=inputs.setup(setup());value['count']=6
-            job={'id':'full-batch','phase':'queued','total':6,'setup':value,'engine':{}}
+            count=store.batch_concurrency+2
+            value=inputs.setup(setup());value['count']=count
+            job={'id':'full-batch','phase':'queued','total':count,'setup':value,'engine':{}}
             # Measure concurrent admission even when other simulations
             # keep a worker from getting CPU time within a few milliseconds.
             barrier = threading.Barrier(store.batch_concurrency,timeout=10)
@@ -89,9 +99,9 @@ class CustomInputs(unittest.TestCase):
                     store.run(job,None,None)
                 saved=store.job(job['id'])
                 self.assertEqual(saved['phase'],'complete')
-                self.assertEqual([r['index'] for r in saved['runs']],list(range(6)))
+                self.assertEqual([r['index'] for r in saved['runs']],list(range(count)))
                 self.assertEqual(maximum,store.batch_concurrency)
-                self.assertEqual(saved['completed'],6)
+                self.assertEqual(saved['completed'],count)
             finally:store.close()
 
     def test_trainer_names_survive_setup_validation(self):
@@ -129,7 +139,6 @@ class CustomInputs(unittest.TestCase):
 
     def test_outcome_payload_reuses_only_its_pinned_catalog(self):
         import json
-        from globalsim_bridge.runtime import _canonical
         value=inputs.setup(setup());variant=deepcopy(value['participants'][0]['uma']);variant['skills']=[]
         value['variations']={'participantId':'0','builds':[variant]}
         job={'id':'measurement','setup':value,'impactSourceId':'original'}
@@ -140,14 +149,39 @@ class CustomInputs(unittest.TestCase):
                 def worker(config,payload):
                     actual=json.loads(payload);expected,_=inputs.prepare(value,refs,4)
                     expected.update(retainAllFrames=False,decisionTrace=False,traceConservePower=False)
-                    if config.profile == 'v77': expected['omitFrames'] = True
+                    if config.profile == 'v77':
+                        expected['omitFrames'] = True
+                        expected['skillData'] = {'11':refs.skill_data['11']}
                     self.assertEqual(actual,expected)
                     return {'results':[{'finishOrder':i,'finishTimeRaw':60+i} for i in range(9)]},.01,''
                 with patch('sandbox_service._run_worker',side_effect=worker):
                     for profile in ('v74', 'v77'):
-                        result,_=store.execute(job,SimpleNamespace(profile=profile),refs,4,True,_canonical(refs.skill_data))
+                        result,_=store.execute(job,SimpleNamespace(profile=profile),refs,4,True,SkillPayload(profile,refs.skill_data))
                         self.assertTrue(result['outcomeOnly'])
             finally:store.close()
+
+    def test_skill_payload_follows_all_slots_including_removals_and_different_draws(self):
+        from globalsim_bridge.runtime import _canonical
+        refs=references()
+        data=refs.skill_data
+        catalog=SkillPayload('v77',data)
+        spec,_=inputs.prepare(inputs.setup(setup()),refs)
+        first=catalog.encode(spec)
+        self.assertEqual(first,_canonical({'11':data['11']}))
+        self.assertIs(catalog.encode(spec),first)
+        spec['horses'][-1]['skills'].append(dict(skillId='22',level=2))
+        self.assertEqual(catalog.encode(spec),_canonical(data))
+        for horse in spec['horses']:
+            horse['skills']=[]
+        self.assertEqual(catalog.encode(spec),b'{}')
+        self.assertEqual(SkillPayload('v74',data).encode(spec),_canonical(data))
+        spec['horses'][-1]['skills']=[dict(skillId='22',level=3)]
+        self.assertEqual(catalog.encode(spec),_canonical({'22':data['22']}))
+        with self.assertRaisesRegex(ValueError,'changed'):
+            catalog.encode(dict(spec,skillData=deepcopy(data)))
+        spec['horses'][-1]['skills']=[dict(skillId='999999',level=1)]
+        with self.assertRaisesRegex(ValueError,'unavailable'):
+            catalog.encode(spec)
 
     def test_shared_mood_overrides_preserve_individual_choices_and_pairing(self):
         value=setup();value['participants'][0].update(mood=1,randomizeMood=False)
@@ -360,11 +394,19 @@ class CustomInputs(unittest.TestCase):
             value['variations']={'participantId':'0','builds':[alternate]}
             job={'id':'curve','phase':'queued','total':4,'setup':value,'seedSchedule':[123,456],'engine':{}}
             store.write_job(job)
-            def execute(j,config,refs,index,summary_only,**kwargs):
-                if index==2:store.cancelled.add(j['id'])
+            # Admit a single pair, cancel on the second variant, and ensure
+            # both in-flight results survive even when they finish out of order.
+            store.batch_concurrency=2
+            stopped=threading.Event()
+            def execute(j,config,refs,index):
+                if index==2:
+                    store.cancelled.add(j['id'])
+                    stopped.set()
+                else:
+                    self.assertTrue(stopped.wait(5))
                 return {'index':index,'seed':123,'runners':[{'id':'0','place':1,'time':50+index}]},None
             try:
-                with patch.object(store,'execute',side_effect=execute):store.run(job,None,None)
+                with patch.object(store,'execute_batch',side_effect=execute):store.run(job,None,None)
                 saved=store.job('curve')
                 self.assertEqual([r['index'] for r in saved['runs']],[0,2])
                 self.assertEqual(saved['phase'],'cancelled')

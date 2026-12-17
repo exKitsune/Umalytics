@@ -4,7 +4,7 @@ import type { RaceAnalysis } from '../data/analytics';
 import { rememberAnalysis } from '../data/analytics';
 import {assembleReferenceData,type ReferenceData} from '../data/reference';
 import {readGeometry} from '../data/geometry';
-import {restoreDashboard} from './dashboard-codec';
+import {restoreDashboard,readSnapshot} from './dashboard-codec';
 import type { LibraryEntry } from '../library';
 import { api, ApiError } from '../api';
 import { attachPrepared, type PreparedRace } from './prepared';
@@ -251,8 +251,9 @@ export class AnalysisClient {
         finish();
         if(this.disposed||event.data.type!=='complete'){reject(new Error(event.data.error));return;}
         try{
-          const packed=event.data.saved??JSON.parse(new TextDecoder().decode(event.data.bytes));
-          const data=event.data.referenceData??packed.referenceData;
+          const packed=event.data.saved??readSnapshot(event.data.bytes);
+          const data=event.data.referenceBytes?JSON.parse(new TextDecoder().decode(event.data.referenceBytes)):
+            event.data.referenceData??packed.referenceData;
           let reference=cached;
           if(!reference){
             if(!data)throw new Error('Reference bundle unavailable.');

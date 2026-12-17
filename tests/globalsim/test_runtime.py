@@ -77,6 +77,22 @@ class RuntimeGateTests(unittest.TestCase):
             result = evaluate_capture(self.capture, self.config)
         return result, worker.call_count
 
+    def test_validated_reference_is_request_local_and_config_bound(self):
+        snapshot = self.config, self.references
+        with (patch.object(runtime.adapter.ReferenceData, 'load', return_value=self.references) as load,
+              patch.object(runtime.adapter, 'prepare_capture', return_value=(self.initial, {'status':'ready'})) as prepare,
+              patch.object(runtime, '_run_worker', return_value=(self.modeled, .01, '')) as worker):
+            report = runtime.evaluate_capture(self.capture, self.config, _verified_references=snapshot)
+            self.assertEqual(report['status'], 'verified')
+            self.assertIs(prepare.call_args.args[1], self.references)
+            other = replace(self.config, skill_catalog={'changed':True})
+            denied = runtime.evaluate_capture(self.capture, other, _verified_references=snapshot)
+            self.assertEqual(denied['error']['code'], 'REFERENCE_DATA_UNSUPPORTED')
+            worker.assert_called_once()
+            load.assert_not_called()
+            evaluate_capture(self.capture, self.config)
+            load.assert_called_once()
+
     def test_matching_recorded_fields_keep_modeled_distinct(self):
         result, calls = self.evaluate()
         self.assertEqual((result['status'], calls), ('verified', 1))

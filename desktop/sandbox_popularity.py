@@ -160,7 +160,7 @@ def rank_judges(raw_judges, gates, roster=None):
             for i, p in enumerate(roster)]
 
 
-def calculate(setup, course, skills, moods=None, gates=None, aptitude=None):
+def calculate(setup, course, skills, moods=None, gates=None, aptitude=None, bonuses=None):
     roster = setup['participants']
     if not roster:
         return []
@@ -170,6 +170,6 @@ def calculate(setup, course, skills, moods=None, gates=None, aptitude=None):
     wisdom = standardize([p['uma']['stats']['wisdom'] for p in roster])
     raw_judges = []
     for i, p in enumerate(roster):
-        stats = attributes(p,setup,course,skills,moods[i],gates[i],aptitude)
+        stats = attributes(p,setup,course,skills,moods[i],gates[i],aptitude,bonuses)
         raw_judges.append(judge(stats,guts[i],wisdom[i]))
     return rank_judges(raw_judges,gates,roster)

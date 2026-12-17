@@ -81,12 +81,12 @@ def _write_shared(path, metadata, model_bytes):
     # per-key authenticated header is committed only after the blob is durable.
     # Rewriting a corrupt existing blob also repairs future cache misses.
     if not blob.is_file() or blob.is_symlink():
-        atomic_bytes(blob, gzip.compress(model_bytes, compresslevel=3, mtime=0))
+        atomic_bytes(blob, gzip.compress(model_bytes, compresslevel=1, mtime=0))
     else:
         try:
             read_blob(path, metadata, len(model_bytes))
         except (OSError, ValueError, EOFError):
-            atomic_bytes(blob, gzip.compress(model_bytes, compresslevel=3, mtime=0))
+            atomic_bytes(blob, gzip.compress(model_bytes, compresslevel=1, mtime=0))
     header = {k: v for k, v in metadata.items() if k != 'modeled'}
     header['storage'] = SHARED
     atomic_bytes(path, json.dumps(header, sort_keys=True, separators=(',', ':')).encode())

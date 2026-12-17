@@ -97,7 +97,9 @@ with tempfile.TemporaryDirectory(prefix='service-analysis-') as temporary:
         assert json.loads(gzip.decompress(reference)) == json.loads((root / bundle['data']).read_text())
         with service.cache.connect() as db:
             packed = db.execute('SELECT payload FROM prepared WHERE key=?', (saved['key'],)).fetchone()[0]
-        assert 'referenceData' not in json.loads(gzip.decompress(packed)), 'Shared references must not be copied into every race.'
+        snapshot = json.loads(gzip.decompress(packed))
+        assert snapshot['dashboardFormat'] == 2 and snapshot['tables']
+        assert 'referenceData' not in snapshot, 'Shared references must not be copied into every race.'
         value = json.loads(gzip.decompress(service.payload('newest~0', saved['key'])))['value']
         assert len(value['race']['runners']) == 2 and value['runners']
         assert value['authorization']['plan']['engine']['engineId'] == bundle['engine_id']
@@ -113,6 +115,33 @@ with tempfile.TemporaryDirectory(prefix='service-analysis-') as temporary:
         assert len(starts) == before
         # Existing payloads cannot be replayed against changed race evidence.
         cache.update({'action':'policy','policy':{'mode':'unlimited','value':1000,'background':False}})
+        # Prewarming must not start a race, even with background analysis disabled.
+        service.window_active()
+        until(lambda: service.last_node_use > 0, 'The window did not warm the display worker.')
+        child = service.node_pool.session.process
+        def check_memory(limit):
+            with service.lock:
+                service.IDLE_RECYCLE_BYTES = limit
+                service.last_node_use = time.monotonic() - 65
+                service.check_idle_memory = True
+                start = time.monotonic()
+            service.wake.set()
+            until(lambda: service.last_node_use >= start, 'Idle memory check did not run.')
+        check_memory(10**12)
+        assert service.node_pool.session.process.pid == child.pid
+        check_memory(0)
+        def replaced():
+            session = service.node_pool.session
+            return child.poll() is not None and session and session.process.pid != child.pid
+        until(replaced, 'An oversized idle worker was not replaced.')
+        with service.lock:
+            # The replacement can still be finishing its prewarm request.
+            # Use a short grace period measured from the actual final reply.
+            service.window_seen = 0
+            service.INACTIVE_SECONDS = .1
+        service.wake.set()
+        until(lambda: service.node_identity is None, 'Closing the window retained the worker.')
+        assert not service.jobs and len(starts) == before
         add('newest', 5)
         assert service.request('newest~0',dict(body,cachedOnly=True)) == {'phase':'missing'}
         assert not service.jobs and len(starts) == before, 'Hover started an analysis job.'
@@ -125,7 +154,7 @@ with tempfile.TemporaryDirectory(prefix='service-analysis-') as temporary:
             db.execute('UPDATE prepared SET payload=? WHERE key=?', (b'forged', saved['key']))
         service.volatile.clear()
         assert service.read(saved['key']) is None, 'Unauthenticated cache was accepted.'
-        print('Service analysis: headless newest-first backlog, new capture, immutable inference, restart reuse and invalidation passed.')
+        print('Service analysis: headless newest-first backlog, new capture, immutable inference, restart reuse, prewarming, memory limits and invalidation passed.')
     finally:
         service.close()
         store.simulation.close()

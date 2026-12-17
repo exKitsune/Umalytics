@@ -441,7 +441,7 @@ def _resolve_context(raw: dict, refs: ReferenceData, supplied: dict, audit: dict
 
 
 def prepare_capture(capture: dict, references: ReferenceData,
-                    context: dict | None = None) -> tuple[dict | None, dict]:
+                    context: dict | None = None, *, share_catalog=False) -> tuple[dict | None, dict]:
     """Return (spec, audit). Only audit.status == 'ready' permits an engine run.
 
     Caller-supplied context is a declared independent source, not evidence that
@@ -592,7 +592,7 @@ def prepare_capture(capture: dict, references: ReferenceData,
             "grade": GRADE[resolved["grade"]], "time": TIME[resolved["time"]],
             "singleMode": career, "wisdomChecks": True, "playerHorseIndex": 0,
             "experimentalRetailStartup": False, "experimentalLaterStaminaMechanics": False,
-            "horses": horses, "skillData": deepcopy(references.skill_data)})
+            "horses": horses, "skillData": references.skill_data if share_catalog else deepcopy(references.skill_data)})
         audit.update({"status": "ready", "strictInitialInputComplete": True,
             "recordedSeed": seed, "courseId": course_id, "raceInstanceId": resolved.get("raceInstanceId"),
             "category": category, "runnerCount": len(horses),

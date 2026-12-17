@@ -1,12 +1,12 @@
-import {projectSimulation} from './project';
-import {decisionTrace} from './trace';
+import {projectSimulation,projectWithTrace,ProjectionWorkspace} from './project';
 import {enrichSimulation} from './enrich';
 import {packDerived,restoreDerived} from './derived-cache';
 self.onmessage=async event=>{
   try{
     const {race,report,reference,cached,cacheKey}=event.data;
-    const value=projectSimulation(race,report,reference),trace=decisionTrace(report);
-    if(!value||!trace)throw new Error('Matched simulation trace unavailable.');
+    const projected=projectWithTrace(race,report,reference,cached?undefined:new ProjectionWorkspace());
+    if(!projected)throw new Error('Matched simulation trace unavailable.');
+    const {value,trace}=projected;
     const cacheHit=cached&&restoreDerived(value,cacheKey,cached);
     if(!cacheHit){
       try{await enrichSimulation(value,trace,reference);}

@@ -18,6 +18,8 @@ export interface SkillMetric {
 }
 /** Preserve each applied event, but do not repeat its amount as a reference estimate. */
 export function mergeSkillMetrics(actual:SkillMetric[],derived:SkillMetric[]):SkillMetric[]{
+  if(!derived.length)return actual.slice();
+  if(!actual.length)return derived.slice();
   const key=(label:string)=>{const base=label.split(' · ')[0];return ({'Vision modifier':'Vision distance','Lane speed modifier':'Lane speed'} as Record<string,string>)[base]??base;};
   const labels=new Set(actual.map(m=>key(m.label)));
   return [...actual,...derived.filter(m=>!labels.has(key(m.label)))];
@@ -64,8 +66,11 @@ export function metricsForSkill(race:Race,reference:ReferenceData|null,analysis:
   for(const [n,a] of applied.entries()){
     const suffix=applied.length>1?` · ${n+1}`:'',applicationPrefix=a.inferred?'Guaranteed passive reference. ':'Activated effect reference. ';
     if(!a.effects.length&&definition?.branches.some(b=>b.effects.some(relevant))){add('Component result'+suffix,null,'','The activation is recorded but its effect branch is unresolved.','unknown','Effect branch is unavailable.');continue;}
-    const ec=context(detail.skillRows,reference,a.start);let gateDone=false;
-    for(const e of a.effects.filter(relevant)){
+    let ec:EffectValueContext|undefined,gateDone=false;
+    for(const e of a.effects){
+      if(!relevant(e))continue;
+      // Only green-count scaling reads this activation's skill history.
+      if(e.valueUsage===14&&e.evaluatedValue===undefined)ec??=context(detail.skillRows,reference,a.start);
       const foreign=(e.targetType??1)!==1,value=effectValue(runner,a.id,e,ec),label=(s:string)=>s+suffix;
       const why=missing(e);
       const assumption=e.valueUsage>=3&&e.valueUsage<=7&&value===null?'Racing-team total is not in the replay. ':

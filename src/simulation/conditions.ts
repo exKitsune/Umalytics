@@ -84,15 +84,38 @@ export function simulationConditions(events:DecisionEvent[],motion:number[][]=[]
   return {state,inferredState:state,branches,mechanicsState:'understood',eligibilityState:eligible?'eligible':branches.every(b=>b.eligibilityState==='ineligible')?'ineligible':'unresolved',definitiveOpportunity:eligible,randomTrigger:branches.some(b=>b.randomTrigger)};
 }
 
-export function simulationRestriction(events:DecisionEvent[],evaluation:SkillConditionEvaluation|null):{label:string;detail:string;failed:boolean}{
+// A summary needs the branch state for the movement score. Condition
+// callbacks settle it directly. Static exclusions without a callback
+// still use the full predicate history to disambiguate cumulative filters.
+export function summaryRestriction(events:DecisionEvent[],motion:number[][],fieldSize:number){
+  let state:SkillConditionEvaluation['state']|undefined;
+  for(const def of events){
+    if(def.kind!=='skill-definition')continue;
+    let checked=false,hasStatic=false;
+    for(const e of events){
+      if(e.detail!==def.detail)continue;
+      if(e.kind==='condition'){
+        if(passed(e))return simulationRestriction(events,null,'met');
+        checked=true;
+      }
+      if(e.kind==='static-condition'&&e.stage==='build-condition'&&e.data.dynamic===false)hasStatic=true;
+    }
+    if(!checked&&hasStatic)return simulationRestriction(events,simulationConditions(events,motion,fieldSize));
+    if(!checked)state='unknown';
+    else state??='unmet';
+  }
+  return simulationRestriction(events,null,state);
+}
+
+export function simulationRestriction(events:DecisionEvent[],evaluation:SkillConditionEvaluation|null,state=evaluation?.state):{label:string;detail:string;failed:boolean}{
   if(events.some(e=>e.kind==='skill-wit'&&e.data.checked===true&&e.data.passed===false))return {label:'Wit check failed',detail:'The activation roll failed before condition checks.',failed:true};
-  if(evaluation?.state==='unmet')return {label:'Conditions unmet',detail:[...new Set(evaluation.branches.map(b=>b.detail))].join(' '),failed:true};
+  if(state==='unmet')return {label:'Conditions unmet',detail:evaluation?[...new Set(evaluation.branches.map(b=>b.detail))].join(' '):'',failed:true};
   const opportunities=events.filter(e=>e.kind==='condition'&&passed(e));
   const failed=events.filter(e=>e.data.passed===false&&(!opportunities.length||opportunities.some(o=>o.detail===e.detail&&e.tick<=o.tick&&e.lastTick>=o.tick)));
   const requirements:[string,string,string][]=[['condition','Conditions unmet','Condition checks did not pass together.'],['precondition-ready','Prerequisite unmet','The required earlier event never became ready.'],['target-available','No eligible target','The skill had no eligible target at its activation opportunity.'],['cooldown-ready','On cooldown','The skill was on cooldown at its activation opportunity.'],['sampled-window','Trigger window missed','The sampled activation window was never reached with the other requirements ready.'],['trigger-window','Trigger window missed','The activation window was never reached with the other requirements ready.']];
   // When conditions did pass, prefer the gate that actually prevented activation.
   for(const [kind,label,detail] of requirements){
-    if(kind==='condition'&&evaluation?.state==='met')continue;
+    if(kind==='condition'&&state==='met')continue;
     if(failed.some(e=>e.kind===kind))return {label,detail:kind==='condition'?evaluation?.branches.filter(b=>b.state!=='met').map(b=>b.detail).join(' ')||detail:detail,failed:true};
   }
   return {label:'Check unavailable',detail:'This trace contains no conclusive failed activation check.',failed:false};

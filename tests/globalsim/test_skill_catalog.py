@@ -1,5 +1,6 @@
 """Catalog compiler, immutable revisions and installed-engine integration."""
 from copy import deepcopy
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -520,6 +521,7 @@ class InstalledCatalogTests(unittest.TestCase):
         inference=next(r for r in reversed(manifest['bundles']) if r['kind']=='inference')
         service=self.sim.service;service.simulation=self.sim
         service.analysis_service=SimpleNamespace(available=True,node=shutil.which('node'),root=ROOT,
+            node_sha256=lambda:hashlib.sha256(Path(shutil.which('node')).read_bytes()).hexdigest(),
             worker=ROOT/'simulation/analysis/worker.mjs',reference_path=lambda key:ROOT/inference['data'])
         store=SandboxService(service);self.addCleanup(store.close)
         value=setup();value['courseId']=10506
@@ -530,7 +532,8 @@ class InstalledCatalogTests(unittest.TestCase):
             from unittest.mock import patch
             def diagnostic_worker(config,payload):
                 request=json.loads(payload);request['traceDiagnostics']=True
-                return _run_worker(config,_canonical(request)+b'\n')
+                # Diagnostics explicitly request the expanded legacy schema.
+                return _run_worker(replace(config,retain_binary_metadata=False),_canonical(request)+b'\n')
             with patch('sandbox_service._run_worker',side_effect=diagnostic_worker):
                 diagnostic_summary,diagnostic_packed=store.execute(job,config,refs,0,False)
             def clean(value):
@@ -544,6 +547,13 @@ class InstalledCatalogTests(unittest.TestCase):
         self.assertEqual(display['metadata']['skills']['1234567']['name'],'Future supported skill')
         self.assertIn('1234567',display['skillIds'])
         self.assertTrue(any(s['id']==1234567 for r in summary['runners'] for s in r['skills']))
+
+    def test_verified_catalog_can_be_shared_without_mutation(self):
+        _,bundle,config,_ = self.current()
+        catalog = self.sim.skill_catalog.read(bundle['skillCatalog'])
+        self.assertIs(self.sim.skill_catalog.read(bundle['skillCatalog']),catalog)
+        with self.assertRaises(TypeError):
+            catalog['definitions']['110671']['alternatives'][0]['effects'][0]['modifier'] = 9999
 
     def test_tampered_snapshot_is_rejected(self):
         _,bundle,config,_=self.current();path=self.sim.skill_catalog.path(bundle['skillCatalog'])

@@ -8,6 +8,7 @@ import threading
 
 from globalsim_bridge.adapter import ReferenceData, canonical
 from globalsim_bridge.profiles import PROFILE_COMMITS
+from globalsim_bridge.reference_snapshot import freeze
 from globalsim_bridge.bundled_skills import ROWS, SOURCE
 from globalsim_bridge.skill_catalog import Compiler, CONTRACT, audited_build, GRANDMASTERS_SOURCES
 from storage import atomic_json, linked
@@ -24,6 +25,7 @@ class EngineSkillCatalog:
         self.memo = None
         self._report = (None, {})
         self.display_cache = {}
+        self.last_read = None
         self.display_lock = threading.Lock()
 
     @property
@@ -48,9 +50,17 @@ class EngineSkillCatalog:
         path = self.path(key)
         if path.stat().st_size > 16*1024*1024:
             raise ValueError('Skill catalog too large')
-        value = json.loads(path.read_bytes())
+        raw = path.read_bytes()
+        # Only reuse an authenticated snapshot on an exact byte match.
+        # Consumers treat the pinned definitions as immutable.
+        cached = self.last_read
+        if cached and cached[0] == key and cached[1] == raw:
+            return cached[2]
+        value = json.loads(raw)
         if sha(value) != key:
             raise ValueError('Skill catalog identity changed')
+        value = freeze(value)
+        self.last_read = key, raw, value
         return value
 
     def extend(self, manifest):

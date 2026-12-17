@@ -390,6 +390,8 @@ class Advisor:
         self.field = None
         self.templates = None
         self.prepared_field = None
+        self.simulator_fields = {}
+        self.simulator_field_lock = threading.Lock()
         self.signal_cache = (None,None)
         self.recent = {}
         self.last = self.cache/"last-comparison.json"
@@ -445,22 +447,23 @@ class Advisor:
         if len(self.recent)>8:
             self.recent.pop(next(iter(self.recent)))
 
-    def read_field(self,path,event,course,refs):
+    def read_field(self,path,event,course,refs,*,encode=True):
         # Retain only the last validated event while an offline mode is open.
         # Recheck the bytes even if someone preserved the file's timestamps.
         if not path.is_file() or path.stat().st_size>=MAX_FIELD_BYTES:
             return None
         raw = path.read_bytes()
         key = (event,course['courseId'],refs.fingerprint,sha256(raw).digest())
-        if self.prepared_field and self.prepared_field.key==key:
-            return self.prepared_field
+        prepared = self.prepared_field
+        if prepared and prepared.key==key:
+            return prepared
         loaded = json.loads(raw)
         meta = loaded['meta']
         if (meta.get('event','cm23')!=event or fingerprint(loaded['teams'])!=meta['digest']
                 or len(loaded['teams'])!=meta['count']):
             return None
         advisor_field.validate_records(loaded)
-        templates = Templates(refs,compact_only=True).load(loaded['teams'],course)
+        templates = Templates(refs,compact_only=True).load(loaded['teams'],course,encode=encode)
         return PreparedField.prepare(key,loaded,templates)
 
     def load(self,refresh,document=None,request=None):
@@ -668,6 +671,10 @@ class Advisor:
         return time_trial.custom.Purchases(self.track,shop,self.career,self.metadata,params).describe()
 
     def dispatch(self,path,body):
+        if path=='simulator-preload':
+            # Loading local data never owns the Advisor selection mutex.
+            from sandbox_opponents import preload
+            return preload(self,body.get('events'))
         if path=='resume':
             if self.status.get('phase')=='running' or (body.get('sourceMode')=='custom' and
                     self.status.get('phase')=='complete' and self.status['params'].get('sandbox')):
@@ -708,6 +715,9 @@ class Advisor:
         try:
             if self.thread and self.thread.is_alive() and path not in ('load','preview'):
                 raise ValueError('Finish or cancel the active comparison.')
+            if path=='simulator-teams':
+                from sandbox_opponents import browse
+                return browse(self,body)
             if path=='roster':
                 if not self.shop or self.shop['key']!=body.get('shop') or self.course!=body.get('course'):
                     raise ValueError('Reload the current runner before choosing a teammate.')
@@ -720,7 +730,7 @@ class Advisor:
                 return dict(roster=roster,rosterAt=snapshot.get('capturedAt'))
             if path=='load':
                 return self.load(False,request=body)
-            if path=='refresh':
+            if path in ('refresh','simulator-refresh'):
                 transfer_id = body.get('id')
                 if transfer_id is not None and (not isinstance(transfer_id,str) or len(transfer_id)>64):
                     raise ValueError('Invalid download identifier.')
@@ -728,6 +738,9 @@ class Advisor:
                     self.stop_download.clear()
                     self.download = dict(id=transfer_id)
                 try:
+                    if path=='simulator-refresh':
+                        from sandbox_opponents import browse
+                        return browse(self,body,refresh=True)
                     return self.load(True,request=body)
                 finally:
                     with self.download_lock:

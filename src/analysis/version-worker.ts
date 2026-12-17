@@ -8,6 +8,9 @@ import { compressAnalysis, decompressAnalysis } from './codec';
 import type { PreparedRace } from './prepared';
 
 let running=false;
+// A headless worker reuses immutable, service-verified snapshots by object
+// identity. A different artifact, overlay or browser fetch gets a new entry.
+const references=new WeakMap<object,ReturnType<typeof assembleReferenceData>>();
 self.onmessage=async(event:MessageEvent)=>{
   const message=event.data;
   if(message.type!=='run'||running)return;
@@ -24,7 +27,11 @@ self.onmessage=async(event:MessageEvent)=>{
     const auth=await authorize(); // Before references, prepared cache, or mechanics.
     const response=await fetch(auth.dataUrl);if(!response.ok)throw new Error('Pinned inference data unavailable.');
     const data=await response.json();
-    const reference=assembleReferenceData(data.metadata,data.courses,data.source,data.skillIds,readGeometry(data.geometry));
+    let reference=references.get(data);
+    if(!reference){
+      reference=assembleReferenceData(data.metadata,data.courses,data.source,data.skillIds,readGeometry(data.geometry));
+      references.set(data,reference);
+    }
     let value:PreparedRace;
     if(message.cached){
       try{value=await decompressAnalysis(message.cached);if(!value.authorization||value.authorization.cacheKey!==auth.cacheKey||JSON.stringify(value.authorization.plan)!==JSON.stringify(auth.plan))throw new Error('Unversioned cache');}

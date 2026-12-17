@@ -55,14 +55,6 @@ export function conditionStaticValues(race: Race, runner: Runner, course: Course
 }
 function localEvent(race: Race, event: RaceEvent, runner: Runner): boolean { return event.runnerId === runner.id || event.runnerId === null && race.runners.find(r=>r.index===event.params[0])?.id === runner.id; }
 function sample(frame: Frame, id: string): RunnerSample | undefined { return frame.runners.find(s => s.runnerId === id); }
-function ranks(race: Race, frame: Frame): Map<string, number> {
-  const result = new Map<string, number>();
-  for (const runner of race.runners) {
-    const range = fieldRankRange(race, frame, runner.id);
-    if (range && range[0] === range[1]) result.set(runner.id, range[0]);
-  }
-  return result;
-}
 function interpolatedFrames(race: Race): { frame: Frame; interpolated: boolean }[] {
   const frames = race.frames.map(frame => ({ frame, interpolated: false })), times = new Set(race.frames.map(f => f.time));
   for (const time of new Set(race.events.filter(e => (e.type === 3 || e.type === 'skill') && e.params[2] !== -1).flatMap(e => [e.time,e.time+1/15]))) {
@@ -78,6 +70,24 @@ function interpolatedFrames(race: Race): { frame: Frame; interpolated: boolean }
   }
   return frames.sort((a, b) => a.frame.time - b.frame.time);
 }
+// Rank brackets and order are properties of a frame. Reuse them for all
+// condition timelines while keeping tied and missing positions unresolved.
+const framesByRace=new WeakMap<Race,ReturnType<typeof fieldFrames>>();
+function fieldFrames(race:Race){
+  return interpolatedFrames(race).map(({frame,interpolated})=>{
+    const complete=completeFieldDistances(race,frame);
+    const ordered=complete?frame.runners.slice().sort((a,b)=>b.distance!-a.distance!):[];
+    // Runners evaluate many of the same field observations. Index by ID,
+    // preserving the first sample when a malformed frame contains duplicates.
+    const byId=new Map<string,RunnerSample>();
+    for(const row of frame.runners)if(!byId.has(row.runnerId))byId.set(row.runnerId,row);
+    const candidates=race.runners.map(other=>{
+      const distance=byId.get(other.id)?.distance;
+      return {value:race.distance==null||distance==null?null:Math.trunc(race.distance)-Math.floor(distance),member:other.isNpc==null?null:!other.isNpc};
+    });
+    return {frame,interpolated,complete,ordered,byId,candidates,allLanes:complete&&ordered.every(s=>s.lane!=null)};
+  });
+}
 function knownVision(race: Race, runner: Runner, time: number, staticValues: Record<string, PredicateValue>, reference: ReferenceData | null): number | null {
   if (!reference || !runner.skills) return null;
   let vision = 20;
@@ -85,6 +95,7 @@ function knownVision(race: Race, runner: Runner, time: number, staticValues: Rec
   for (const equipped of runner.skills) {
     const id = referenceEquippedSkillId(runner, equipped.id), definition = id === null ? null : reference.metadata.skills[id];
     if (!definition) return null;
+    if(!definition.branches.some(b=>b.effects.some(e=>e.type===8&&(e.targetType??1)===1)))continue;
     const events = race.events.filter(e => (e.type === 3 || e.type === 'skill') && e.skillId !== null && referenceEquippedSkillId(runner, e.skillId) === id && localEvent(race, e, runner) && (e.params[2] !== -1 || e.time === 0) && e.time <= time);
     // A proc with an unrecognized branch can still change vision. Treat its
     // possible active window as unknown, rather than silently using base vision.
@@ -147,6 +158,8 @@ function knownVision(race: Race, runner: Runner, time: number, staticValues: Rec
   return vision > 0 ? vision : null;
 }
 export function comparePredicate(a: number, op: string, b: number): boolean { return ({ '==': a === b, '!=': a !== b, '>=': a >= b, '<=': a <= b, '>': a > b, '<': a < b } as Record<string, boolean>)[op]; }
+const visionCache=new WeakMap<Race,{course:CourseReference|null;reference:ReferenceData|null;
+  values:Map<Runner,{statics:Record<string,PredicateValue>;times:Map<number,number|null>}>}>();
 const cache = new WeakMap<Race, Map<string, { reference: ReferenceData | null; timeline: ConditionObservation[] }>>();
 export function conditionTimeline(race: Race, runner: Runner, course: CourseReference | null, options: ConditionContextOptions = {}): ConditionObservation[] {
   const reference = options.reference ?? null, key = `${runner.id}:${course?.id ?? ''}`;
@@ -162,11 +175,37 @@ export function conditionTimeline(race: Race, runner: Runner, course: CourseRefe
   const continuations = new Map<string, boolean>();
   const first = sample(race.frames[0], runner.id), initialHp = race.frames[0].time === 0 && first?.distance != null && first.distance <= .5 && first.hp != null && first.hp > 0 ? first.hp : null;
   const timeline: ConditionObservation[] = [];
-  for (const { frame, interpolated } of interpolatedFrames(race)) {
+  let frames=framesByRace.get(race);
+  if(!frames){frames=fieldFrames(race);framesByRace.set(race,frames);}
+  // One visibility calculation per runner and tick suffices for the
+  // runner and all opponents targeting them in this same field.
+  let field=visionCache.get(race);
+  if(!field||field.course!==course||field.reference!==reference){
+    field={reference,course,values:new Map()};
+    visionCache.set(race,field);
+  }
+  function visionAt(other:Runner,time:number){
+    let entry=field!.values.get(other);
+    if(!entry){
+      entry={statics:other===runner?statics:conditionStaticValues(race,other,course),times:new Map()};
+      field!.values.set(other,entry);
+    }
+    let value=entry.times.get(time);
+    if(value===undefined){
+      value=knownVision(race,other,time,entry.statics,reference);
+      entry.times.set(time,value);
+    }
+    return value;
+  }
+  const rates=['order_rate_in20_continue', 'order_rate_in40_continue', 'order_rate_in50_continue', 'order_rate_in80_continue', 'order_rate_out20_continue', 'order_rate_out40_continue', 'order_rate_out50_continue', 'order_rate_out70_continue'].map(key=>{
+    const m=key.match(/order_rate_(in|out)(\d+)_continue/)!;
+    return {key,operator:m[1]==='in'?'<=' as const:'>=' as const,threshold:Math.round(race.runners.length*Number(m[2])/100)};
+  });
+  for (const {frame,interpolated,complete,ordered,allLanes,byId,candidates} of frames) {
     if (frame.time > stop) break;
-    const s = sample(frame, runner.id), d = s?.distance, rankMap = ranks(race, frame), rank = rankMap.get(runner.id) ?? null, rankRange = fieldRankRange(race, frame, runner.id);
-    const complete = completeFieldDistances(race, frame), allLanes = complete && frame.runners.every(s => s.lane != null), others = frame.runners.filter(s => s.runnerId !== runner.id);
-    const ordered = complete ? frame.runners.slice().sort((a, b) => b.distance! - a.distance!) : [];
+    const s=byId.get(runner.id),d=s?.distance,rankRange=fieldRankRange(race,frame,runner.id);
+    const rank=rankRange&&rankRange[0]===rankRange[1]?rankRange[0]:null;
+    const others=frame.runners.filter(s=>s.runnerId!==runner.id);
     const position = rank == null ? -1 : ordered.findIndex(s => s.runnerId === runner.id), ahead = position > 0 ? ordered[position - 1] : null, behind = position >= 0 ? ordered[position + 1] : null;
     const final = course?.corners.at(-1), lastStraight = course?.straights.at(-1), cornerIndex = d == null ? -1 : course?.corners.findIndex(c => d >= c.start && d < c.start + c.length) ?? -1;
     const slope = d == null ? null : course?.slopes.find(g => d >= g.start && d < g.start + g.length)?.slopePercent ?? (course ? 0 : null);
@@ -184,12 +223,12 @@ export function conditionTimeline(race: Race, runner: Runner, course: CourseRefe
     infrontTimer = closeFront === true ? priorInfront && deltaRank === 0 ? infrontTimer + dt : 0 : 0;
     behindTimer = closeBehind === true ? priorBehind && deltaRank === 0 ? behindTimer + dt : 0 : 0;
     behindWideTimer=closeBehindWide===true?priorBehindWide&&deltaRank===0?behindWideTimer+dt:0:0;
-    const vision = knownVision(race, runner, frame.time, statics, reference);
+    const vision = visionAt(runner,frame.time);
     const visible = !complete || !allLanes || d == null || s?.lane == null || vision == null ? null : others.filter(o => {
       const gap = o.distance! - d; return gap > 0 && gap <= vision && Math.abs(o.lane! - s.lane!) <= (gap / vision * 11.5 * horseLane + 2 * horseLane) / 2;
     });
     const candidate = frontBlocked===true?true:visible == null || s?.speed == null || visible.some(o => o.speed == null) ? null : visible.some(o => {const gap=o.distance!-d!,closing=s.speed!-o.speed!;return gap>0&&gap<=20&&closing>0;});
-    const targeted=!complete||!allLanes||d==null||s?.lane==null||s.speed==null?null:(()=>{let uncertain=false;for(const other of race.runners){if(other.id===runner.id)continue;const o=sample(frame,other.id);if(o?.distance==null||o.lane==null||o.speed==null){uncertain=true;continue;}const gap=d-o.distance,closing=o.speed-s.speed!;if(gap<=0||gap>20||closing<=0||gap/closing>15)continue;const ov=knownVision(race,other,frame.time,conditionStaticValues(race,other,course),reference);if(ov===null){uncertain=true;continue;}if(gap<=ov&&Math.abs(s.lane!-o.lane)<=(gap/ov*11.5*horseLane+2*horseLane)/2)return true;}return uncertain?null:false;})();
+    const targeted=!complete||!allLanes||d==null||s?.lane==null||s.speed==null?null:(()=>{let uncertain=false;for(const other of race.runners){if(other.id===runner.id)continue;const o=byId.get(other.id);if(o?.distance==null||o.lane==null||o.speed==null){uncertain=true;continue;}const gap=d-o.distance,closing=o.speed-s.speed!;if(gap<=0||gap>20||closing<=0||gap/closing>15)continue;const ov=visionAt(other,frame.time);if(ov===null){uncertain=true;continue;}if(gap<=ov&&Math.abs(s.lane!-o.lane)<=(gap/ov*11.5*horseLane+2*horseLane)/2)return true;}return uncertain?null:false;})();
     overtakeTimer = targeted === true ? priorTargeted ? overtakeTimer + dt : 0 : 0;
     overtakeNoUpTimer = candidate === true ? priorOvertake ? overtakeNoUpTimer + dt : 0 : 0;
     const sampled: ObservationConfidence = interpolated ? 'proxy' : 'sampled';
@@ -217,7 +256,7 @@ export function conditionTimeline(race: Race, runner: Runner, course: CourseRefe
       is_last_straight_onetime: value(inLastStraight===null?null:priorLastStraight===null?frame.time===0&&d===0&&lastStraight?.start===0?1:null:Number(inLastStraight&&!priorLastStraight), 'proxy','Sampled entry transition; exact simulation-tick notification is unrecorded.'),
       is_lastspurt: value(d == null || runner.lastSpurtDistance == null ? null : Number(runner.lastSpurtDistance >= 0 && d >= runner.lastSpurtDistance), sampled),
       lastspurt:spurtCondition(frame),
-      remain_distance_viewer_id:{value:null,confidence:sampled,candidates:race.runners.map(other=>({value:race.distance==null||sample(frame,other.id)?.distance==null?null:Math.trunc(race.distance)-Math.floor(sample(frame,other.id)!.distance!),member:other.isNpc==null?null:!other.isNpc})),reason:'Any non-NPC player runner; unresolved NPC membership remains unknown.'},
+      remain_distance_viewer_id:{value:null,confidence:sampled,candidates,reason:'Any non-NPC player runner; unresolved NPC membership remains unknown.'},
       is_temptation: value(rushed == null ? null : Number(rushed), sampled), blocked_front: value(frontBlocked == null ? null : Number(frontBlocked), sampled),
       temptation_count: value(rushedCount, 'lower-bound'), change_order_onetime: value(deltaRank, 'proxy'), change_order_up_end_after: value(upEnd, 'lower-bound'), change_order_up_finalcorner_after: value(upFinal, 'lower-bound'),
       hp_per: value(s?.hp == null || initialHp === null ? null : s.hp * 100 / initialHp, 'proxy'),
@@ -232,13 +271,13 @@ export function conditionTimeline(race: Race, runner: Runner, course: CourseRefe
       visiblehorse: value(visible?.length, 'proxy'), is_overtake: value(candidate === null ? null : Number(candidate), 'proxy'), overtake_target_time: value(targeted === null ? null : overtakeTimer, 'proxy'), overtake_target_no_order_up_time: value(candidate === null ? null : overtakeNoUpTimer, 'proxy'),
       compete_fight_count: value(race.events.some(e => e.type === 5 && e.time <= frame.time && localEvent(race, e, runner))?1:0, 'lower-bound','A recorded duel establishes at least one showdown; resume/episode counts beyond that are not recovered.'),
     };
-    for (const key of ['order_rate_in20_continue', 'order_rate_in40_continue', 'order_rate_in50_continue', 'order_rate_in80_continue', 'order_rate_out20_continue', 'order_rate_out40_continue', 'order_rate_out50_continue', 'order_rate_out70_continue']) {
-      const m = key.match(/order_rate_(in|out)(\d+)_continue/)!, threshold = Math.round(race.runners.length * Number(m[2]) / 100), within = rankRange === null ? null : compareRankRange(rankRange, m[1] === 'in' ? '<=' : '>=', threshold);
+    for (const {key,operator,threshold} of rates) {
+      const within = rankRange === null ? null : compareRankRange(rankRange,operator,threshold);
       if (frame.time >= 5 && within === false) continuations.set(key, false);
       const violated = continuations.get(key) === false;
       values[key] = value(violated ? 0 : within === null ? null : 1, violated ? 'known' : 'proxy', 'Continuity between recorded samples is not observed.');
     }
-    const opponentRushed=(style?:number,direction?:number):PredicateValue=>{let low=0,high=0;for(const other of race.runners){if(other.id===runner.id)continue;const o=sample(frame,other.id),sameTeam=runner.teamGroup!=null&&other.teamGroup!=null?runner.teamGroup===other.teamGroup:null;if(sameTeam===true)continue;const rushed=o?.temptationMode==null?null:o.temptationMode>=1&&o.temptationMode<=4,named=selectedStyle(other);if(rushed===false||style!==undefined&&named!==null&&named!==style||direction!==undefined&&d!=null&&o?.distance!=null&&(o.distance-d)*direction<=0)continue;high++;if(sameTeam===false&&rushed===true&&(style===undefined||named===style)&&(direction===undefined||d!=null&&o?.distance!=null&&(o.distance-d)*direction>0))low++;}return{value:low===high?low:null,range:[low,high],confidence:sampled,reason:'Current enemy rushed count; missing team/style/position/state widens the count interval.'};};
+    const opponentRushed=(style?:number,direction?:number):PredicateValue=>{let low=0,high=0;for(const other of race.runners){if(other.id===runner.id)continue;const o=byId.get(other.id),sameTeam=runner.teamGroup!=null&&other.teamGroup!=null?runner.teamGroup===other.teamGroup:null;if(sameTeam===true)continue;const rushed=o?.temptationMode==null?null:o.temptationMode>=1&&o.temptationMode<=4,named=selectedStyle(other);if(rushed===false||style!==undefined&&named!==null&&named!==style||direction!==undefined&&d!=null&&o?.distance!=null&&(o.distance-d)*direction<=0)continue;high++;if(sameTeam===false&&rushed===true&&(style===undefined||named===style)&&(direction===undefined||d!=null&&o?.distance!=null&&(o.distance-d)*direction>0))low++;}return{value:low===high?low:null,range:[low,high],confidence:sampled,reason:'Current enemy rushed count; missing team/style/position/state widens the count interval.'};};
     for (const [key, namedStyle] of Object.entries({ running_style_temptation_opponent_count_nige: 1, running_style_temptation_opponent_count_senko: 2, running_style_temptation_opponent_count_sashi: 3, running_style_temptation_opponent_count_oikomi: 4 })) values[key]=opponentRushed(namedStyle);
     for (const [key, direction] of [['temptation_opponent_count_infront', 1], ['temptation_opponent_count_behind', -1]] as const) values[key]=opponentRushed(undefined,direction);
     timeline.push({ time: frame.time, values, interpolated,runnerId:runner.id, priorEvents: events.filter(e => e.time < frame.time), sameTimeEvents: events.filter(e => e.time === frame.time) });

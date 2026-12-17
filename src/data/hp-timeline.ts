@@ -139,6 +139,12 @@ export function hpSampledBridges(race:Race,runnerId:string,reference:ReferenceDa
  * Unreported HP-derived mode candidates do not establish mode state here: early
  * pace-down and downhill remain on/off bounds, independent of this HP bracket. */
 export function runningHpRange(race:Race,runnerId:string,start:number,end:number,context:HpHitModelContext):{min:number;max:number}|null{
+  return runningHpBracket(race,runnerId,start,end,context)?.(end)??null;
+}
+
+/** Validate the largest retained bracket once. A successful check excludes
+ * speed discontinuities for every prefix used by the HP onset search. */
+export function runningHpBracket(race:Race,runnerId:string,start:number,end:number,context:HpHitModelContext){
   const {course,analysis}=context,runner=race.runners.find(r=>r.id===runnerId),detail=analysis.runners[runnerId],ground=Number(race.conditions?.ground);
   if(!course||race.distance!==course.distance||!runner||!detail||![1,2].includes(course.surface)||!Number.isInteger(ground)||ground<1||ground>4||end-start>2||end<=start)return null;
   // A direct-speed discontinuity inside the retained bracket cannot be undone
@@ -150,26 +156,32 @@ export function runningHpRange(race:Race,runnerId:string,start:number,end:number
   }
   const style=effectiveStrategyCode(runner,detail.skillRows),total=course.distance,base=20-(total-2000)/1000,guts=detail.statBreakdown.stats.guts.final;
   const groundFactor=ground===4?1.02:ground===3?(course.surface===1?1.02:1.01):1;
-  const active=(kind:string,time:number)=>detail.intervals.some(i=>i.kind.replace(/-model$/,'')===kind&&time>=i.start&&time<(i.end??i.estimatedEnd??i.observedUntil??race.duration));
-  let min=0,max=0;
-  for(let time=start;time<end-1e-8;){const next=Math.min(end,time+1/30),mid=(time+next)/2,dt=next-time;time=next;
-    const sample=atTime(race,runnerId,mid);if(!sample||sample.distance==null||sample.speed==null||sample.hp==null||sample.hp<=0)return null;
-    if(['compete-before-spurt','stamina-keep','secure-lead'].some(k=>active(k,mid)))return null;
-    const self=selfSpeedAt(race,analysis,runnerId,mid,sample.speed);if(self==null)return null;
-    const late=sample.distance>=total*2/3;if(late&&(guts==null||guts<=0))return null;
-    const rate=20*Math.max(0,self-base+12)**2/144*groundFactor*(late?1+200/Math.sqrt(600*guts!):1);
-    const rushedKnown=sample.temptationMode!=null,rushed=rushedKnown&&sample.temptationMode!>0;
-    const spot=active('spot-struggle',mid)&&sample.distance<total*9/24;
-    let statusMin=rushed?1.6:1,statusMax=rushedKnown?statusMin:1.6;
-    if(spot){const solo=style===5?3.5:style===1?1.4:3.5,combined=style===5?7.7:style===1?3.6:7.7;statusMax=Math.max(statusMax,rushed?combined:rushedKnown?solo:combined);}
-    // Dueling/target/acceleration affect drain through retained self speed; no
-    // separate HP multiplier is invented. Rushed + spot uses compound factors.
-    const paceDownPossible=sample.distance<total*10/24&&style!==1&&style!==5;
-    const downhillPossible=(course.slopes.find(s=>sample.distance!>=s.start&&sample.distance!<s.start+s.length)?.slopePercent??0)<0;
-    min+=rate*statusMin*(paceDownPossible ? .6 : 1)*(downhillPossible ? .4 : 1)*dt;
-    max+=rate*statusMax*dt;
-  }
-  return {min,max};
+  const relevant=detail.intervals.filter(i=>i.start<end&&(i.end??i.estimatedEnd??i.observedUntil??race.duration)>start);
+  const active=(kind:string,time:number)=>relevant.some(i=>time>=i.start&&time<(i.end??i.estimatedEnd??i.observedUntil??race.duration)
+    &&(i.kind===kind||i.kind===kind+'-model'));
+  const limit=end;
+  return (end:number):{min:number;max:number}|null=>{
+    if(end<=start||end>limit)return null;
+    let min=0,max=0;
+    for(let time=start;time<end-1e-8;){const next=Math.min(end,time+1/30),mid=(time+next)/2,dt=next-time;time=next;
+      const sample=atTime(race,runnerId,mid);if(!sample||sample.distance==null||sample.speed==null||sample.hp==null||sample.hp<=0)return null;
+      if(['compete-before-spurt','stamina-keep','secure-lead'].some(k=>active(k,mid)))return null;
+      const self=selfSpeedAt(race,analysis,runnerId,mid,sample.speed);if(self==null)return null;
+      const late=sample.distance>=total*2/3;if(late&&(guts==null||guts<=0))return null;
+      const rate=20*Math.max(0,self-base+12)**2/144*groundFactor*(late?1+200/Math.sqrt(600*guts!):1);
+      const rushedKnown=sample.temptationMode!=null,rushed=rushedKnown&&sample.temptationMode!>0;
+      const spot=active('spot-struggle',mid)&&sample.distance<total*9/24;
+      let statusMin=rushed?1.6:1,statusMax=rushedKnown?statusMin:1.6;
+      if(spot){const solo=style===5?3.5:style===1?1.4:3.5,combined=style===5?7.7:style===1?3.6:7.7;statusMax=Math.max(statusMax,rushed?combined:rushedKnown?solo:combined);}
+      // Dueling/target/acceleration affect drain through retained self speed; no
+      // separate HP multiplier is invented. Rushed + spot uses compound factors.
+      const paceDownPossible=sample.distance<total*10/24&&style!==1&&style!==5;
+      const downhillPossible=(course.slopes.find(s=>sample.distance!>=s.start&&sample.distance!<s.start+s.length)?.slopePercent??0)<0;
+      min+=rate*statusMin*(paceDownPossible ? .6 : 1)*(downhillPossible ? .4 : 1)*dt;
+      max+=rate*statusMax*dt;
+    }
+    return {min,max};
+  };
 }
 /** Per-hit evidence never constructs or modifies runner team groups. */
 export function hpHitEvidence(race:Race,runnerId:string,reference:ReferenceData|null,maximumHp?:number|null,context?:HpHitModelContext):HpHitEvidence[]{
@@ -222,9 +234,9 @@ function bridgeAt(bridges:readonly HpSampledBridge[],time:number){
   const b=bridges[lo-1];return b&&time>b.start&&time<b.end?b:undefined;
 }
 export function hpAt(race:Race,runnerId:string,time:number,reference:ReferenceData|null,maximumHp?:number|null):number|null {
-  const points=hpTimeline(race,runnerId,reference,maximumHp);if(!points.length)return null;
   let frameLow=0,frameHigh=race.frames.length;while(frameLow<frameHigh){const mid=(frameLow+frameHigh)>>>1;if(race.frames[mid].time<time)frameLow=mid+1;else frameHigh=mid;}
   const frame=race.frames[frameLow];if(frame?.time===time)return frame.runners.find(r=>r.runnerId===runnerId)?.hp??null;
+  const points=hpTimeline(race,runnerId,reference,maximumHp);if(!points.length)return null;
   const bridge=bridgeAt(hpSampledBridges(race,runnerId,reference,maximumHp),time);
   if(bridge){
     if(bridge.endHp===0&&bridge.startHp>0){const onset=hpDepletionOnset(race,runnerId);if(onset!=null&&time>=onset)return 0;}

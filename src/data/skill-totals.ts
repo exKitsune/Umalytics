@@ -27,12 +27,13 @@ export function skillTotals(race:Race,reference:ReferenceData|null,analysis:Race
   let result=saved.get(key);if(!result){result=buildTotals(race,reference,analysis,runnerId,courseId);saved.set(key,result);}return result;
 }
 type SkillTotalRow = {skillId:number;motion:MotionSkillImpact|null;score:number|null;coverage:number;active:number;assessed:number};
-function buildTotals(race:Race,reference:ReferenceData|null,analysis:RaceAnalysis,runnerId:string,courseId?:number|null){
+export function buildTotals(race:Race,reference:ReferenceData|null,analysis:RaceAnalysis,runnerId:string,courseId?:number|null,
+                            impacts?:Record<number,MotionSkillImpact|null>){
   const detail=analysis.runners[runnerId];
   const skills:SkillTotalRow[]=[];
   for(const row of detail?.skillRows??[]){
     if(!row.effectiveActive){skills.push({skillId:row.skillId,motion:null,score:race.sandbox&&row.activationStatus!=='conditions-unmet'?null:0,coverage:1,active:0,assessed:0});continue;}
-    const motion=motionSkillImpact(race,reference,analysis,runnerId,row.skillId,courseId);
+    const motion=impacts?impacts[row.skillId]:motionSkillImpact(race,reference,analysis,runnerId,row.skillId,courseId);
     if(motion){const use=movementUse(motion.effects);skills.push({skillId:row.skillId,motion,...use,score:motion.effectivenessScore===undefined?use.score:motion.effectivenessScore});}
   }
   const active=skills.filter(row=>row.motion);

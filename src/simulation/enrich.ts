@@ -1,4 +1,5 @@
-import {traceIndex} from './trace-index';
+import {traceIndex,releaseTraceIndex} from './trace-index';
+import {releaseMotionPaths} from '../data/motion-analysis';
 import type {PreparedRace} from '../analysis/prepared';
 import type {ReferenceData} from '../data/reference';
 import type {RaceAnalysis,StatusInterval} from '../data/analytics';
@@ -8,15 +9,15 @@ import {hillImpactsFor,hillTotals} from '../data/hill-impact';
 import {populateStatusImpacts,statusImpactTotals} from '../data/status-impact';
 import {populateSkillImpacts,contributionTotals} from '../data/skill-impact';
 import {modeImpactsFor} from '../data/status-mode-impact';
-import {motionSkillImpact,activationImpact} from '../data/motion-skill-impact';
+import {activationImpact,impactsForActivations} from '../data/motion-skill-impact';
 import {metricsForSkill,mergeSkillMetrics} from '../data/skill-metrics';
-import {skillTotals,movementUse} from '../data/skill-totals';
-import {atTime} from '../data/effect-sampling';
+import {buildTotals,movementUse} from '../data/skill-totals';
+import {atTime,indexSimulationFrames,releaseSimulationFrames} from '../data/effect-sampling';
 import {registerReplayMotion,activationMotionKey} from '../data/race-motion';
 import {measureMotionBenefit} from '../data/motion-benefit';
 import type {MotionLossSummary} from '../data/traffic-loss';
 import type {SlowdownAnalysis} from '../data/effect-types';
-import {createTraceMotionEngine} from './replay-motion';
+import {createTraceMotionEngine,type MotionWorkspace} from './replay-motion';
 import {motionAt,motionIndex as m,type DecisionTrace} from './trace';
 
 function slowdown(loss:MotionLossSummary):SlowdownAnalysis{
@@ -29,11 +30,15 @@ function slowdown(loss:MotionLossSummary):SlowdownAnalysis{
 
 /** Feed the established analysis cards from exact trace states plus explicitly
  * local mathematical comparisons. No whole-race rerun and no state inference. */
-export async function enrichSimulation(value:PreparedRace,trace:DecisionTrace,reference:ReferenceData,checkpoint:()=>Promise<void>=async()=>{},summaryOnly=false){
+export async function enrichSimulation(value:PreparedRace,trace:DecisionTrace,reference:ReferenceData,checkpoint:(()=>Promise<void>)|undefined=undefined,summaryOnly=false,workspace?:MotionWorkspace){
   const {race,analysis}=value,course=reference.courses[race.courseId??-1]??null;
+  if(workspace&&summaryOnly!==(workspace.layout==='summary'))throw new Error('Motion buffer layout does not match the requested analysis.');
+  indexSimulationFrames(race,workspace?.rows);
   const calculation:RaceAnalysis={runners:{},debuffs:[],warnings:[]};
   for(const runner of race.runners){
     const detail=analysis.runners[runner.id],rows=traceIndex(trace).motion.get(runner.index)??[];
+    // Initial effects and stamina-limit-break also use the stat components,
+    // including in a summary whose displayed stats come from the engine.
     const breakdown=statBreakdownFor(race,runner,course,reference,detail.skillRows);
     for(const key of ['speed','stamina','power','guts','wisdom'] as const){
       const final=detail.statBreakdown.stats[key].final,modeled=breakdown.stats[key].final;
@@ -63,36 +68,44 @@ export async function enrichSimulation(value:PreparedRace,trace:DecisionTrace,re
     });
     calculation.runners[runner.id]={...detail,intervals,skillImpacts:[],receivedDebuffImpacts:[]};
   }
-  const engine=createTraceMotionEngine(race,reference,calculation,trace);registerReplayMotion(calculation,engine);
+  const engine=createTraceMotionEngine(race,reference,calculation,trace,workspace);
+  const unregister=registerReplayMotion(calculation,engine);
   for(const runner of race.runners){
-    await checkpoint();const detail=calculation.runners[runner.id];
-    if(!summaryOnly){
-      populateStatusImpacts(race,runner.id,detail.intervals,course,reference,detail.skillRows,calculation);
-      detail.statusImpacts=statusImpactTotals(detail.intervals);
-    }
-    detail.hillImpacts=hillImpactsFor(race,runner,course,detail,calculation);detail.hillTotals=hillTotals(detail.hillImpacts);
+    if(checkpoint)await checkpoint();const detail=calculation.runners[runner.id];
+    detail.hillImpacts=hillImpactsFor(race,runner,course,detail,calculation,summaryOnly);detail.hillTotals=hillTotals(detail.hillImpacts);
   }
   // Summary batches still calculate motion, effectiveness and carryover. The
   // detailed per-activation explanations/HP cards are built only when opened.
-  if(!summaryOnly){await checkpoint();populateSkillImpacts(race,reference,course,calculation,true);}
+  if(!summaryOnly){if(checkpoint)await checkpoint();populateSkillImpacts(race,reference,course,calculation,true);}
   for(const runner of race.runners){
-    await checkpoint();const detail=calculation.runners[runner.id],ready=value.runners[runner.id],display=analysis.runners[runner.id];
+    if(checkpoint)await checkpoint();const detail=calculation.runners[runner.id],ready=value.runners[runner.id],display=analysis.runners[runner.id];
     const motion=engine.build({runnerId:runner.id}).runners[runner.id];
     const releases=ready.power?.releases.filter(r=>r.end>r.start)??[];
     if(releases.length){
-      const without=engine.build({runnerId:runner.id,excludePowerRelease:true}).runners[runner.id];
+      const without=engine.compare({runnerId:runner.id,excludePowerRelease:true});
       ready.powerBenefit=measureMotionBenefit(motion,without,releases,null);
     }
-    const modes=modeImpactsFor(race,reference,calculation,runner.id);
+    const modes=modeImpactsFor(race,reference,calculation,runner.id,undefined,summaryOnly);
+    if(!summaryOnly){
+      populateStatusImpacts(race,runner.id,detail.intervals,course,reference,detail.skillRows,calculation,new Set(modes.map(mode=>mode.kind)));
+      detail.statusImpacts=statusImpactTotals(detail.intervals);
+    }
     for(const mode of modes){const summary=detail.statusImpacts.find(i=>i.kind===mode.kind);
       if(summary){summary.modeledExtraDistance=mode.reachableExtraDistance;summary.modeledExtraTime=mode.reachableExtraTime;summary.modeledExtraHp=mode.reachableExtraHp;
         summary.detail='Local velocity comparison using exact active-state windows. Field positions, HP, other effects and decisions remain fixed; time is equivalent travel time.';}}
     const impacts:typeof ready.impacts={},metrics:typeof ready.metrics={};
     for(const row of detail.skillRows){
-      await checkpoint();impacts[row.skillId]=motionSkillImpact(race,reference,calculation,runner.id,row.skillId);
+      if(checkpoint)await checkpoint();
+      // Projected rows are grouped by skill. A single activation's card
+      // and aggregate use the very same result. Only repeats need a lookup.
+      const repeated=row.activations.length>1;
+      const total=impactsForActivations(race,reference,calculation,runner.id,row.activations,undefined,!summaryOnly&&repeated);
+      impacts[row.skillId]=total;
       if(!summaryOnly)for(const activation of row.activations){
-        const impact=activationImpact(race,reference,calculation,runner.id,activation),summary=detail.skillImpacts.find(i=>i.skillId===row.skillId&&i.start===activation.start);
-        if(impact&&summary){
+        const impact=repeated?activationImpact(race,reference,calculation,runner.id,activation):total;
+        if(!impact)continue;
+        const summary=detail.skillImpacts.find(i=>i.skillId===row.skillId&&i.start===activation.start);
+        if(summary){
           summary.modeledDistanceDelta=impact.distance?.mid??null;summary.modeledTimeDelta=impact.time?.mid??null;
           summary.assessedModeledDistanceDelta=summary.modeledDistanceDelta;summary.assessedModeledTimeDelta=summary.modeledTimeDelta;
           summary.effectUtilization=impact.effects;summary.coverageRate=impact.coverage;
@@ -118,7 +131,7 @@ export async function enrichSimulation(value:PreparedRace,trace:DecisionTrace,re
       const a=calculation.runners[incoming.sourceRunnerId].skillActivations.find(a=>a.skillId===incoming.skillId&&a.start===incoming.start);
       const applied=a?.simulatedRecipients?.[runner.id]??[];
       if(!a||!applied.some(e=>[21,22,27,31].includes(e.type))||a.effectiveEnd===null)continue;
-      const without=engine.build({runnerId:runner.id,excludeActivationKey:activationMotionKey(incoming.sourceRunnerId,a)}).runners[runner.id];
+      const without=engine.compare({runnerId:runner.id,excludeActivationKey:activationMotionKey(incoming.sourceRunnerId,a)});
       const benefit=measureMotionBenefit(motion,without,[{start:a.start,end:a.effectiveEnd}]);
       incoming.modeledDistanceDelta=incoming.assessedModeledDistanceDelta=benefit.distance?.mid??null;
       incoming.modeledTimeDelta=incoming.assessedModeledTimeDelta=benefit.time?.mid??null;
@@ -127,9 +140,13 @@ export async function enrichSimulation(value:PreparedRace,trace:DecisionTrace,re
     detail.receivedDebuffTotals=contributionTotals(detail.receivedDebuffImpacts,'Confirmed applied debuffs; local fixed-replay comparisons. Overlapping marginal movement is not added.');
     Object.assign(display,{slowdown:{blocking:slowdown(motion.trafficLoss),exhaustion:slowdown(motion.exhaustionLoss)},statusImpacts:detail.statusImpacts,hillImpacts:detail.hillImpacts,hillTotals:detail.hillTotals,
       skillImpacts:detail.skillImpacts,receivedDebuffImpacts:detail.receivedDebuffImpacts,receivedDebuffTotals:detail.receivedDebuffTotals});
-    Object.assign(ready,{motion,inferredMotion:motion,modes,impacts,metrics,totals:skillTotals(race,reference,calculation,runner.id),
+    Object.assign(ready,{motion,inferredMotion:motion,modes,impacts,metrics,totals:buildTotals(race,reference,calculation,runner.id,undefined,impacts),
     });
   }
   analysis.debuffs=calculation.debuffs;
+  if(workspace){
+    unregister();releaseMotionPaths(calculation);
+    releaseSimulationFrames(race);releaseTraceIndex(trace);
+  }
   return value;
 }

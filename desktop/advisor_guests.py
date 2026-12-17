@@ -70,10 +70,7 @@ def distributions(field, style):
     return {k:dict(max=scales[k], counts=v) for k,v in counts.items()}
 
 
-def draw(field, body, runner, other, other_team):
-    if not field or body.get('field')!=field['meta']['digest']:
-        raise ValueError('Reload the opponent field.')
-    filters = body.get('filters')
+def match_filter(filters):
     if not isinstance(filters,dict):
         raise ValueError('Invalid ace filters.')
     caps = filters.get('maximums',{})
@@ -97,28 +94,39 @@ def draw(field, body, runner, other, other_team):
     if not isinstance(skills,list) or len(skills)>50 or not all(type(i) is int for i in skills):
         raise ValueError('Invalid skill filters.')
     skills = set(skills)
-    records = field.get('records') or []
-    matches = []
-    for i,trio in enumerate(field['teams']):
-        if i==other_team:
-            continue
-        record = records[i] if len(records)==len(field['teams']) else None
-        if record_filter:
-            if not record or not races[0]<=record[0]<=races[1]:
+    def matches(field, runner=None, other=None, other_team=None, first_only=False):
+        records = field.get('records') or []
+        for i,trio in enumerate(field['teams']):
+            if i==other_team:
                 continue
-            if not team_rate[0]<=record[1]*100/record[0]<=team_rate[1]:
-                continue
-        for slot,p in enumerate(trio):
-            u = p['uma']
-            if u['charaId'] in (runner,other) or (style and strategy(p)!=style):
-                continue
-            if record_filter and not personal[0]<=record[2+slot]*100/record[0]<=personal[1]:
-                continue
-            if stats and any(not lo<=u['stats'][k]<=hi for k,lo,hi in stats):
-                continue
-            if skills and not skills.issubset(s['id'] for s in u['skills']):
-                continue
-            matches.append((i,slot))
+            record = records[i] if len(records)==len(field['teams']) else None
+            if record_filter:
+                if not record or not races[0]<=record[0]<=races[1]:
+                    continue
+                if not team_rate[0]<=record[1]*100/record[0]<=team_rate[1]:
+                    continue
+            for slot,p in enumerate(trio):
+                u = p['uma']
+                if u['charaId'] in (runner,other) or (style and strategy(p)!=style):
+                    continue
+                if record_filter and not personal[0]<=record[2+slot]*100/record[0]<=personal[1]:
+                    continue
+                if stats and any(not lo<=u['stats'][k]<=hi for k,lo,hi in stats):
+                    continue
+                if skills and not skills.issubset(s['id'] for s in u['skills']):
+                    continue
+                yield i,slot
+                if first_only:
+                    break
+    return matches
+
+
+def draw(field, body, runner, other, other_team):
+    if not field or body.get('field')!=field['meta']['digest']:
+        raise ValueError('Reload the opponent field.')
+    filters = body.get('filters')
+    matches = list(match_filter(filters)(field, runner, other, other_team))
+    style = filters.get('style',0)
     result = dict(count=len(matches))
     if body.get('distributions') is True:
         result['distributions'] = distributions(field,style)

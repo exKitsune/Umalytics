@@ -19,12 +19,12 @@ export const motionIndex = {
 } as const;
 export const paceModes = ['Normal','Speed up','Overtake','Pace up','Pace down','Pace up EX'];
 /** Simulated execution trace, never original hidden game telemetry. */
-export function decisionTrace(report:AnalysisGateReport|null):DecisionTrace|null {
+export function decisionTrace(report:AnalysisGateReport|null,scratch?:number[][]):DecisionTrace|null {
   const raw=report?.simulation?.modeled?.decisionTrace;
   if(!canUseSimulatedCapability(report,'recordedResults',report?.binding)
       ||report?.simulation?.capabilities.hiddenState!=='simulated_trace'
       ||!raw||typeof raw!=='object'||Array.isArray(raw))return null;
-  const value=raw.schema===COMPACT_TRACE_SCHEMA?expandTrace(raw):raw;
+  const value=raw.schema===COMPACT_TRACE_SCHEMA?expandTrace(raw,undefined,scratch):raw;
   if(value.schema!==TRACE_SCHEMA||value.complete!==true||value.dropped!==0
       ||!Array.isArray(value.events)||!Array.isArray(value.motion)||!Array.isArray(value.motionColumns))return null;
   return value as unknown as DecisionTrace;
@@ -37,13 +37,16 @@ export function motionAt(rows:readonly number[][],time:number):number[]|null {
   return rows[low];
 }
 /** The two clamps are separate stages, not a counterfactual finish-time loss. */
-export function blockingSummary(rows:readonly number[][]) {
-  const i=motionIndex;
-  return rows.reduce((sum,row)=>({
-    blockedSeconds:sum.blockedSeconds+(row[i.blocker]>=0?row[i.dt]:0),
-    constrainedSeconds:sum.constrainedSeconds+(row[i.blocker]>=0&&(row[i.selfLoss]>0||row[i.finalLoss]>0)?row[i.dt]:0),
-    maximumSelfClamp:Math.max(sum.maximumSelfClamp,row[i.blocker]>=0?row[i.selfLoss]:0),
-    maximumFinalClamp:Math.max(sum.maximumFinalClamp,row[i.blocker]>=0?row[i.finalLoss]:0),
-  }),{blockedSeconds:0,constrainedSeconds:0,maximumSelfClamp:0,maximumFinalClamp:0});
+export function blockingSummary(rows:readonly number[][],stop=Infinity){
+  let blockedSeconds=0,constrainedSeconds=0,maximumSelfClamp=0,maximumFinalClamp=0;
+  for(let i=0;i<rows.length;i++){
+    const row=rows[i];
+    if(row[motionIndex.time]>=stop||row[motionIndex.blocker]<0)continue;
+    blockedSeconds+=row[motionIndex.dt];
+    const self=row[motionIndex.selfLoss],final=row[motionIndex.finalLoss];
+    if(self>0||final>0)constrainedSeconds+=row[motionIndex.dt];
+    maximumSelfClamp=Math.max(maximumSelfClamp,self);maximumFinalClamp=Math.max(maximumFinalClamp,final);
+  }
+  return {blockedSeconds,constrainedSeconds,maximumSelfClamp,maximumFinalClamp};
 }
 export type BlockingSummary = ReturnType<typeof blockingSummary>;

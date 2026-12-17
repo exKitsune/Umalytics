@@ -1219,6 +1219,7 @@ def make_handler(service):
             path = url.path
             try:
                 if path == '/api/health':
+                    service.analysis_service.window_active()
                     service.updater.refresh_app_identity()
                     self.send(200, {'ok': True, 'app': 'UmaTrace', 'mode': 'desktop', 'staticReady': bool(service.frontend.asset('/')) or '/' in service.assets,
                                     'installedRaceRevision': service.game_race_data.read().get('installedGameRaceSource', {}).get('sha256'),

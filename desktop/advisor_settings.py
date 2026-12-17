@@ -89,11 +89,16 @@ def strategy(p):
     return 5 if p['strategy']==1 and any(s['id']==202051 for s in p['uma']['skills']) else p['strategy']
 
 
+def rank_band(teams, mode):
+    if mode=='mixed':
+        return teams
+    mid = len(teams)//2
+    return teams[:mid] if mode=='strong' else teams[mid:]
+
+
 def opponents(teams,mode,style):
     integer(style,'Rival style',0,6)
-    if mode!='mixed':
-        mid = len(teams)//2
-        teams = teams[:mid] if mode=='strong' else teams[mid:]
+    teams = rank_band(teams,mode)
     if style:
         teams = [t for t in teams if any(strategy(p)==style for p in t)]
     return teams

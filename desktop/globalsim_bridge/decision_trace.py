@@ -53,11 +53,11 @@ def _decode_compact(trace, runners=None):
             or len(packed) > 250000 or not isinstance(states, list) or len(states) > 100000):
         raise ValueError('Invalid compact trace tables.')
     events = []
+    previous = observed = 0
     names = ['sequence','lastSequence','tick','lastTick','time','lastTime','count','horseIndex','stage','skillId','detail','kind','data']
     for row in packed:
         if not isinstance(row, list) or len(row) != 13:
             raise ValueError('Invalid compact event.')
-        row = row.copy()
         if any(type(row[i]) is not int or not 0 <= row[i] <= 2**53-1 for i in (0,1,2,3,6,10)):
             raise ValueError('Invalid compact event coordinates.')
         if row[7] is not None and (type(row[7]) is not int or not 0 <= row[7] < 64):
@@ -66,8 +66,26 @@ def _decode_compact(trace, runners=None):
             i = row[column]
             if type(i) is not int or not 0 <= i < len(strings):
                 raise ValueError('Invalid compact string index.')
-            row[column] = strings[i]
-        events.append(dict(zip(names, row)))
+        if runners is None:
+            event = dict(zip(names, row))
+            for column in (8,9,11):
+                event[names[column]] = strings[row[column]]
+            events.append(event)
+            continue
+        # Validate the remaining event invariants directly on the compact
+        # coordinates. The integer fields and string references passed above.
+        # Only expand_trace needs a separate dictionary per event.
+        if any(type(t) not in (int,float) or not math.isfinite(t) or t < 0 for t in (row[4],row[5])):
+            raise ValueError('Invalid decision coordinates.')
+        if (row[0] <= previous or row[1] < row[0] or row[3]-row[2]+1 != row[6]
+                or row[5] < row[4] or row[6] < 1):
+            raise ValueError('Invalid decision series.')
+        if row[7] is not None and row[7] >= runners:
+            raise ValueError('Invalid decision runner.')
+        if not isinstance(row[12],dict):
+            raise ValueError('Invalid decision fields.')
+        previous = row[0]
+        observed += row[6]
     histories = {}
     for row in states:
         if (not isinstance(row, list) or len(row) != 12 or any(type(v) not in (int,float) or not math.isfinite(v) for v in row)
@@ -82,11 +100,8 @@ def _decode_compact(trace, runners=None):
     if runners is not None:
         if trace.get('complete') is not True or trace.get('dropped') != 0:
             raise ValueError('Trace is incomplete or exceeded its observation limit.')
-        if not events:
+        if not packed:
             raise ValueError('Trace has no decision or movement observations.')
-        error, observed = _validate_events(events, runners)
-        if error:
-            raise ValueError(error)
     cursors, used, motion = {}, set(), []
     previous_ticks = {}
     for core in struct.iter_unpack('<23d', raw):

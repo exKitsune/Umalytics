@@ -32,3 +32,7 @@ def freeze(value):
     if isinstance(value, list):
         return _Array(freeze(item) for item in value)
     return value
+
+
+def is_frozen_object(value):
+    return isinstance(value, _Object)

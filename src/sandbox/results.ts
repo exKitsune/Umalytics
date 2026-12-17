@@ -54,34 +54,44 @@ export function lobbyMetrics(runs:RunSummary[]){
   const records=runs.flatMap(run=>run.runners).flatMap(r=>r.metrics&&Object.keys(r.metrics).length?[normalizeRaceMetrics(r.metrics)]:[]);
   return Object.fromEntries([...new Set(records.flatMap(r=>Object.keys(r)))].map(key=>[key,distribution(records.map(r=>Object.hasOwn(r,key)?r[key]:metricMode(key)?0:null))]));
 }
+function runnerSkills(first:RunnerSummary,rows:RunnerSummary[]){
+  return first.skills.map(s=>{const paired=rows.flatMap(r=>{const skill=r.skills.find(v=>v.id===s.id);return skill?[{runner:r,skill}]:[];}),values=paired.map(p=>p.skill),checks=values.reduce((n,s)=>n+s.checks,0),passed=values.reduce((n,s)=>n+s.passed,0),gain=distribution(values.map(s=>s.gain));
+    const activated=paired.filter(p=>p.skill.activated),winsWhenActivated=activated.filter(p=>p.runner.place===1).length;
+    return {id:s.id,n:values.length,activation:activated.length/values.length,activatedRaces:activated.length,winsWhenActivated,winRateWhenActivated:activated.length?winsWhenActivated/activated.length:null,checks,passed,reliability:checks?passed/checks:null,
+      effectiveness:distribution(values.map(s=>s.effectiveness)),gain,time:distribution(values.map(s=>s.time)),
+      carryover:distribution(values.map(s=>s.carryover??null)),carryoverTime:distribution(values.map(s=>s.carryoverTime??null)),
+      carryoverRecorded:values.every(s=>s.carryover!==undefined),
+      carryoverPaired:values.every(s=>(s.gain==null)===(s.carryover==null)),
+      per100Sp:s.cost&&gain.mean!=null?gain.mean*100/s.cost:null};
+  }).sort((a,b)=>(b.gain.mean??-Infinity)-(a.gain.mean??-Infinity)||a.id-b.id);
+}
+function runnerMetrics(rows:RunnerSummary[]){
+  const measurements=rows.map(r=>r.metrics&&Object.keys(r.metrics).length?normalizeRaceMetrics(r.metrics):null);
+  const keys=[...new Set(measurements.flatMap(m=>Object.keys(m??{})))];
+  const known=measurements.filter((m):m is NonNullable<typeof m>=>m!==null);
+  return keys.map(key=>{
+    const mode=metricMode(key);
+    const occurred=mode?known.filter(m=>modeOccurred(m,mode)):null;
+    // Missing modes in a full summary did not occur. Explicitly unavailable
+    // estimates and outcome-only runs must never turn into zero gains.
+    const values=measurements.map(m=>m===null?null:Object.hasOwn(m,key)?m[key]:mode?0:null);
+    return {key,...distribution(values),occurred:occurred?.length??null,occurrenceSamples:mode?known.length:0,
+      whenActive:distribution(occurred?.map(m=>m[key]??null)??[])};
+  });
+}
 export function aggregate(runs:RunSummary[]){
   return (runs[0]?.runners??[]).map(r=>{
     const rows=runs.map(run=>run.runners.find(x=>x.id===r.id)).filter((x):x is RunnerSummary=>!!x),n=rows.length;
     const placements=Array.from({length:runs[0].runners.length},(_,i)=>rows.filter(x=>x.place===i+1).length/n);
     const rate=(key:'exhausted'|'fullSpurt')=>{const known=rows.filter(r=>r[key]!=null);return known.length?known.filter(r=>r[key]).length/known.length:null;};
     const number=(key:'time'|'hp'|'traffic'|'gain'|'gainTime'|'carryover'|'power'|'powerTime'|'effectiveness')=>distribution(rows.map(x=>x[key]));
-    const skills=r.skills.map(s=>{const paired=rows.flatMap(r=>{const skill=r.skills.find(v=>v.id===s.id);return skill?[{runner:r,skill}]:[];}),values=paired.map(p=>p.skill),checks=values.reduce((n,s)=>n+s.checks,0),passed=values.reduce((n,s)=>n+s.passed,0),gain=distribution(values.map(s=>s.gain));
-      const activated=paired.filter(p=>p.skill.activated),winsWhenActivated=activated.filter(p=>p.runner.place===1).length;
-      return {id:s.id,n:values.length,activation:activated.length/values.length,activatedRaces:activated.length,winsWhenActivated,winRateWhenActivated:activated.length?winsWhenActivated/activated.length:null,checks,passed,reliability:checks?passed/checks:null,
-        effectiveness:distribution(values.map(s=>s.effectiveness)),gain,time:distribution(values.map(s=>s.time)),
-        carryover:distribution(values.map(s=>s.carryover??null)),carryoverTime:distribution(values.map(s=>s.carryoverTime??null)),
-        carryoverRecorded:values.every(s=>s.carryover!==undefined),
-        carryoverPaired:values.every(s=>(s.gain==null)===(s.carryover==null)),
-        per100Sp:s.cost&&gain.mean!=null?gain.mean*100/s.cost:null};
-    }).sort((a,b)=>(b.gain.mean??-Infinity)-(a.gain.mean??-Infinity)||a.id-b.id);
-    const measurements=rows.map(r=>r.metrics&&Object.keys(r.metrics).length?normalizeRaceMetrics(r.metrics):null);
-    const keys=[...new Set(measurements.flatMap(m=>Object.keys(m??{})))];
-    const metrics=keys.map(key=>{
-      const mode=metricMode(key),known=measurements.filter((m):m is NonNullable<typeof m>=>m!==null);
-      const occurred=mode?known.filter(m=>modeOccurred(m,mode)):null;
-      // Missing modes in a full summary did not occur. Explicitly unavailable
-      // estimates and outcome-only runs must never turn into zero gains.
-      const values=measurements.map(m=>m===null?null:Object.hasOwn(m,key)?m[key]:mode?0:null);
-      return {key,...distribution(values),occurred:occurred?.length??null,occurrenceSamples:mode?known.length:0,
-        whenActive:distribution(occurred?.map(m=>m[key]??null)??[])};
-    });
-    return {id:r.id,name:r.name,slot:r.slot,n,placements,win:placements[0],top2:placements.slice(0,2).reduce((a,b)=>a+b,0),podium:placements.slice(0,3).reduce((a,b)=>a+b,0),place:distribution(rows.map(r=>r.place)),time:number('time'),hp:number('hp'),traffic:number('traffic'),gain:number('gain'),gainTime:number('gainTime'),carryover:number('carryover'),power:number('power'),powerTime:number('powerTime'),effectiveness:number('effectiveness'),exhaustion:rate('exhausted'),fullSpurt:rate('fullSpurt'),skills,
-      metrics};
+    // Each progress snapshot owns these caches. Overview only needs the
+    // selected runner's skills and the starting HP mean for each meter.
+    const startingHp=distribution(rows.map(row=>row.metrics?.['Starting HP']??null)).mean;
+    let skills:ReturnType<typeof runnerSkills>|undefined,metrics:ReturnType<typeof runnerMetrics>|undefined;
+    return {id:r.id,name:r.name,slot:r.slot,n,placements,win:placements[0],top2:placements.slice(0,2).reduce((a,b)=>a+b,0),podium:placements.slice(0,3).reduce((a,b)=>a+b,0),place:distribution(rows.map(r=>r.place)),time:number('time'),hp:number('hp'),traffic:number('traffic'),gain:number('gain'),gainTime:number('gainTime'),carryover:number('carryover'),power:number('power'),powerTime:number('powerTime'),effectiveness:number('effectiveness'),exhaustion:rate('exhausted'),fullSpurt:rate('fullSpurt'),startingHp,
+      get skills(){return skills??=runnerSkills(r,rows);},
+      get metrics(){return metrics??=runnerMetrics(rows);}};
   }).sort((a,b)=>b.win-a.win||b.podium-a.podium||a.place.mean!-b.place.mean!);
 }
 

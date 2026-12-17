@@ -15,7 +15,7 @@ export interface Health { advisorOpen?:{career:string;revision:string;openAdviso
 export const defaultSettings = (): CollectionSettings => ({schemaVersion:1,collectionEnabled:true,openAdvisor:true,focusOnCareerEnd:false,anonymizeExports:true,categories:{career:false,'team-trials':false,practice:true,'champions-meeting':true,'league-of-heroes':true,other:true}});
 export class ApiError extends Error {constructor(message:string,readonly status:number){super(message);}}
 export async function api<T>(path: string, body?: unknown, csrfToken?: string): Promise<T> {
-  const response = await fetch(`/api/${path}`, { method: body === undefined ? 'GET' : 'POST', headers: body === undefined ? {} : {'Content-Type':'application/json','X-UmaTrace-CSRF':csrfToken ?? ''}, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(body === undefined ? 15000 : path === 'advisor/refresh' ? 600000 : 120000) });
+  const response = await fetch(`/api/${path}`, { method: body === undefined ? 'GET' : 'POST', headers: body === undefined ? {} : {'Content-Type':'application/json','X-UmaTrace-CSRF':csrfToken ?? ''}, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(body === undefined ? 15000 : path === 'advisor/refresh' || path === 'advisor/simulator-refresh' ? 600000 : 120000) });
   if (!response.ok) { const detail=await response.json().catch(()=>null); throw new ApiError(detail?.error??`Collector request failed (${response.status}).`,response.status); }
   if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('Desktop collector is unavailable in this viewer.');
   return response.json();

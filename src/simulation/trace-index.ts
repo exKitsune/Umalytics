@@ -14,17 +14,23 @@ export function traceIndex(trace:DecisionTrace){
 }
 
 const eventTables=new WeakMap<DecisionEvent[],Map<string,Map<string,{all:DecisionEvent[];horses:Map<number|null,DecisionEvent[]>}>>>();
+export function releaseTraceIndex(trace:DecisionTrace){
+  grouped.delete(trace);eventTables.delete(trace.events);
+}
 export function eventsOf(events:DecisionEvent[],kind:string,skillId:string,horse?:number|null):DecisionEvent[]{
   let table=eventTables.get(events);
-  if(!table){
-    table=new Map();
+  if(!table)eventTables.set(events,table=new Map());
+  let skills=table.get(kind);
+  if(!skills){
+    // Most lookups are for expiries. Avoid building indices on all
+    // condition and RNG histories in case targeted effects need them.
+    table.set(kind,skills=new Map());
     for(const event of events){
-      let skills=table.get(event.kind);if(!skills)table.set(event.kind,skills=new Map());
+      if(event.kind!==kind)continue;
       let entry=skills.get(event.skillId);if(!entry)skills.set(event.skillId,entry={all:[],horses:new Map()});
       entry.all.push(event);let rows=entry.horses.get(event.horseIndex);if(!rows)entry.horses.set(event.horseIndex,rows=[]);rows.push(event);
     }
-    eventTables.set(events,table);
   }
-  const entry=table.get(kind)?.get(skillId);
+  const entry=skills.get(skillId);
   return (horse===undefined?entry?.all:entry?.horses.get(horse))??[];
 }

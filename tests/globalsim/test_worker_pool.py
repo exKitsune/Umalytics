@@ -27,6 +27,16 @@ class WorkerPoolTests(unittest.TestCase):
     def program(self, source, **changes):
         return replace(self.config, engine_args=('-u', '-c', source), **changes)
 
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows can change worker priority in both directions')
+    def test_foreground_promotion_keeps_warmed_process(self):
+        config = self.program('import sys,json,os\nfor line in sys.stdin:print(json.dumps(dict(pid=os.getpid())),flush=True)')
+        pids = []
+        for priority in [True, False, True]:
+            result, _, _ = _run_worker(replace(config, low_priority=priority), b'{}\n')
+            pids.append(result['pid'])
+            self.assertEqual(self.pool.session.background, priority)
+        self.assertEqual(len(set(pids)), 1)
+
     def test_reuses_process_without_leaking_request_state(self):
         config = self.program('import sys,json,os\nfor line in sys.stdin:\n x=json.loads(line);print(json.dumps(dict(seed=x["seed"],pid=os.getpid())),flush=True)')
         results = [_run_worker(config, json.dumps({'seed': seed}).encode() + b'\n')[0] for seed in [7, 999, 7]]
@@ -89,6 +99,14 @@ for line in sys.stdin:
         self.assertEqual(value['frames'], [{'t': .0666, 'horses': [{'pos': 1.25, 'speed': 20.5, 'hp': 999.125, 'lane': -0., 'temptationMode': 4., 'blockFrontHorseIndex': -1.}]}])
         compact=_run_worker(self.program(source,worker_protocol='binary-v1',decode_frames=False),b'{}\n')[0]
         retained=_run_worker(self.program(source,worker_protocol='binary-v1',retain_binary_frames=True),b'{}\n')[0]
+        relay = self.program(source,worker_protocol='binary-v1',retain_binary_frames=True,retain_binary_metadata=True)
+        forwarded = _run_worker(relay,b'{}\n')[0]
+        self.assertEqual(forwarded,{'_binary_frames':retained['_binary_frames'],'_binary_metadata':b'{"seed":7}'})
+        with self.assertRaises(_WorkerFailure):
+            _run_worker(replace(relay,retain_binary_frames=False),b'{}\n')
+        duplicate = source.replace('{"seed":7}', '{"seed":7,"seed":8}')
+        with self.assertRaises(_WorkerFailure):
+            _run_worker(self.program(duplicate,worker_protocol='binary-v1',retain_binary_frames=True),b'{}\n')
         self.assertNotIn('frames',retained)
         self.assertEqual(retained['_binary_frames'][:2],(1,1))
         self.assertEqual(len(retained['_binary_frames'][2]),56)

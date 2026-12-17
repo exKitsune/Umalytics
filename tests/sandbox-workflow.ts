@@ -24,6 +24,11 @@ const binary=Buffer.alloc(12+8+48);binary.write('UMAF');binary.writeUInt32LE(1,4
 for(const [i,n] of [1.25,42.125,20.5,0,2.75,1,-1].entries())binary.writeDoubleLE(n,12+i*8);
 assert.deepEqual(decodeSimulatorFrames(binary,['runner']),[{time:1.25,runners:[{runnerId:'runner',distance:42.125,speed:20.5,hp:0,lane:2.75,temptationMode:1,blockFrontRunnerIndex:-1}]}]);
 assert.throws(()=>decodeSimulatorFrames(binary,[]),/layout/);assert.throws(()=>decodeSimulatorFrames(binary.subarray(0,20),['runner']),/layout/);
+const frames=decodeSimulatorFrames(binary,['old']),oldRunner=frames[0].runners[0];
+const later=Buffer.from(binary);later.writeDoubleLE(9.125,20);
+const reused=decodeSimulatorFrames(later,['new'],frames);
+assert.equal(reused[0].runners[0],oldRunner);
+assert.deepEqual(reused,decodeSimulatorFrames(later,['new']));
 const invalidBinary=Buffer.from(binary);invalidBinary.writeDoubleLE(NaN,20);assert.throws(()=>decodeSimulatorFrames(invalidBinary,['runner']),/Non-finite/);
 const json=(p:string)=>JSON.parse(readFileSync(p,'utf8'));
 const dates=['2026-09-01','2026-10-26','2026-11-01','2026-12-01','2027-01-01'].map(date=>({kind:'cm',date}));
@@ -77,8 +82,12 @@ assert.deepEqual(engineTeams(slots),[0,1,2],'No team is a separate team per runn
 slots[0].team=2;slots[1].team=2;assert.deepEqual(engineTeams(slots),[2,2,0]);
 assert.deepEqual(normalizeTeams(slots).map(p=>p.team),[0,0,null]);
 
-const {setupTeams,addTeam,deleteTeam}=await import('../src/sandbox/teams');
+const {setupTeams,addTeam,deleteTeam,fullTeams}=await import('../src/sandbox/teams');
 let grouped={...blankSetup(),participants:slots};
+assert.equal(fullTeams(grouped).size,0);
+const trio=[...slots,{...participant(cleaned,3),team:2}];
+assert.deepEqual([...fullTeams({...grouped,participants:trio})],[2]);
+assert.equal(fullTeams({...grouped,participants:trio.map(p=>({...p,team:null}))}).size,0);
 grouped=addTeam(grouped);assert.equal(setupTeams(grouped).length,4);
 grouped.teams![2].name='Friends';
 const deleted=deleteTeam(grouped,2);
@@ -124,6 +133,7 @@ assert.equal(exportUmas(organized,['fast']).folders.length,1);
 assert.equal(exportUmas(organized,['free']).folders.length,0);
 assert.equal(exportUmas(organized,['fast']).umas.length,1);
 const build=blankUma(),setup=blankSetup();setup.courseId=10101;setup.participants=[participant(build,0),participant(build,1)];
+assert.deepEqual(setup.moodOverride,{mode:'random'});
 assert.equal(setup.shuffleGates,true);assert.equal(setup.keepSeed,false);
 assert.equal(setup.participants[0].randomizeMood,false);
 setup.participants[0].uma.stats.speed=999;assert.equal(build.stats.speed,1200);assert.equal(setup.participants[1].uma.stats.speed,1200);
@@ -132,6 +142,7 @@ assert(!('mood' in build));assert(!('aptitudes' in build));assert(!('strategy' i
 const race=initialRace(setup,{index:0,seed:321,moods:[1,5],gates:[2,1]},'job','test',reference);
 assert.equal(race.runners[0].mood,1);assert.equal(race.runners[0].gate,2);assert.equal(race.sandbox?.seed,321);
 const copied=fromRace(race,reference);assert.equal(copied.setup.seed,321);assert.equal(copied.setup.participants[0].uma.stats.speed,999);assert.equal(copied.setup.shuffleGates,false);
+assert.equal(copied.setup.moodOverride,undefined);assert.deepEqual(copied.setup.participants.map(p=>p.mood),[1,5]);
 assert.equal(race.runners[0].trainer,'Sample trainer');assert.equal(copied.setup.participants[0].trainer,'Sample trainer','Trainer names survive race/setup round trips');
 assert(skillSearch(reference,'tokai teio').some(s=>s.name.toLowerCase().includes('victory')),'Character search resolves explicit unique ownership');
 assert(skillSearch(reference,'certn victry').some(s=>s.name.toLowerCase().includes('victory')),'Fuzzy skill spelling');
@@ -178,6 +189,17 @@ const measuredRuns:RunSummary[]=[
   {...runs[0],index:2,runners:[{...r,metrics:{'Uphill gain · m':-3,'Rushed · s':0}}]},
   {...runs[0],index:3,outcomeOnly:true,runners:[{...r,metrics:{}}]},
 ];
+let skillReads=0,metricReads=0;
+const observed=aggregate([{...runs[0],runners:[{...r,get skills(){skillReads++;return r.skills;},
+  metrics:{'Starting HP':1200,get 'Rushed · s'(){metricReads++;return 4;}}}]}])[0];
+assert.equal(observed.startingHp,1200);
+assert.equal(skillReads+metricReads,0,'Overview does not compute all skills or detailed statistics');
+const firstSkills=observed.skills,initialReads=skillReads;
+assert(initialReads>0);assert.equal(observed.skills,firstSkills);assert.equal(skillReads,initialReads);
+assert.equal(metricReads,0);
+const firstMetrics=observed.metrics;
+assert.equal(firstMetrics.find(row=>row.key==='Starting HP')?.mean,observed.startingHp);
+assert.equal(observed.metrics,firstMetrics);assert.equal(metricReads,1);
 const raceMetrics=aggregate(measuredRuns)[0].metrics,metric=(key:string)=>raceMetrics.find(m=>m.key===key)!;
 assert.equal(metric('Uphill loss · m').mean,-3);assert.equal(metric('pace-down loss · m').mean,-2);
 assert.equal(metric('downhill-mode gain · m').mean,4/3);

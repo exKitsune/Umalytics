@@ -9,6 +9,9 @@ import type { SpurtComparison } from '../data/spurt-comparison';
 import type { SpeedChange } from '../data/speed-changes';
 
 export interface PreparedRunner {
+  // The field table needs these totals before any runner chart is opened.
+  fieldTraffic?: ReturnType<typeof import('../simulation/traffic-lane').trafficDurations>;
+  nearSlowdowns?: Pick<import('../data/analytics').StatusInterval,'start'|'end'|'evidence'>[];
   powerBenefit?: import('../data/motion-benefit').MotionBenefit;
   power?: import('../simulation/power').PowerSummary;
   sections?: {section:number;start:number;end:number;modifier:number;base:number}[];

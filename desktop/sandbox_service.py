@@ -19,12 +19,11 @@ import uuid
 import sandbox_inputs as inputs
 import sandbox_library
 from engine_skill_catalog import references
-from globalsim_bridge.decision_trace import validate_trace
+from globalsim_bridge.decision_trace import COMPACT_SCHEMA, validate_trace
 from globalsim_bridge.profiles import PROFILE_COMMITS
 from globalsim_bridge.runtime import RuntimeConfig, _canonical, _run_worker
 from globalsim_bridge.worker_pool import WorkerPool
 from globalsim_bridge.cache_storage import summary_bytes, summary_value
-from simulation_service import read_json
 from skill_automation import SkillAutomation, BackgroundBusy
 from storage_gate import database_gate
 import run_cursors
@@ -50,6 +49,51 @@ def outcome_summary(setup, run, modeled):
         raise ValueError('Simulator finish order is invalid.')
     return {**run, 'outcomeOnly':True, 'runners':runners}
 
+def public_summary(raw):
+    # Retain exact drawn builds for deterministic dashboard rendering without
+    # sending a full copy of each skill inventory on every progress update.
+    summary = summary_value(raw)
+    draw = summary.pop('_draw', None)
+    if draw:
+        for row in summary['runners']:
+            if row['id'] in draw:
+                member = draw[row['id']]
+                row.update(cardId=member['uma']['cardId'],sourceIndex=member['sourceIndex'])
+    return summary
+
+
+class SkillPayload:
+    """Worker-local encoding of the pinned sandbox catalog.
+
+    v77 looks up definitions by the equipped inventory of every horse.
+    Keep the original full catalog on historical workers. Verification
+    of a recorded race has its own full, audited input path.
+    """
+    def __init__(self, profile, catalog):
+        self.catalog = catalog
+        self.full = None if profile == 'v77' else _canonical(catalog)
+        self.entries = {}
+        self.last = None
+
+    def encode(self, spec):
+        if spec['skillData'] is not self.catalog:
+            raise ValueError('Prepared skill definitions changed during the measurement.')
+        if self.full is not None:
+            return self.full
+        # Draws and build variations can change the set between any two seeds.
+        equipped = frozenset(skill['skillId'] for horse in spec['horses'] for skill in horse['skills'])
+        if self.last and self.last[0] == equipped:
+            return self.last[1]
+        for sid in equipped:
+            if sid not in self.entries:
+                if sid not in self.catalog:
+                    raise ValueError(f'Equipped skill {sid} is unavailable in the selected simulator.')
+                self.entries[sid] = _canonical(sid) + b':' + _canonical(self.catalog[sid])
+        encoded = b'{' + b','.join(self.entries[sid] for sid in sorted(equipped)) + b'}'
+        self.last = equipped, encoded
+        return encoded
+
+
 class SandboxService:
     def __init__(self, service):
         self.service = service
@@ -60,9 +104,13 @@ class SandboxService:
         self.impact_concurrency = min(8, max(1, (os.cpu_count() or 2)//2))
         self.impact_executor = ThreadPoolExecutor(max_workers=self.impact_concurrency, thread_name_prefix='win-impact')
         self.impact_local, self.impact_workers = threading.local(), []
-        self.batch_concurrency = min(4, self.impact_concurrency)
+        # Full comparisons use compact numeric columns, bounded to one
+        # worker per pair of logical CPUs, at most eight in total.
+        self.batch_concurrency = self.impact_concurrency
         self.batch_executor = ThreadPoolExecutor(max_workers=self.batch_concurrency, thread_name_prefix='batch-analysis')
         self.batch_local, self.batch_workers = threading.local(), []
+        self.batch_lock = threading.Lock()
+        self.batch_shared = None
         self.engine_pool, self.node_pool = WorkerPool(), WorkerPool()
         self.cancelled, self.opening, self.errors = set(), set(), {}
         self.closed = False
@@ -146,7 +194,7 @@ class SandboxService:
             value = json.loads(row[0])
             completed, cursor = db.execute('SELECT count(*),coalesce(max(coalesce(c.cursor,r.rowid)),0) FROM runs r LEFT JOIN run_cursors c ON c.job=r.job AND c.n=r.n WHERE r.job=?', (job_id,)).fetchone()
             partial = after is not None and after <= cursor
-            value['runs'] = [summary_value(r[0]) for r in db.execute('SELECT r.summary FROM runs r LEFT JOIN run_cursors c ON c.job=r.job AND c.n=r.n WHERE r.job=? AND coalesce(c.cursor,r.rowid)>? ORDER BY r.n',
+            value['runs'] = [public_summary(r[0]) for r in db.execute('SELECT r.summary FROM runs r LEFT JOIN run_cursors c ON c.job=r.job AND c.n=r.n WHERE r.job=? AND coalesce(c.cursor,r.rowid)>? ORDER BY r.n',
                 (job_id, after if partial else 0))] if include_runs else []
             value.update(runCursor=cursor, runsPartial=partial, completed=completed)
             value['readyRuns'] = [r[0] for r in db.execute('SELECT n FROM runs WHERE job=? AND dashboard IS NOT NULL', (job_id,))]
@@ -177,7 +225,7 @@ class SandboxService:
 
     def write_job(self, value):
         with self.connect() as db:
-            db.execute('INSERT OR REPLACE INTO jobs VALUES (?,?)', (value['id'], json.dumps({k:v for k,v in value.items() if k not in ('runs','readyRuns','opening','completed','openError','runCursor','runsPartial')}, ensure_ascii=False)))
+            db.execute('INSERT OR REPLACE INTO jobs VALUES (?,?)', (value['id'], json.dumps({k:v for k,v in value.items() if k not in ('_draws','runs','readyRuns','opening','completed','openError','runCursor','runsPartial')}, ensure_ascii=False)))
 
     def popularity(self, body):
         value = inputs.setup(body.get('setup'))
@@ -186,7 +234,7 @@ class SandboxService:
 
     def submit(self, body, automatic=False):
         setup = inputs.setup(body.get('setup'))
-        source = self.job(body['impactSourceId']) if body.get('impactSourceId') else None
+        source = self.job(body['impactSourceId'], include_runs=False) if body.get('impactSourceId') else None
         if source:
             inputs.validate_impact_source(setup, source['setup'])
         with self.lock:
@@ -210,14 +258,18 @@ class SandboxService:
                 # Reserve every planned seed, including cancelled/interrupted
                 # attempts. Pinning a race seed does not pin analysis samples.
                 with self.connect() as db:
-                    related = [json.loads(row[0]) for row in db.execute('SELECT value FROM jobs')]
+                    related = [json.loads(row[0]) for row in db.execute(
+                        "SELECT value FROM jobs WHERE id=? OR json_extract(value,'$.impactSourceId')=?",
+                        (source['id'],source['id']))]
                 used = set()
                 for prior in related:
-                    if prior['id'] == source['id'] or prior.get('impactSourceId') == source['id']:
-                        used.update(prior.get('seedSchedule') or [inputs.scheduled_seed(prior['setup'], i) for i in range(prior['setup']['count'])])
+                    used.update(prior.get('seedSchedule') or [inputs.scheduled_seed(prior['setup'], i) for i in range(prior['setup']['count'])])
                 value['seedSchedule'] = inputs.fresh_seed_schedule(setup['count'], used)
             if automatic:
                 value['autoImpact'] = True
+            if any('rotation' in t for t in setup.get('teams',[])):
+                from sandbox_opponents import schedule
+                value['_draws'] = schedule(self.service.advisor, setup, refs, value.get('seedSchedule'))
             self.write_job(value)
             if automatic:
                 return value, config, refs
@@ -253,13 +305,13 @@ class SandboxService:
         return {'setup':inputs.setup(draft), 'warnings':[]}
 
     def cancel(self, job_id):
-        job = self.job(job_id)
+        job = self.job(job_id, include_runs=False)
         if job.get('autoImpact'):
             self.auto_skills.ensure(job['impactSourceId'], False)
         with self.lock: self.cancelled.add(job_id)
         return {'ok':True}
 
-    def display_context(self, job, config):
+    def display_context(self, job, config, *, batch=False):
         analysis = self.service.analysis_service
         if not analysis.available: raise ValueError('Dashboard analysis runtime is unavailable.')
         _, manifest = self.service.simulation.config()
@@ -267,14 +319,37 @@ class SandboxService:
         if reference is None:raise ValueError('The saved display reference is no longer installed.')
         reference_path, reference_key = self.service.simulation.skill_catalog.display_reference(analysis.reference_path(reference['data_sha256']), config.skill_catalog)
         folder = self.service.data_dir / 'cache/sandbox-work'
+        # A batch already runs independent Node processes. A single replay
+        # can use V8's usual background threads for its larger chart data.
+        threads = 1 if batch else 4
         node_config = RuntimeConfig(Path(analysis.node), analysis.root, analysis.root, work_root=folder,
-            engine_args=('--max-old-space-size=2048', str(analysis.worker), '--serve'),
-            expected_engine_sha256=hashlib.sha256(Path(analysis.node).read_bytes()).hexdigest(),
-            timeout_seconds=180, max_input_bytes=128*1024*1024, max_output_bytes=16384, low_priority=True)
+            engine_args=('--max-old-space-size=2048', '--max-semi-space-size=32', f'--v8-pool-size={threads}', str(analysis.worker), '--serve'),
+            expected_engine_sha256=analysis.node_sha256(),
+            timeout_seconds=180, max_input_bytes=128*1024*1024, max_output_bytes=2*1024*1024, low_priority=True)
         return reference_path, reference_key, node_config
 
     def execute(self, job, config, refs, index, summary_only, skill_payload=None, batch_context=None, prepared_inputs=None):
-        spec, run = prepared_inputs.prepare(index) if prepared_inputs is not None else inputs.prepare(job['setup'], refs, index, job.get('seedSchedule'))
+        setup = job['setup']
+        draw = None
+        if job.get('_draws'):
+            draw = job['_draws'][index % setup['count']]
+        elif any('rotation' in t for t in setup.get('teams',[])):
+            with self.connect() as db:
+                raw = db.execute('SELECT summary FROM runs WHERE job=? AND n=?',(job['id'],index)).fetchone()
+            draw = summary_value(raw[0]).get('_draw') if raw else None
+            if not draw:
+                raise ValueError('The saved opponent lineup is unavailable.')
+        if prepared_inputs is not None:
+            setup = prepared_inputs.setup_for(index)
+        if draw:
+            from sandbox_opponents import apply_draw
+            setup = apply_draw(setup,draw)
+        if prepared_inputs is not None:
+            view = setup
+            spec, run = prepared_inputs.prepare(index,view)
+        else:
+            spec, run = inputs.prepare(setup, refs, index, job.get('seedSchedule'))
+            view = inputs.variant_setup(setup,index)
         saved = next((r for r in job.get('runs', []) if r['index'] == index), None)
         if saved is not None:
             # Replays preserve actual draws even if a future Python version
@@ -282,7 +357,7 @@ class SandboxService:
             for key in ('seed','moods','gates'):run[key]=saved[key]
             if job['setup'].get('autoPopularity'):
                 run['popularities'] = saved.get('popularities') or [p['rank'] for p in inputs.popularity_for(
-                    inputs.variant_setup(job['setup'], index), refs, run['moods'], run['gates'])]
+                    view, refs, run['moods'], run['gates'])]
             spec['seed']=run['seed']
             for i,horse in enumerate(spec['horses']):
                 horse.update(mood=run['moods'][i]-3, gateIndex=run['gates'][i]-1,
@@ -296,28 +371,33 @@ class SandboxService:
                 # with full frames and decision evidence.
                 spec['omitFrames'] = True
         if batch_context is not None:
-            if 'skill_payload' not in batch_context:
-                batch_context['skill_payload'] = _canonical(refs.skill_data)
-            skill_payload = batch_context['skill_payload']
-        if skill_payload is not None:
-            # This immutable reference snapshot is pinned when the job starts.
-            # Encode its large catalog once per worker instead of once per seed.
-            if spec.pop('skillData') is not refs.skill_data:
-                raise ValueError('Prepared skill definitions changed during the measurement.')
-            payload = _canonical(spec)[:-1] + b',"skillData":' + skill_payload + b'}\n'
-        else:
-            payload = _canonical(spec)+b'\n'
+            skill_payload = batch_context.get('skill_payload')
+            if skill_payload is None:
+                skill_payload = batch_context['skill_payload'] = SkillPayload(config.profile, refs.skill_data)
+        skills = (skill_payload or SkillPayload(config.profile, refs.skill_data)).encode(spec)
+        del spec['skillData']
+        payload = _canonical(spec)[:-1] + b',"skillData":' + skills + b'}\n'
         # The analysis worker consumes binary replay frames directly for single
         # races too; avoid expanding them into Python dictionaries and JSON.
         if not outcome_only and config.worker_protocol == 'binary-v1':
-            config = replace(config, retain_binary_frames=True)
+            config = replace(config, retain_binary_frames=True,
+                retain_binary_metadata=config.decision_trace_schema == COMPACT_SCHEMA and config.worker_pool is not None)
         modeled, _, _ = _run_worker(config, payload)
         if 'error' in modeled: raise ValueError(str(modeled['error']))
         binary_frames = modeled.pop('_binary_frames', None)
         if outcome_only:
-            return outcome_summary(prepared_inputs.setup_for(index) if prepared_inputs is not None else inputs.variant_setup(job['setup'], index), run, modeled), None
-        invalid = validate_trace(modeled.get('decisionTrace'), len(spec['horses']))
-        if invalid: raise ValueError(invalid)
+            result = outcome_summary(view, run, modeled)
+            if draw:
+                result['_draw'] = draw
+            return result, None
+        # The pinned analysis worker validates compact traces as it expands
+        # them, including runner coverage and every tick. Keep legacy JSON
+        # and capture verification on the existing Python validation path.
+        metadata = modeled.pop('_binary_metadata', None) if config.retain_binary_metadata else None
+        if metadata is None:
+            invalid = validate_trace(modeled.get('decisionTrace'), len(spec['horses']))
+            if invalid:
+                raise ValueError(invalid)
         if batch_context is None:
             reference_path, reference_key, node_config = self.display_context(job, config)
         else:
@@ -327,10 +407,15 @@ class SandboxService:
         folder = self.service.data_dir / 'cache/sandbox-work'
         folder.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='run-', dir=folder) as temporary:
-            summary, output = Path(temporary)/'summary.json', Path(temporary)/'dashboard.gz'
-            payload = {'kind':'sandbox', 'setup':inputs.variant_setup(job['setup'],index), 'run':run, 'modeled':modeled, 'jobId':job['id'],
+            output = Path(temporary)/'dashboard.gz'
+            payload = {'kind':'sandbox', 'setup':view, 'run':run, 'modeled':modeled, 'jobId':job['id'],
                 'engineVersion':job['engine']['version'], 'referencePath':str(reference_path), 'referenceKey':reference_key,
-                'summaryOnly':summary_only, 'summaryOutput':str(summary), 'output':str(output)}
+                'summaryOnly':summary_only, 'output':str(output)}
+            if metadata is not None:
+                del payload['modeled']
+                metadata_path = Path(temporary)/'modeled.json'
+                metadata_path.write_bytes(metadata)
+                payload['modeledPath'] = str(metadata_path)
             if binary_frames is not None:
                 count, horses, raw = binary_frames
                 frame_path = Path(temporary)/'frames.bin'
@@ -341,7 +426,12 @@ class SandboxService:
             node_pool = batch_context.get('node_pool', self.node_pool) if batch_context is not None else self.node_pool
             reply, _, _ = node_pool.run(node_config, _canonical(payload)+b'\n')
             if reply.get('ok') is not True: raise ValueError(str(reply.get('error', 'Analysis failed.')))
-            return read_json(summary), output.read_bytes() if output.exists() else None
+            result = reply.get('summary')
+            if not isinstance(result, dict) or result.get('index') != index:
+                raise ValueError('Invalid dashboard summary.')
+            if draw:
+                result['_draw'] = draw
+            return result, None if summary_only else output.read_bytes()
 
     def execute_outcome(self, job, config, refs, index):
         """Each thread owns one reusable process; no engine state is shared."""
@@ -352,7 +442,7 @@ class SandboxService:
                 self.impact_local.pool = WorkerPool()
                 self.impact_workers.append(self.impact_local.pool)
         if getattr(self.impact_local, 'refs', None) is not refs:
-            self.impact_local.skill_payload = _canonical(refs.skill_data)
+            self.impact_local.skill_payload = SkillPayload(config.profile, refs.skill_data)
             self.impact_local.refs = refs
             self.impact_local.job_id = None
         if getattr(self.impact_local, 'job_id', None) != job['id']:
@@ -369,10 +459,15 @@ class SandboxService:
                 self.batch_local.engine_pool, self.batch_local.node_pool = WorkerPool(), WorkerPool()
                 self.batch_workers.extend((self.batch_local.engine_pool, self.batch_local.node_pool))
         if getattr(self.batch_local, 'job_id', None) != job['id']:
+            with self.batch_lock:
+                if not self.batch_shared or self.batch_shared[0] != job['id']:
+                    self.batch_shared = job['id'], self.display_context(job, config, batch=True)
+                _, display = self.batch_shared
+            self.batch_local.context = dict(node_pool=self.batch_local.node_pool, display=display)
+            self.batch_local.inputs = inputs.PreparedInputs(job['setup'], refs, job.get('seedSchedule'))
             self.batch_local.job_id = job['id']
-            self.batch_local.context = {'node_pool': self.batch_local.node_pool}
         return self.execute(job, replace(config, worker_pool=self.batch_local.engine_pool, retain_binary_frames=True), refs, index, True,
-                            batch_context=self.batch_local.context)
+                            batch_context=self.batch_local.context, prepared_inputs=self.batch_local.inputs)
 
     def run_batch(self, job, config, refs):
         with self.connect() as db:
@@ -444,7 +539,7 @@ class SandboxService:
             job['phase']='running'; self.write_job(job)
             if job['total']>1 and inputs.outcome_only(job,0):
                 self.run_outcomes(job,config,refs)
-            elif job['total']>1 and not job['setup'].get('variations'):
+            elif job['total']>1:
                 self.run_batch(job,config,refs)
             else:
                 batch_context = {}
@@ -467,10 +562,14 @@ class SandboxService:
                 self.auto_skills.wake.set()
 
     def open_run(self, body):
-        job = self.job(body.get('jobId'))
+        job = self.job(body.get('jobId'), include_runs=False)
         index = inputs.integer(body.get('index'), 'Race index', 0, job['total']-1)
-        if not any(r['index'] == index for r in job['runs']):
+        # Opening one replay only needs that seed, even in a 1,000-race batch.
+        with self.connect() as db:
+            row = db.execute('SELECT summary FROM runs WHERE job=? AND n=?', (job['id'],index)).fetchone()
+        if not row:
             raise ValueError('This race has not finished yet.')
+        job['runs'] = [public_summary(row[0])]
         key = (job['id'], index)
         with self.lock:
             if index not in job['readyRuns'] and key not in self.opening:

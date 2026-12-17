@@ -3,13 +3,14 @@ import type { Race, Runner } from './types';
 import type { CourseReference, ReferenceData, SkillReference } from './reference';
 import type { ContributionTotal, DebuffActivation, SkillImpact, SkillImpactSummary, EffectUtilization } from './effect-types';
 import { effectValue } from './effect-value';
-import { atTime, observedWindow, stopTime, trace } from './effect-sampling';
-import { baseAcceleration, baselineTarget, hpReference, mechanicsContext, referenceDeceleration } from './mechanics-model';
+import {firstSampleAt} from './motion-sample-index';
+import { atTime, sampleCursor, observedWindow, stopTime, trace } from './effect-sampling';
+import { movementLimits, baseAcceleration, baselineTarget, hpDrain, mechanicsContext, referenceDeceleration } from './mechanics-model';
 import { effectiveStrategyCode } from './skill-details';
 import { frontBlockCapAt, advanceSelf, referenceMotionAt } from './movement-context';
 import { recoveryTimingFor } from './recovery-timing';
 import { carryoverFor, unavailableCarryover } from './skill-carryover';
-import { selfSpeedAt, statusHpFactor, startDashStateAt } from './mechanics-effects';
+import { selfSpeedAt, statusHpTimeline, startDashStateAt } from './mechanics-effects';
 
 type Effect=SkillReference['branches'][number]['effects'][number];
 interface Proc {source:Runner;activation:SkillActivation;recipientsKnown:boolean;}
@@ -23,19 +24,69 @@ function procsFor(race:Race,analysis:Pick<RaceAnalysis,'runners'>):Proc[]{const 
   return {source,activation,recipientsKnown:activation.simulatedRecipients!==undefined||Number.isInteger(event?.params[4])&&race.runners.length<=32};
 }));procCache.set(analysis,result);return result;}
 function windowOverlaps(a:SkillActivation,b:SkillActivation){const ae=a.end??a.start,be=b.end??b.start;return ae===a.start||be===b.start?Math.abs(a.start-b.start)<1e-5:a.start<be&&b.start<ae;}
-function statusTarget(intervals:StatusInterval[],time:number,base:number):number|null {
-  const values=new Map<string,number>();let multiplier=1;
+function statusTerms(intervals:StatusInterval[],time:number){
+  let values:Map<string,number>|undefined,multiplier=1;
   for(const i of intervals){if(time<i.start||time>=(i.end??i.observedUntil??i.start))continue;
     if(i.kind==='rushed-boost')multiplier=1.04;
-    else if(i.kind.endsWith('-model')&&i.model?.speedDelta!=null){const kind=i.kind.replace(/-model$/,'');const prior=values.get(kind);if(prior!==undefined&&Math.abs(prior-i.model.speedDelta)>1e-5)return null;values.set(kind,i.model.speedDelta);}}
-  return base*(multiplier-1)+[...values.values()].reduce((n,v)=>n+v,0);
+    else if(i.kind.endsWith('-model')&&i.model?.speedDelta!=null){const kind=i.kind.replace(/-model$/,'');values??=new Map();const prior=values.get(kind);if(prior!==undefined&&Math.abs(prior-i.model.speedDelta)>1e-5)return null;values.set(kind,i.model.speedDelta);}}
+  let sum=0;if(values)for(const delta of values.values())sum+=delta;
+  return {multiplier,sum};
+}
+function statusTarget(intervals:StatusInterval[],time:number,base:number):number|null {
+  const terms=statusTerms(intervals,time);
+  return terms?base*(terms.multiplier-1)+terms.sum:null;
+}
+// The active models depend on time, while the reference ceiling can
+// change within the same status window. Cache only the former.
+function statusSegments(intervals:StatusInterval[]){
+  const edges:number[]=[];
+  for(const i of intervals){
+    edges.push(i.start,i.end??i.observedUntil??i.start);
+  }
+  edges.sort((a,b)=>a-b);
+  function resolve(time:number){
+    const active=(i:StatusInterval)=>time>=i.start&&time<(i.end??i.start);
+    return {terms:statusTerms(intervals,time),
+      duel:intervals.some(i=>i.kind==='dueling-model'&&active(i)),
+      paceDown:intervals.some(i=>i.kind==='pace-down-model'&&active(i))};
+  }
+  let index=0;
+  const segments:ReturnType<typeof resolve>[]=[];
+  return (time:number)=>{
+    while(index>0&&time<edges[index-1])index--;
+    while(index<edges.length&&time>=edges[index])index++;
+    return segments[index]??=resolve(time);
+  };
+}
+// Each effect edge can invalidate only one retained bracket. Locate it
+// once, using the same epsilon on both sides of each sample boundary.
+const transitions=new WeakMap<Proc[],Map<string,Uint8Array>>();
+function transitionFlags(race:Race,target:Runner,all:Proc[]){
+  let field=transitions.get(all);
+  if(!field)transitions.set(all,field=new Map());
+  let flags=field.get(target.id);
+  const rows=trace(race,target.id);
+  if(!flags){
+    const edges=new Uint8Array(rows.length);
+    function mark(t:number|null){
+      if(t===null||!Number.isFinite(t))return;
+      let lo=0,hi=rows.length;
+      while(lo<hi){const mid=(lo+hi)>>>1;if(rows[mid].time+1e-7<t)lo=mid+1;else hi=mid;}
+      if(lo>0&&lo<rows.length)edges[lo]=1;
+    }
+    for(const proc of all){
+      if(!proc.activation.effects.some(e=>(e.type===21||e.type===22)&&applies(proc,target,e)))continue;
+      mark(proc.activation.start);mark(proc.activation.effectiveEnd);
+    }
+    field.set(target.id,flags=edges);
+  }
+  return flags;
 }
 function directTransitionInBracket(race:Race,target:Runner,time:number,all:Proc[]):boolean {
-  const rows=trace(race,target.id);let lo=0,hi=rows.length;
+  const flags=transitionFlags(race,target,all),rows=trace(race,target.id);
+  let lo=0,hi=rows.length;
   while(lo<hi){const mid=(lo+hi)>>>1;if(rows[mid].time<=time)lo=mid+1;else hi=mid;}
-  const index=lo;if(index<1||index===rows.length)return false;
-  const start=rows[index-1].time,end=rows[index].time;
-  return all.some(o=>o.activation.effects.some(e=>[21,22].includes(e.type)&&applies(o,target,e))&&[o.activation.start,o.activation.effectiveEnd].some(t=>t!==null&&t>start+1e-7&&t<=end+1e-7));
+  return flags[lo]===1;
 }
 /** Allocate supported portions of the user's 0/half/full target-speed score.
  * Unreported target ranges leave boundary strips unknown, not averaged away. */
@@ -140,50 +191,99 @@ function componentUtilization(race:Race,analysis:Pick<RaceAnalysis,'runners'>,pr
       utilization:complete&&scheduled!>0?Math.min(1,useful/scheduled!):null,coverageRate:scheduled!==null&&scheduled>0?Math.min(1,assessed/scheduled):null,usefulAmongAssessed:assessed>0?Math.min(1,useful/assessed):null}];
   });
 }
-function evaluateImpact(race:Race,reference:ReferenceData|null,course:CourseReference|null,analysis:Pick<RaceAnalysis,'runners'>,proc:Proc,target:Runner,effects:Effect[],all:Proc[],deferUtilization=false):SkillImpact {
+// The field, skill recipients and active status schedule are fixed
+// for every marginal comparison against a particular target.
+function impactPlan(race:Race,reference:ReferenceData|null,course:CourseReference|null,analysis:RaceAnalysis,target:Runner,all:Proc[]){
+  const detail=analysis.runners[target.id];
+  const ctx=mechanicsContext(race,target,course,detail.statBreakdown,effectiveStrategyCode(target,detail.skillRows));
+  const hp=all.filter(p=>p.activation.effects.some(e=>e.type===9&&(applies(p,target,e)||!p.recipientsKnown&&(e.targetType??1)!==1)));
+  const otherMovement=all.filter(p=>p.activation.effects.some(e=>(applies(p,target,e)||!p.recipientsKnown&&(e.targetType??1)!==1)&&moves.has(e.type)))
+    .filter(p=>!(p.activation.start===0&&reference?.metadata.skills[p.activation.referenceSkillId??p.activation.skillId]?.branches.find((b,i)=>(b.branchIndex??i)===p.activation.effectBranch)?.rawDuration!<0&&p.activation.effects.every(e=>[1,2,3,4,5,6,8,29].includes(e.type))));
+  const modifiers=otherMovement.map(other=>{
+    let unresolved=other.activation.effectiveEnd===null;
+    const terms:{type:number;value:number}[]=[];
+    for(const effect of other.activation.effects){
+      const type=effect.type,foreignUnknown=!other.recipientsKnown&&(effect.targetType??1)!==1;
+      if(!moves.has(type)||!foreignUnknown&&!applies(other,target,effect))continue;
+      if(foreignUnknown||![21,22,27,31].includes(type)){unresolved=true;continue;}
+      const value=effectValue(other.source,other.activation.referenceSkillId??other.activation.skillId,effect);
+      if(value===null)unresolved=true;else terms.push({type,value});
+    }
+    return {other,unresolved,terms};
+  });
+  const modeled=detail.intervals.filter(i=>i.kind==='rushed-boost'||i.kind.endsWith('-model'));
+  const guts=ctx?.stats.stats.guts.final;
+  return {ctx,hp,modifiers,status:statusSegments(modeled),duelAcceleration:guts==null?0:(160*guts)**.59*.0001,
+    hpAt:statusHpTimeline(detail.intervals),drain:ctx?hpDrain(ctx):null,
+    limits:ctx?movementLimits(ctx):null};
+}
+
+function evaluateImpact(race:Race,reference:ReferenceData|null,course:CourseReference|null,analysis:Pick<RaceAnalysis,'runners'>,proc:Proc,target:Runner,effects:Effect[],all:Proc[],plan:ReturnType<typeof impactPlan>,deferUtilization=false):SkillImpact {
   const a=proc.activation,stop=stopTime(race,target.id),end=a.effectiveEnd===null?null:Math.min(stop,a.effectiveEnd),scheduledDuration=a.effectiveDuration;
   const duration=scheduledDuration!==null&&target.finishTimeRaw!=null?Math.max(0,Math.min(a.effectiveEnd!,target.finishTimeRaw)-a.start):scheduledDuration,finishClippedDuration=scheduledDuration!==null&&duration!==null?Math.max(0,scheduledDuration-duration):0;
   const immune=a.simulatedRecipients===undefined&&proc.source.id!==target.id&&proc.source.teamGroup!=null&&target.teamGroup!=null&&proc.source.teamGroup===target.teamGroup;
-  const detail=analysis.runners[target.id],ctx=mechanicsContext(race,target,course,detail.statBreakdown,effectiveStrategyCode(target,detail.skillRows));
+  const detail=analysis.runners[target.id],{ctx}=plan;
   const resolved=effects.map(e=>({effect:e,value:effectValue(proc.source,a.referenceSkillId??a.skillId,e)}));
   const unknown=resolved.some(e=>e.value===null),laneOnly=effects.length>0&&effects.every(e=>[28,35].includes(e.type)),unsupported=!laneOnly&&effects.some(e=>![9,21,22,27,31].includes(e.type));
   const current=resolved.filter(e=>[21,22].includes(e.effect.type)).reduce((sum,e)=>sum+(e.value??0),0);
   const targetDelta=resolved.filter(e=>e.effect.type===27).reduce((sum,e)=>sum+(e.value??0),0),accelDelta=resolved.filter(e=>e.effect.type===31).reduce((sum,e)=>sum+(e.value??0),0);
   const hpFraction=resolved.filter(e=>e.effect.type===9).reduce((sum,e)=>sum+(e.value??0),0);
   const pureDirect=effects.length>0&&effects.every(e=>[21,22].includes(e.type));
-  const otherMovement=all.filter(p=>p!==proc&&p.activation.start<(a.effectiveEnd??a.start)&&((p.activation.effectiveEnd??stop)>a.start)&&p.activation.effects.some(e=>(applies(p,target,e)||!p.recipientsKnown&&(e.targetType??1)!==1)&&moves.has(e.type)))
-    .filter(p=>!(p.activation.start===0&&reference?.metadata.skills[p.activation.referenceSkillId??p.activation.skillId]?.branches.find((b,i)=>(b.branchIndex??i)===p.activation.effectBranch)?.rawDuration!<0&&p.activation.effects.every(e=>[1,2,3,4,5,6,8,29].includes(e.type))));
-  const overlap=otherMovement.length>0;
-  const unresolvedOther=otherMovement.some(p=>p.activation.effectiveEnd===null||p.activation.effects.some(e=>(applies(p,target,e)||!p.recipientsKnown&&(e.targetType??1)!==1)&&moves.has(e.type)&&(![21,22,27,31].includes(e.type)||effectValue(p.source,p.activation.referenceSkillId??p.activation.skillId,e)===null||!p.recipientsKnown&&(e.targetType??1)!==1)));
+  const modifiers=plan.modifiers.filter(({other:p})=>p!==proc&&p.activation.start<(a.effectiveEnd??a.start)&&(p.activation.effectiveEnd??stop)>a.start);
+  const overlap=modifiers.length>0;
   const reasons=new Set<string>();
-  const overlapsUnresolved=(p:Proc)=>p.activation.effectiveEnd===null||p.activation.effects.some(e=>(applies(p,target,e)||!p.recipientsKnown&&(e.targetType??1)!==1)&&moves.has(e.type)&&(![21,22,27,31].includes(e.type)||effectValue(p.source,p.activation.referenceSkillId??p.activation.skillId,e)===null||!p.recipientsKnown&&(e.targetType??1)!==1));
-  const boundaries=otherMovement.flatMap(p=>[p.activation.start,p.activation.effectiveEnd??stop]).filter(t=>t>a.start&&t<(end??a.start)).sort((a,b)=>a-b);
+  const boundaries=modifiers.flatMap(({other:p})=>[p.activation.start,p.activation.effectiveEnd??stop]).filter(t=>t>a.start&&t<(end??a.start)).sort((a,b)=>a-b);
   let observed={observedDistance:null as number|null,observedHpConsumed:null as number|null,observedHpRecovered:null as number|null};
+  const samples=trace(race,target.id),first=firstSampleAt(samples,a.start);
+  const beforeStart=samples[first-1],atStart=samples[first];
   let observationStart:number|null=null,observationEnd:number|null=null;
   if(end!==null&&end>a.start){observationStart=a.start;observationEnd=end;observed=observedWindow(race,target.id,a.start,end);}
-  else {const rows=trace(race,target.id),before=rows.filter(r=>r.time<a.start).at(-1),after=rows.find(r=>r.time>=a.start);if(before&&after){observationStart=before.time;observationEnd=after.time;observed=observedWindow(race,target.id,before.time,after.time);}}
+  else {const before=beforeStart,after=atStart;if(before&&after){observationStart=before.time;observationEnd=after.time;observed=observedWindow(race,target.id,before.time,after.time);}}
   let assessable=0,useful=0,distanceDelta=0,timeDelta=0,timeAssessed=0,hpDelta=0,hpAssessed=0,noEffectVelocity:number|null=null,lastSelf:number|null=null,freeWith:number|null=null,freeWithout:number|null=null,blockingAssessed=0,blockingLoss=0;
   const movement=effects.some(e=>[21,22,27,31].includes(e.type));
-  if(!immune&&!unknown&&!unsupported&&movement&&end!==null)for(let time=a.start;time<end-1e-6;){const finish=Math.min(end,time+1/15,boundaries.find(t=>t>time+1e-7)??end),dt=finish-time,p=atTime(race,target.id,time),q=atTime(race,target.id,finish);time=finish;
-    if(!pureDirect&&otherMovement.some(o=>active(o,finish-dt/2)&&overlapsUnresolved(o))){reasons.add('An overlapping movement effect cannot be modeled.');noEffectVelocity=null;freeWith=freeWithout=null;continue;}
-    if(!pureDirect&&directTransitionInBracket(race,target,finish-dt/2,all)){reasons.add('A speed-effect transition falls between recorded samples.');noEffectVelocity=null;freeWith=freeWithout=null;continue;}
+  const others={current:0,target:0,accel:0};
+  const cursor=!immune&&!unknown&&!unsupported&&movement?sampleCursor(race,target.id):null;
+  const edges=cursor&&!pureDirect?transitionFlags(race,target,all):null;
+  let boundary=0,previous=cursor?.at(a.start);
+  if(cursor&&end!==null)for(let time=a.start;time<end-1e-6;){
+    while(boundary<boundaries.length&&boundaries[boundary]<=time+1e-7)boundary++;
+    const finish=Math.min(end,time+1/15,boundaries[boundary]??end),dt=finish-time,mid=finish-dt/2;
+    const right=cursor.after(mid),p=previous,q=cursor.at(finish);
+    previous=q;time=finish;
+    let unresolved=false;
+    others.current=others.target=others.accel=0;
+    if(!pureDirect)for(let i=0;i<modifiers.length;i++){
+      const entry=modifiers[i];
+      if(!active(entry.other,mid))continue;
+      if(entry.unresolved){unresolved=true;break;}
+      for(let j=0;j<entry.terms.length;j++){
+        const term=entry.terms[j];
+        if(term.type===21||term.type===22)others.current+=term.value;
+        else if(term.type===27)others.target+=term.value;
+        else others.accel+=term.value;
+      }
+    }
+    if(unresolved){reasons.add('An overlapping movement effect cannot be modeled.');noEffectVelocity=null;freeWith=freeWithout=null;continue;}
+    if(edges&&edges[right]===1){reasons.add('A speed-effect transition falls between recorded samples.');noEffectVelocity=null;freeWith=freeWithout=null;continue;}
     if(!p||!q||p.speed===null||q.speed===null||p.distance===null||q.distance===null){reasons.add('Recorded speed or distance is missing.');noEffectVelocity=null;freeWith=freeWithout=null;continue;}
     if(!targetDelta&&!accelDelta){assessable+=dt;useful+=current!==0?dt:0;distanceDelta+=current*dt;const v=(p.speed+q.speed)/2;if(v-current>0){timeDelta+=-current/(v-current)*dt;timeAssessed+=dt;}hpAssessed+=dt;continue;}
     if(!ctx||p.hp===null||q.hp===null||p.hp<=0||q.hp<=0||p.blockFrontRunnerIndex==null||q.blockFrontRunnerIndex==null){reasons.add(!ctx?'Reference course or strategy inputs are missing.':p.hp===null||q.hp===null?'Recorded HP is missing.':p.hp<=0||q.hp<=0?'HP is depleted.':'Front-block state changes between samples.');noEffectVelocity=null;freeWith=freeWithout=null;continue;}
-    const others={current:0,target:0,accel:0};for(const other of otherMovement.filter(o=>active(o,finish-dt/2)))for(const e of other.activation.effects.filter(e=>applies(other,target,e))){const value=effectValue(other.source,other.activation.referenceSkillId??other.activation.skillId,e)??0;if([21,22].includes(e.type))others.current+=value;else if(e.type===27)others.target+=value;else if(e.type===31)others.accel+=value;}
     const dash=startDashStateAt(race,analysis,target.id,finish-dt);
-    const range=baselineTarget(ctx,p.distance),baseAccel=baseAcceleration(ctx,p.distance,Math.max(0,p.speed-current-others.current),dash===true);
-    if(!range||baseAccel===null){reasons.add('Reference stat or aptitude inputs are missing.');noEffectVelocity=null;freeWith=freeWithout=null;continue;}const duel=detail.intervals.some(i=>i.kind==='dueling-model'&&finish-dt/2>=i.start&&finish-dt/2<(i.end??i.start));
-    const duelAccel=duel&&ctx.stats.stats.guts.final!==null?(160*ctx.stats.stats.guts.final)**.59*.0001:0;
+    const {range,baseAccel}=plan.limits!(p.distance,dash===true);
+    if(!range||baseAccel===null){reasons.add('Reference stat or aptitude inputs are missing.');noEffectVelocity=null;freeWith=freeWithout=null;continue;}
+    const {duel,terms,paceDown}=plan.status(mid);
+    const duelAccel=duel?plan.duelAcceleration:0;
     const acceleration=Math.max(0,baseAccel+others.accel+duelAccel);
     // Early position-keeping is not directly recorded. The start dash is the
     // exception; its threshold is known, while later mid-race remains assessable.
     if(p.distance<ctx.course.distance*10/24&&dash!==true){reasons.add('Early position keeping is not recorded.');noEffectVelocity=null;freeWith=freeWithout=null;continue;}
     const self=p.speed-current-others.current,nextSelf=q.speed-current-others.current,change=(nextSelf-self)/dt;
-    const status=statusTarget(detail.intervals,finish-dt/2,range.max);if(status===null){reasons.add('Overlapping status models disagree.');noEffectVelocity=null;freeWith=freeWithout=null;continue;}
+    const status=terms?range.max*(terms.multiplier-1)+terms.sum:null;if(status===null){reasons.add('Overlapping status models disagree.');noEffectVelocity=null;freeWith=freeWithout=null;continue;}
     const normalMax=Math.min(30,range.max+status+others.target),normalMin=Math.min(30,range.min+status+others.target);
-    const block=frontBlockCapAt(race,target,finish-dt/2);
-    if(block.blocked){
+    // A clear left sample can only stay clear or become unknown
+    // between frames. Both cases skip the modeled blocker cap.
+    const block=right>0&&samples[right-1].sample.blockFrontRunnerIndex===-1?null:frontBlockCapAt(race,target,mid);
+    if(block?.blocked){
       if(block.cap===null||p.blockFrontRunnerIndex!==q.blockFrontRunnerIndex||nextSelf>block.cap+.15||nextSelf<block.cap-.25&&change<=.02){reasons.add('Blocker speed or geometry is unresolved.');noEffectVelocity=null;freeWith=freeWithout=null;continue;}
       if(targetDelta!==0&&block.cap>normalMin&&block.cap<normalMax+Math.max(0,targetDelta)){reasons.add('The block cap overlaps an unreported target range.');noEffectVelocity=null;freeWith=freeWithout=null;continue;}
       noEffectVelocity??=self;freeWith??=self;freeWithout??=self;
@@ -195,7 +295,7 @@ function evaluateImpact(race:Race,reference:ReferenceData|null,course:CourseRefe
       noEffectVelocity=without;lastSelf=nextSelf;assessable+=dt;blockingAssessed+=dt;blockingLoss+=Math.max(0,potential-delta)*dt;
       useful+=Math.abs(totalDelta)>.001?dt:0;distanceDelta+=totalDelta*dt;
       const actualTravel=(p.speed+q.speed)/2,counterTravel=actualTravel-totalDelta;if(counterTravel>0){timeDelta-=totalDelta/counterTravel*dt;timeAssessed+=dt;}
-      const fullHp=hpReference(ctx,withEffect,q.distance),withoutHp=hpReference(ctx,without,q.distance);if(fullHp!==null&&withoutHp!==null){hpDelta+=(fullHp-withoutHp)*statusHpFactor(detail.intervals,finish-dt/2,ctx.style)*dt;hpAssessed+=dt;}
+      const fullHp=plan.drain!(withEffect,q.distance),withoutHp=plan.drain!(without,q.distance);if(fullHp!==null&&withoutHp!==null){hpDelta+=(fullHp-withoutHp)*plan.hpAt(mid,ctx.style)*dt;hpAssessed+=dt;}
       continue;
     }
     freeWith=freeWithout=null;
@@ -205,7 +305,7 @@ function evaluateImpact(race:Race,reference:ReferenceData|null,course:CourseRefe
     if(accelerating&&accelDelta>0&&change<acceleration-.05&&nextSelf<normalMin+targetDelta-.08){reasons.add('Sampled acceleration differs from the reference.');noEffectVelocity=null;freeWith=freeWithout=null;continue;}
     noEffectVelocity??=self;
     if(noEffectVelocity<normalMax)noEffectVelocity=Math.min(normalMax,noEffectVelocity+acceleration*dt);
-    else noEffectVelocity=Math.max(normalMax,noEffectVelocity-referenceDeceleration(p.distance??Infinity,ctx.course.distance,detail.intervals.some(i=>i.kind==='pace-down-model'&&finish-dt/2>=i.start&&finish-dt/2<(i.end??i.start)))*dt);
+    else noEffectVelocity=Math.max(normalMax,noEffectVelocity-referenceDeceleration(p.distance??Infinity,ctx.course.distance,paceDown)*dt);
     const limit=Math.abs(targetDelta)+Math.abs(accelDelta)*(finish-a.start);
     let delta=nextSelf-noEffectVelocity;
     delta=targetDelta>=0&&accelDelta>=0?Math.max(0,Math.min(limit,delta)):targetDelta<=0&&accelDelta<=0?Math.min(0,Math.max(-limit,delta)):NaN;
@@ -216,17 +316,17 @@ function evaluateImpact(race:Race,reference:ReferenceData|null,course:CourseRefe
     if(targetDelta!==0&&accelDelta===0&&current===0&&self>=normalMin-.02&&self<=normalMax+.02){reasons.add('Exact target speed is not recorded.');noEffectVelocity=null;freeWith=freeWithout=null;continue;}
     lastSelf=nextSelf;assessable+=dt;useful+=effective?dt:0;const totalDelta=delta+current;distanceDelta+=totalDelta*dt;
     const without=(p.speed+q.speed)/2-totalDelta;if(without>0){timeDelta+=-totalDelta/without*dt;timeAssessed+=dt;}
-    const fullHp=hpReference(ctx,nextSelf,q.distance),withoutHp=hpReference(ctx,noEffectVelocity,q.distance);
-    if(fullHp!==null&&withoutHp!==null){hpDelta+=(fullHp-withoutHp)*statusHpFactor(detail.intervals,finish-dt/2,ctx.style)*dt;hpAssessed+=dt;}
+    const fullHp=plan.drain!(nextSelf,q.distance),withoutHp=plan.drain!(noEffectVelocity,q.distance);
+    if(fullHp!==null&&withoutHp!==null){hpDelta+=(fullHp-withoutHp)*plan.hpAt(mid,ctx.style)*dt;hpAssessed+=dt;}
   }
   if(immune)assessable=duration??0;
   if(laneOnly&&!unknown&&duration!==null){assessable=duration;useful=0;distanceDelta=0;timeDelta=0;timeAssessed=duration;}
   const complete=duration!==null&&Math.abs(assessable-duration)<1e-4,knownHp=detail.statBreakdown.startingHp.modeled;
   let instantHp:number|null=null;
-  const hpBefore=trace(race,target.id).filter(p=>p.time<a.start).at(-1)?.time??a.start,hpAfter=trace(race,target.id).find(p=>p.time>=a.start)?.time??a.start;
-  const sharedHpBracket=all.some(p=>p!==proc&&p.activation.start>hpBefore&&p.activation.start<=hpAfter&&p.activation.effects.some(e=>e.type===9&&(applies(p,target,e)||!p.recipientsKnown&&(e.targetType??1)!==1)));
+  const hpBefore=beforeStart?.time??a.start,hpAfter=atStart?.time??a.start;
+  const sharedHpBracket=plan.hp.some(p=>p!==proc&&p.activation.start>hpBefore&&p.activation.start<=hpAfter);
 
-  if(!immune&&!unknown&&!unsupported&&!sharedHpBracket&&hpFraction!==0&&knownHp!==null){const before=trace(race,target.id).filter(p=>p.time<a.start).at(-1)?.sample.hp??null;if(before!==null)instantHp=hpFraction<0?Math.min(before,-hpFraction*knownHp):-Math.min(Math.max(0,knownHp-before),hpFraction*knownHp);}
+  if(!immune&&!unknown&&!unsupported&&!sharedHpBracket&&hpFraction!==0&&knownHp!==null){const before=beforeStart?.sample.hp??null;if(before!==null)instantHp=hpFraction<0?Math.min(before,-hpFraction*knownHp):-Math.min(Math.max(0,knownHp-before),hpFraction*knownHp);}
   const instant= a.timingKind==='instant'&&!movement;
   const nominalHp=knownHp===null?null:Math.abs(hpFraction)*knownHp;
   const instantUtilization=instantHp!==null&&nominalHp!==null&&nominalHp>0?Math.min(1,Math.abs(instantHp)/nominalHp):null;
@@ -240,7 +340,7 @@ function evaluateImpact(race:Race,reference:ReferenceData|null,course:CourseRefe
   const entryWithout=noEffectVelocity??(!targetDelta&&!accelDelta?ownSelf:null);
   const entryWith=ownSelf===null?null:ownSelf+residual;
   const carryover=immune?unavailableCarryover('Reference team immunity',end,0):carryoverFor(race,target,analysis,a,ctx,entryWith,entryWithout,complete&&!unknown&&!unsupported);
-  let blockingDuration=0;const samples=trace(race,target.id);for(let i=1;i<samples.length;i++){const p=samples[i-1],q=samples[i];if(p.sample.blockFrontRunnerIndex!=null&&p.sample.blockFrontRunnerIndex>=0&&q.sample.blockFrontRunnerIndex!=null&&q.sample.blockFrontRunnerIndex>=0)blockingDuration+=Math.max(0,Math.min(end??a.start,q.time)-Math.max(a.start,p.time));}
+  let blockingDuration=0;for(let i=Math.max(1,first);i<samples.length&&samples[i-1].time<(end??a.start);i++){const p=samples[i-1],q=samples[i];if(p.sample.blockFrontRunnerIndex!=null&&p.sample.blockFrontRunnerIndex>=0&&q.sample.blockFrontRunnerIndex!=null&&q.sample.blockFrontRunnerIndex>=0)blockingDuration+=Math.max(0,Math.min(end??a.start,q.time)-Math.max(a.start,p.time));}
   if(pureDirect&&!unknown&&complete){blockingAssessed=blockingDuration;blockingLoss=0;}
   const recovery=hpFraction>0?recoveryTimingFor(race,target,analysis,a,instantHp===null?null:Math.max(0,-instantHp),nominalHp,course):null;
   const effectKind=immune||movement&&assessable>0||instantHp!==null?'estimated':'unknown';
@@ -288,9 +388,15 @@ export function skillImpactSummary(detail:RunnerAnalysis,skillId:number):SkillIm
 }
 export function populateSkillImpacts(race:Race,reference:ReferenceData|null,course:CourseReference|null,analysis:RaceAnalysis,deferOwnUtilization=false):void {
   const all=procsFor(race,analysis);analysis.debuffs=[];
+  const plans=new Map<Runner,ReturnType<typeof impactPlan>>();
+  function planFor(target:Runner){
+    let plan=plans.get(target);
+    if(!plan)plans.set(target,plan=impactPlan(race,reference,course,analysis,target,all));
+    return plan;
+  }
   for(const proc of all){const a=proc.activation,own=a.effects.filter(e=>(e.targetType??1)===1),foreign=a.effects.filter(harmful);
-    if(own.length)analysis.runners[proc.source.id].skillImpacts.push(evaluateImpact(race,reference,course,analysis,proc,proc.source,own,all,deferOwnUtilization));
-    if(foreign.length){analysis.debuffs.push({sourceRunnerId:proc.source.id,skillId:a.skillId,start:a.start,end:a.end,effectiveEnd:a.effectiveEnd,effectiveDuration:a.effectiveDuration,timingKind:a.timingKind,timingReason:a.timingReason,targetRunnerIds:a.targetRunnerIds,recipientsKnown:proc.recipientsKnown,simulatedRecipients:a.simulatedRecipients,effects:foreign,detail:a.simulatedRecipients?'Confirmed applied effects in the matched execution.':'Recorded skill activation and target-mask selection. A mask does not measure effect magnitude or prove immunity was absent; unknown recipients are never filled from a cone.'});for(const id of a.targetRunnerIds){const target=race.runners.find(r=>r.id===id);if(target)analysis.runners[id].receivedDebuffImpacts.push(evaluateImpact(race,reference,course,analysis,proc,target,a.simulatedRecipients?.[id]?.filter(harmful)??foreign,all));}}
+    if(own.length)analysis.runners[proc.source.id].skillImpacts.push(evaluateImpact(race,reference,course,analysis,proc,proc.source,own,all,planFor(proc.source),deferOwnUtilization));
+    if(foreign.length){analysis.debuffs.push({sourceRunnerId:proc.source.id,skillId:a.skillId,start:a.start,end:a.end,effectiveEnd:a.effectiveEnd,effectiveDuration:a.effectiveDuration,timingKind:a.timingKind,timingReason:a.timingReason,targetRunnerIds:a.targetRunnerIds,recipientsKnown:proc.recipientsKnown,simulatedRecipients:a.simulatedRecipients,effects:foreign,detail:a.simulatedRecipients?'Confirmed applied effects in the matched execution.':'Recorded skill activation and target-mask selection. A mask does not measure effect magnitude or prove immunity was absent; unknown recipients are never filled from a cone.'});for(const id of a.targetRunnerIds){const target=race.runners.find(r=>r.id===id);if(target)analysis.runners[id].receivedDebuffImpacts.push(evaluateImpact(race,reference,course,analysis,proc,target,a.simulatedRecipients?.[id]?.filter(harmful)??foreign,all,planFor(target)));}}
   }
   for(const runner of race.runners){const detail=analysis.runners[runner.id];detail.receivedDebuffTotals=contributionTotals(detail.receivedDebuffImpacts,'Recorded-mask incoming debuffs; model conditional on immunity and known effects');
     if(analysis.debuffs.some(d=>d.sourceRunnerId!==runner.id&&!d.recipientsKnown)){for(const key of ['observedDistance','observedHpConsumed','observedHpRecovered','modeledDistanceDelta','modeledTimeDelta','modeledHpDelta'] as const)detail.receivedDebuffTotals[key]=null;detail.receivedDebuffTotals.detail+=' Unreported recipient masks leave incoming totals unresolved.';}

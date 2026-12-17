@@ -9,6 +9,19 @@ export function replayFinishTime(runner: Runner): number | null {
 
 /** Positive behind first; negative ahead of second. Missing rivals stay unknown. */
 export function runnerGap(race: Race, samples: RunnerSample[], runnerId: string): number | null {
+  // The dense simulator field already follows runner order. Preserve the
+  // existing ID lookup for sparse or differently ordered recordings.
+  if(race.runners.length>=2&&samples.length===race.runners.length){
+    let own:number|undefined,other=-Infinity,aligned=true;
+    for(let i=0;i<samples.length;i++){
+      const row=samples[i];
+      if(row.runnerId!==race.runners[i].id||row.distance==null||!Number.isFinite(row.distance)){aligned=false;break;}
+      const d=race.distance==null?row.distance:Math.min(row.distance,race.distance);
+      if(row.runnerId===runnerId)own=d;
+      else other=Math.max(other,d);
+    }
+    if(aligned&&own!==undefined&&other!==-Infinity)return other-own;
+  }
   const positions = new Map(samples.map(sample => [sample.runnerId, sample.distance]));
   const own = positions.get(runnerId);
   if (own == null || !Number.isFinite(own) || race.runners.length < 2) return null;

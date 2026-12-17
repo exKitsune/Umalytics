@@ -1,3 +1,4 @@
+import {simulationLandmarks} from './effect-sampling';
 import type { Frame, Race, Runner } from './types';
 import type { CourseReference, ReferenceData } from './reference';
 import { aptitudeRank, distanceAptitude, statKeys } from './race-stats';
@@ -57,21 +58,28 @@ function initialInputs(race: Race, runner: Runner, course: CourseReference, refe
   for (const id of ids) {
     const definition = id == null ? null : reference.metadata.skills[id];
     if (!definition) { unresolved.add(1); unresolved.add(4); continue; }
-    // This value belongs to the passive being checked, not to whichever skill
-    // originally requested a shared condition timeline. Preserve bounded counts
-    // when a runner inventory or a foreign unique's identity is unresolved.
-    let countLow = 0, countHigh = 0;
-    for (const other of race.runners) {
-      if (other.skills === undefined) { countHigh++; continue; }
-      let found = false, possibleMatch = false;
-      for (const equipped of other.skills) {
-        const normalized = referenceEquippedSkillId(other, equipped.id);
-        if (normalized === id) found = true;
-        else if (normalized === null && (equipped.id === id || Number(`9${String(equipped.id).slice(1)}`) === id)) possibleMatch = true;
+    // Only passive branches can contribute to the initial stats. Scanning
+    // every other inventory is needed only by a same-skill condition.
+    if (!definition.branches.some(b => b.rawDuration < 0)) continue;
+    let skillValues = values;
+    if (definition.branches.some(b => b.rawDuration < 0 &&
+      (b.condition.includes('same_skill_horse_count') || b.precondition?.includes('same_skill_horse_count')))) {
+      // This value belongs to the passive being checked, not to whichever skill
+      // originally requested a shared condition timeline. Preserve bounded counts
+      // when a runner inventory or a foreign unique's identity is unresolved.
+      let countLow = 0, countHigh = 0;
+      for (const other of race.runners) {
+        if (other.skills === undefined) { countHigh++; continue; }
+        let found = false, possibleMatch = false;
+        for (const equipped of other.skills) {
+          const normalized = referenceEquippedSkillId(other, equipped.id);
+          if (normalized === id) found = true;
+          else if (normalized === null && (equipped.id === id || Number(`9${String(equipped.id).slice(1)}`) === id)) possibleMatch = true;
+        }
+        if (found) { countLow++; countHigh++; } else if (possibleMatch) countHigh++;
       }
-      if (found) { countLow++; countHigh++; } else if (possibleMatch) countHigh++;
+      skillValues = { ...values, same_skill_horse_count: { value: countLow === countHigh ? countLow : null, range: [countLow, countHigh] as [number, number] } };
     }
-    const skillValues = { ...values, same_skill_horse_count: { value: countLow === countHigh ? countLow : null, range: [countLow, countHigh] as [number, number] } };
     const active: number[] = [], possible: number[] = [];
     for (const [i, branch] of definition.branches.entries()) {
       if (branch.rawDuration >= 0) continue;
@@ -122,30 +130,35 @@ export function createLastSpurtCondition(race: Race, runner: Runner, course: Cou
   const values: StaticValues = { always: { value: 1 }, ...staticValues }, inputs = initialInputs(race, runner, course, reference, values);
   const distanceKey = course.distance <= 1400 ? 'short' : course.distance <= 1800 ? 'mile' : course.distance <= 2400 ? 'middle' : 'long';
   const rank = aptitudeRank(runner.aptitudes?.[distanceKey]), styleCoef = inputs.style == null ? null : ({ 1: .962, 2: .975, 3: .994, 4: 1, 5: .95 } as Record<number, number>)[inputs.style];
-  const rows = race.frames.map(frame => ({ time: frame.time, sample: frame.runners.find(r => r.runnerId === runner.id) }));
+  const slot = race.runners.indexOf(runner);
+  const sampleAt = (frame: Frame) => frame.runners[slot]?.runnerId === runner.id
+    ? frame.runners[slot] : frame.runners.find(r => r.runnerId === runner.id);
   const entry = course.distance * 2 / 3, decisions: { time: number; available: number; distance: number | null; hp: number | null; reason: string }[] = [];
-  for (let i = 1; i < rows.length; i++) {
-    const a = rows[i - 1], b = rows[i], ad = a.sample?.distance, bd = b.sample?.distance;
+  for (let i = simulationLandmarks(race,runner.id)?.late ?? 1; i < race.frames.length; i++) {
+    const a = race.frames[i - 1], b = race.frames[i], ad = sampleAt(a)?.distance, bd = sampleAt(b)?.distance;
     if (ad == null || bd == null || !(ad < entry && bd >= entry)) continue;
     const time = a.time + (entry - ad) / (bd - ad) * (b.time - a.time);
     const hpEvent = race.events.some(e => e.time > a.time && e.time <= b.time && e.skillId != null && reference.metadata.skills[referenceEquippedSkillId(runner, e.skillId) ?? e.skillId]?.branches.some(branch => branch.effects.some(effect => effect.type === 9)));
-    const hp = b.time - a.time <= 2 && a.sample?.hp != null && b.sample?.hp != null && !hpEvent ? a.sample.hp + (b.sample.hp - a.sample.hp) * (time - a.time) / (b.time - a.time) : null;
+    const ah = sampleAt(a)?.hp, bh = sampleAt(b)?.hp;
+    const hp = b.time - a.time <= 2 && ah != null && bh != null && !hpEvent ? ah + (bh - ah) * (time - a.time) / (b.time - a.time) : null;
     decisions.push({ time, available: time, distance: entry, hp, reason: hp === null ? 'Late-entry HP is missing, spans a long gap or shares an HP-event bracket.' : 'Late-entry HP interpolated within one retained bracket.' }); break;
   }
   for (const event of race.events.filter(e => (e.type === 3 || e.type === 'skill') && e.runnerId === runner.id && e.skillId != null && (e.params[2] !== -1 || e.time === 0))) {
     const definition = reference.metadata.skills[referenceEquippedSkillId(runner, event.skillId!) ?? event.skillId!];
     const branches = definition?.branches.filter((branch, i) => definition.branches.length === 1 || (branch.branchIndex ?? i) === event.params[3]);
     if (!branches?.some(branch => branch.effects.some(effect => effect.type === 9 && effect.rawValue > 0))) continue;
-    const post = rows.find(row => row.time >= event.time && row.sample?.distance != null && row.sample.distance >= entry);
     if (event.time < (decisions[0]?.time ?? Infinity)) continue;
+    const post = race.frames.find(frame => frame.time >= event.time && (sampleAt(frame)?.distance ?? -Infinity) >= entry);
     if (!post || post.time - event.time > 2) {
       decisions.push({ time: event.time, available: event.time, distance: null, hp: null, reason: 'Recovery recalculated the decision, but no retained post-event HP/distance sample is available within 2 s.' });
-    } else decisions.push({ time: event.time, available: post.time, distance: post.sample!.distance, hp: post.sample!.hp, reason: 'Recovery recalculation approximated by the first retained post-event HP/distance; drain within that bracket is unreported.' });
+    } else decisions.push({ time: event.time, available: post.time, distance: sampleAt(post)!.distance, hp: sampleAt(post)!.hp, reason: 'Recovery recalculation approximated by the first retained post-event HP/distance; drain within that bracket is unreported.' });
   }
   decisions.sort((a, b) => a.time - b.time);
   const calculated = new Map<typeof decisions[number], SpurtConditionValue>();
   return (frame: Frame): SpurtConditionValue => {
-    const decision = decisions.filter(d => d.time <= frame.time).at(-1);
+    let index = decisions.length - 1;
+    while (index >= 0 && !(decisions[index].time <= frame.time)) index--;
+    const decision = decisions[index];
     if (!decision) return unknown('No observed late-entry/recovery decision is available yet.');
     if (frame.time < decision.available) return unknown('Recovery decision falls before its retained post-event HP sample; no future sample is used.', decision.time);
     const cached = calculated.get(decision); if (cached) return cached;

@@ -80,6 +80,7 @@ function definitionEventId(race:Race,event:Race['events'][number]):number|null {
 function eventsFor(observation: ConditionObservation, race:Race, skillId?: number) {
   return [...observation.priorEvents, ...observation.sameTimeEvents.filter(e => {const id=definitionEventId(race,e);return skillId !== undefined && id!==null&&id < skillId;})];
 }
+const eventKeys = new Set(['activate_count_all', 'activate_count_start', 'activate_count_middle', 'activate_count_end_after', 'activate_count_later_half', 'activate_count_heal', 'is_activate_any_skill', 'is_used_skill_id', 'is_activate_other_skill_detail']);
 function eventValue(atom: Atom, observation: ConditionObservation, race: Race, options: ConditionContextOptions): PredicateValue | null {
   if(atom.key==='is_other_character_activate_advantage_skill'){
     let unknown=false;
@@ -91,8 +92,8 @@ function eventValue(atom: Atom, observation: ConditionObservation, race: Race, o
     }
     return{value:null,confidence:'proxy',reason:unknown?'A nearby other-runner activation has an unresolved effect branch.':'No recorded other-runner healing notification at this tick; absence of an internal notification is not proved.'};
   }
-  const events = eventsFor(observation, race, options.skillId), eventKeys = new Set(['activate_count_all', 'activate_count_start', 'activate_count_middle', 'activate_count_end_after', 'activate_count_later_half', 'activate_count_heal', 'is_activate_any_skill', 'is_used_skill_id', 'is_activate_other_skill_detail']);
   if (!eventKeys.has(atom.key)) return null;
+  const events=eventsFor(observation,race,options.skillId);
   if (atom.key === 'is_activate_any_skill') {
     const definitionId=(e:Race['events'][number])=>definitionEventId(race,e);
     const sameTick=observation.sameTimeEvents.some(e=>options.skillId!==undefined&&definitionId(e)!==null&&definitionId(e)!<options.skillId);
@@ -198,7 +199,26 @@ function checkAtom(atom: Atom | null, observation: ConditionObservation | null, 
 }
 function evaluate(expression: Expression, observation: ConditionObservation | null, statics: Record<string, PredicateValue>, race: Race, course: CourseReference | null,
   options: ConditionContextOptions, eligibility: boolean, checks?: Checks) {
-  return logic(expression.map(group => {const viewer=group.filter((a):a is Atom=>a!==null&&a.key==='remain_distance_viewer_id');return [...group.filter(a=>a?.key!=='remain_distance_viewer_id').map(atom => checkAtom(atom, observation, statics, race, course, options, eligibility, checks)),...(viewer.length?[viewerClause(viewer,observation,eligibility,checks)]:[])];}));
+  // Preserve three-valued AND/OR. Evidence collection visits all predicates
+  // in order, even when the truth value of a group is already determined.
+  let result:boolean|null=false;
+  for(const group of expression){
+    let state:boolean|null=true,viewer:Atom[]|undefined;
+    for(const atom of group){
+      if(atom?.key==='remain_distance_viewer_id'){(viewer??=[]).push(atom);continue;}
+      const hit=checkAtom(atom,observation,statics,race,course,options,eligibility,checks);
+      if(hit===false){state=false;if(!checks)break;}
+      else if(hit===null&&state===true)state=null;
+    }
+    if(viewer){
+      const hit=viewerClause(viewer,observation,eligibility,checks);
+      if(hit===false)state=false;
+      else if(hit===null&&state===true)state=null;
+    }
+    if(state===true){if(!checks)return true;result=true;}
+    else if(state===null&&result===false)result=null;
+  }
+  return result;
 }
 function reconstructedTimer(key: string): boolean {
   return /continuetime$/.test(key) || /_near_lane_time(_set\d+)?$/.test(key) || key === 'overtake_target_time' || key === 'overtake_target_no_order_up_time';
@@ -253,6 +273,7 @@ export function evaluateSkillConditions(race: Race, runner: Runner, course: Cour
   const branches = skill.branches.map((branch, index): BranchConditionEvaluation => {
     const options={...evaluationOptions,branchIndex:branch.branchIndex??index};
     const condition = parse(branch.condition), precondition = parse(branch.precondition ?? ''), atoms = [...condition.flat(), ...precondition.flat()];
+    const noPrecondition=precondition.length===1&&!precondition[0].length;
     const unique = [...new Map(atoms.filter((a): a is Atom => a !== null).map(a => [a.text, a])).values()];
     const predicates: PredicateExplanation[] = unique.map(atom => { const m = conditionMechanic(atom.key),issue=predicateSupportIssue(atom.key,atom.op,atom.value), inCondition = condition.flat().some(a => a?.text === atom.text), inPrecondition = precondition.flat().some(a => a?.text === atom.text); return { expression: atom.text, key: atom.key, meaning: m ? explainConditionPredicate(atom.text, race.runners.length) : 'Meaning not established.', mechanicsState: issue?'partial':m?.mechanics ?? 'unsupported', observation: m?.observation ?? 'hidden', limitation: issue??m?.limitation ?? null,
       role: inCondition && inPrecondition ? 'both' : inPrecondition ? 'precondition' : 'condition' }; });
@@ -269,13 +290,13 @@ export function evaluateSkillConditions(race: Race, runner: Runner, course: Cour
     let preconditionWitness: Checks | null = initialPre === true ? { observations: new Set(), proxies: new Set(), missingInputs: new Set(), hiddenState: new Set() } : null;
     if (!impossible && staticOnly && initialCondition === true && initialPre === true) { actualOpportunities = 1; opportunities = 1; firstOpportunity = 0; witnessedOpportunity = true; evaluate(condition, null, statics, race, course, options, false, checks); evaluate(precondition, null, statics, race, course, options, false, checks); }
     else if (!impossible) for (const observation of timeline) {
-      if (evaluate(precondition, observation, statics, race, course, options, false) === true) {
+      if (!noPrecondition && evaluate(precondition, observation, statics, race, course, options, false) === true) {
         actualPre = true;
         const witness: Checks = { observations: new Set(), proxies: new Set(), missingInputs: new Set(), hiddenState: new Set() };
         evaluate(precondition, observation, statics, race, course, options, false, witness);
         if (!preconditionWitness || !witness.proxies.size && !witness.missingInputs.size && !witness.hiddenState.size) preconditionWitness = witness;
       }
-      if (evaluate(precondition, observation, statics, race, course, options, true) === true) {
+      if (!eligiblePre && evaluate(precondition, observation, statics, race, course, options, true) === true) {
         eligiblePre = true;
         if (!eligiblePreContextChosen) { eligiblePreContextChosen = true; eligiblePreContext = observation; }
       }
@@ -285,13 +306,14 @@ export function evaluateSkillConditions(race: Race, runner: Runner, course: Cour
         evaluate(condition, observation, statics, race, course, options, false, witness);
         if (!witness.proxies.size && !witness.missingInputs.size && !witness.hiddenState.size && preconditionWitness && !preconditionWitness.proxies.size && !preconditionWitness.missingInputs.size && !preconditionWitness.hiddenState.size) witnessedOpportunity = true;
       }
-      if (eligiblePre && evaluate(condition, observation, statics, race, course, options, true) === true) {
+      const candidate=evaluate(condition, observation, statics, race, course, options, true, checks);
+      if (eligiblePre && candidate === true) {
         // Keep earliest-opportunity timing; explain a sampled coherent candidate
         // in preference to an earlier inserted/interpolated proxy.
         if (firstOpportunity === null || candidateContext?.interpolated && !observation.interpolated) { candidateContext = observation; candidatePreContext = eligiblePreContext; }
         opportunities++; firstOpportunity ??= observation.time;
       }
-      evaluate(condition, observation, statics, race, course, options, true, checks); evaluate(precondition, observation, statics, race, course, options, true, checks);
+      if(!noPrecondition)evaluate(precondition, observation, statics, race, course, options, true, checks);
     }
     if (!timeline.length || impossible) { evaluate(condition, null, statics, race, course, options, false, checks); evaluate(precondition, null, statics, race, course, options, false, checks); }
     const covered = { ...options, coverRandom: true };
@@ -299,13 +321,13 @@ export function evaluateSkillConditions(race: Race, runner: Runner, course: Cour
     if (coveredClear) {
       let pre = evaluate(precondition, null, statics, race, course, covered, true) === true;
       for (const observation of timeline) {
-        if (evaluate(precondition, observation, statics, race, course, covered, true) === true) pre = true;
+        if (!pre && evaluate(precondition, observation, statics, race, course, covered, true) === true) pre = true;
         const result = pre ? evaluate(condition, observation, statics, race, course, covered, true) : false;
         if (result === true) {
           coveredHit = true;
           const witness: Checks = { observations: new Set(), proxies: new Set(), missingInputs: new Set(), hiddenState: new Set() };
           evaluate(condition, observation, statics, race, course, covered, true, witness);
-          if (pre) evaluate(precondition, observation, statics, race, course, covered, true, witness);
+          if (!noPrecondition) evaluate(precondition, observation, statics, race, course, covered, true, witness);
           if (!witness.proxies.size && !witness.missingInputs.size && !witness.hiddenState.size) firmHit = true;
         } else if (result !== false) coveredClear = false;
       }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { projectSimulation } from '../src/simulation/project';
+import { projectSimulation, projectWithTrace, ProjectionWorkspace } from '../src/simulation/project';
 import { attachPrepared } from '../src/analysis/prepared';
 import { motionFor } from '../src/data/motion-analysis';
 import { metricsForSkill } from '../src/data/skill-metrics';
@@ -38,6 +38,20 @@ events.push(event('skill-definition',1,{condition:'phase==0',precondition:''},'7
 report.simulation.capabilities.hiddenState='simulated_trace';
 for(const row of motion)row[m.conservePower]=.4;
 report.simulation.modeled={results:runners.map((_,i)=>({finishOrder:i,finishTime:2+i*.1,finishTimeRaw:2+i*.1,startDelayTime:.03,actualLastSpurtStartDistance:70})),frames:[0,1,2,2.1].map(t=>({t,horses:runners.map((_,i)=>({pos:t*50-i,speed:20+i,hp:500-t*50,lane:i*.1,temptationMode:0,blockFrontHorseIndex:-1}))})),skillEvents:[{horseIndex:0,skillId:123,t:0,duration:1}],decisionTrace:{schema:TRACE_SCHEMA,complete:true,dropped:0,events,motion,motionColumns:[]}};
+// Only the serial projection borrows storage. Check reset of optional
+// fields, frame counts and runner identity when a second request is shorter.
+const workspace=new ProjectionWorkspace();
+const borrowed=projectWithTrace(original,report,null,workspace,[])!;
+const previous=borrowed.value.race.frames[1].runners[0];
+const shorter=structuredClone(report);
+shorter.simulation.modeled.frames.pop();
+delete shorter.simulation.modeled.frames[1].horses[0].hp;
+const reused=projectWithTrace(original,shorter,null,workspace,[])!;
+assert.equal(reused.value.race.frames[1].runners[0],previous);
+assert.equal(previous.hp,null);
+assert.deepEqual(reused.value.race.frames,projectSimulation(original,shorter,null)!.race.frames);
+shorter.simulation.capabilities.hiddenState='unavailable';
+assert.equal(projectWithTrace(original,shorter,null,workspace,[]),null);
 const result=projectSimulation(original,report,null)!;assert.ok(result);attachPrepared(result);
 assert.equal(JSON.stringify(original),snapshot,'Original capture and export source must remain untouched');
 assert.equal(result.race.frames[1].runners[0].speed,20,'Replay uses engine output, not recorded or inferred values');
@@ -324,6 +338,12 @@ const roundTrip=restoreDashboard(JSON.parse(JSON.stringify(packDashboard(structu
 assert.deepEqual(roundTrip.runners.r0.motion.samples,JSON.parse(JSON.stringify(result.runners.r0.motion.samples)),'Compact snapshots retain exact simulator motion and missing values.');
 assert.deepEqual(roundTrip.analysis.runners.r0.samples,JSON.parse(JSON.stringify(result.analysis.runners.r0.samples)));
 assert.deepEqual(roundTrip.runners.r0.speedChanges,result.runners.r0.speedChanges,'Compact explanations must retain every label, number and boundary.');
+// Cloning drops the original tick metadata. Also exercise direct packing in
+// the service worker, where numeric fragments bypass the general text encoder.
+const direct=projectSimulation(original,report,null)!;
+const exactExplanations=structuredClone(direct.runners.r0.speedChanges);
+const directPacked=restoreDashboard(JSON.parse(JSON.stringify(packDashboard(direct))),true);
+assert.deepEqual(directPacked.runners.r0.speedChanges,exactExplanations);
 const special=structuredClone(result);
 special.runners.r0.speedChanges=[{start:1,end:2,from:0,to:1,reasons:[{label:'技能 +1.000 / -0.00 · \u0001n 12',evidence:'simulated',start:1.2,end:1.8,detail:'tick 01 +0.0000; -2.50; 1e-9 · \u0001e'}]}];
 const lazy=restoreDashboard(JSON.parse(JSON.stringify(packDashboard(structuredClone(special)))),true);

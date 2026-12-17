@@ -297,3 +297,266 @@ share the optimized preparation path; complete updater duration was not measured
 here. Frozen-runtime extraction and collector/proxy initialization still dominate
 cold starts. Full native checks also passed frontend loading, argument/environment
 forwarding, migration, repeated-launch no-write behavior and owned shutdown.
+
+## Simulator batches and saved races (2026-12-17)
+
+Measured on Windows with a Ryzen 7 7800X3D (8 cores, 16 logical processors),
+Node 22.23.4 and headless Edge. The baseline was the same simulator with the
+Hakuraku picker and team limit, before the performance changes. Each run
+started a new local service with a clean analysis cache. Windows file caches
+were left alone.
+
+| Workload | Before | After | Speedup |
+| --- | ---: | ---: | ---: |
+| 500 races, 10 runners including two rotating Hakuraku teams | 150.430 s | 26.702 s | 5.63x |
+| 500 races, three fixed teams of three | 128.411 s | 23.599 s | 5.44x |
+| 10 verified recordings, initial dashboard analysis | 14.334 s | 9.759 s | 1.47x |
+| 14 inferred recordings, initial dashboard analysis | 18.538 s | 9.806 s | 1.89x |
+
+### What the measurements cover
+
+For each simulator pair, import the same seeded 2,000 m Nakayama setup with
+the same local Hakuraku pool. Time the Run click through the Individual races
+count reaching 500. This includes worker startup, simulation, skill summaries,
+persistence, polling and UI updates. Opening a detailed replay and running
+the separate automatic win-impact job happen outside this interval. The
+batch speedup depends on available cores and does not predict latency for
+one race.
+
+For each recording set, process the same uncached races sequentially in the
+foreground. Sum the service time from identifying each race through saving
+its dashboard. The first race includes worker startup. Browser rendering is
+excluded. Reopening cached results is a different workload.
+
+All 1,000 stored run summaries matched exactly by run index, including the
+seeds, gates, moods, opponent draws, finish times and skill results. All 24
+dashboard payloads matched after expanding the compact columns and excluding
+the build-specific authorization object. The recordings and team data stay
+local.
+
+### Where the time went
+
+- The simulator prepares stable runner inputs once per worker and shares
+  immutable reference data across the batch. It uses one worker pair per
+  two logical processors, capped at eight pairs. Compact binary frames pass
+  directly to analysis, which validates and reads compact decisions once.
+- Both paths reuse course geometry, sampled motion and physics calculations.
+  Skill comparisons use numeric columns and skip stretches where both
+  trajectories are identical. They continue through any recovery after a
+  skill expires. Full replay charts are built when opening a race.
+- Saved races wait for the simulation service to signal completion. They
+  still check recording identity and engine integrity before using the result.
+  Compact columns avoid sending repeated samples. The browser decompresses
+  dashboards as a stream where supported.
+
+The optimizer's finish-order-only mode cannot supply the replay and skill
+evidence required here. These measurements use the full race engine.
+
+## Motion analysis and dashboard follow-up (2026-12-17)
+
+The baseline for this pass is the **previous review build** with the
+optimizer's worker pool, the Hakuraku picker, compact traces and the
+first round of performance changes above. Both builds in this comparison
+include the 0.3.0 changes and use the same local engine and reference data.
+
+### What changed
+
+- The result tabs calculate runner skill and metric tables on first use.
+  Reading starting HP no longer builds the rest of those tables.
+- The setup view preloads the selected rotating opponent pools from local
+  storage. The service shares concurrent reads and rechecks the file stamp,
+  reference fingerprint and selected pool before drawing teams.
+- Batch summaries skip detailed explanations and panel data. A request for
+  an individual race builds the complete dashboard for that seed.
+- Each GlobalSim v77 worker encodes skill data once per skill. Each request
+  includes the skills equipped across its entire field. Older profiles keep
+  their existing input format.
+- A verified recording can reuse the reference data already checked for its
+  engine configuration. Loading a different configuration requires a fresh
+  check. The recording identity and engine checks still apply.
+
+For matched movement, the worker reuses numeric buffers and recorded inputs
+across alternate paths. A direct removal starts at the first affected
+tick. The calculation continues past expiry until both the constrained and
+free speeds match again. Status comparisons share a baseline that preserves
+the original rounding. The detailed view still includes HP, acceleration,
+terrain, blocking, carryover and skill attribution.
+
+For inferred movement, each runner has one schedule of recorded samples,
+physics ticks and effect boundaries. Adjacent instants with equivalent
+inputs share a target and acceleration within a single scenario. The
+integrator still advances every original step. An alternate path can reuse
+the baseline only after all three internal speed estimates and start-dash
+states agree. Starts without reported ends keep their possible contribution
+windows. Missing history still breaks a trajectory. For sparse recordings
+the worker skips target calculations when the required inputs are absent.
+It uses the recorded sample times to locate the next usable interval.
+
+### Motion timings
+
+| Workload | Previous review | Current | Speedup |
+| --- | ---: | ---: | ---: |
+| Simulator summary, rotating teams | 134.47 ms | 22.39 ms | 6.01× |
+| Simulator summary, fixed teams | 113.00 ms | 20.54 ms | 5.50× |
+| Simulator, detailed replay | 352.57 ms | 57.15 ms | 6.17× |
+| Races, short verified replay | 128.05 ms | 29.89 ms | 4.28× |
+
+The motion timer surrounds the awaited `enrichSimulation` call, including
+local skills, HP, status modes and traffic. It excludes GlobalSim execution,
+decoding, projection, serialization and rendering. Two workers using the
+production Node options consumed identical precomputed packets, one worker
+at a time. The order alternated on every request and the second repeat
+reversed the starting order.
+
+Each of three repeats started fresh workers with 18 warm-up requests apiece.
+Each repeat timed 120 distinct seeded packets per batch setup, 40 detailed
+race packets, and five short verified replays cycled six times. Times are
+arithmetic means. Speedups divide the total time before by the total after.
+
+Short verified replays fell below 5× for this pass. To measure both rounds
+together, we also ran the original implementation with the same 0.3.0
+changes using the verified replay protocol above. The average fell from
+479.80 ms to 30.31 ms (15.83×). All 90 timed dashboards matched after
+expanding the compressed columns. This comparison used a separate run.
+
+Five complete 1,200 m recordings with nine runners each exercised the
+offline inference path. All five had full target-speed coverage. Preparing
+the runners after base analytics (including modes, skills, spurt and speed
+explanations) averaged 3,337.32 ms before and 437.04 ms after (7.64×).
+Each of three repeats used a fresh process per build for the five files,
+reversing the build order on the middle repeat. Every dashboard matched.
+
+In a separate pass on the 14 sparse recordings in the Races set, this
+stage averaged 212.87 ms before and 40.80 ms after (5.22×). Each of
+three paired runs used 12 warm-ups per worker and measured the 14 recordings
+twice. All 84 dashboards matched.
+
+For the standalone `scripts/analyze-motion.ts` report, a fresh Node
+process per complete recording averaged 3,254.02 ms before and 583.71 ms
+after (5.57×) for motion, skills and totals after base analytics. Including
+startup, imports, base analytics and report output, the bundled CLI averaged
+4.81 s before and 2.26 s after. All five reports matched byte for byte.
+The input hashes stayed the same.
+
+A separate cold-start check switched among ten courses with 60 seeds,
+field sizes from one to ten, all four ground conditions, low and high
+stamina and a runner with no skills. With no warm-up requests, average
+motion time fell from 124.86 to 31.33 ms for summaries (3.98×) and from
+227.57 to 54.91 ms for detailed replays (4.14×). The speedup depends on
+batch size, available recording data and how long each worker stays warm.
+Other local jobs shared the CPU during these tests. Compare workloads
+within a pair. Elapsed times from different sessions can vary.
+
+Across both rounds of optimization, the same 60 cold-start seeds went
+from 668.95 to 33.81 ms for summaries (19.79×) and from 697.26 to 43.15 ms
+for detailed replays (16.16×). Both workers received the same modeled
+inputs and binary frames. All 60 summaries and all 60 dashboards matched
+the original implementation after expanding the compressed columns.
+
+### Reproduce the offline motion measurement
+
+Run this command in each checkout using the same capture files in the same
+order. When testing an older checkout, copy just the benchmark script to
+its `scripts` directory first. For cold process timings use `--repeat 1`
+and start the command again for each pass.
+
+```sh
+node --import tsx scripts/benchmark-motion.ts --repeat 3 race1.json race2.json
+```
+
+The benchmark leaves captures untouched. It reports base
+analytics and subsequent motion preparation separately, excluding file
+import, course resolution and output hashing. Each pass imports fresh
+race objects. It checks a SHA-256 digest of the prepared runners across
+passes. Use `--reference-dir` with the same directory on both sides if
+comparing checkouts with different catalogs. On the five complete recordings,
+the digest for all 45 runners matched across both review builds.
+
+### Complete workflows
+
+These fresh runs used the same local inputs and cache conditions as the
+first round. The simulator timer runs from clicking Run to seeing all 500
+results in the browser. The Races times sum individual service requests through
+saving the dashboards.
+
+| Workload | Previous review | Current | Speedup |
+| --- | ---: | ---: | ---: |
+| 500 races with rotating Hakuraku teams | 47.131 s | 19.316 s | 2.44× |
+| 500 races with fixed teams | 30.202 s | 16.755 s | 1.80× |
+| 10 verified recordings, initial dashboard analysis | 10.335 s | 8.801 s | 1.17× |
+| 14 inferred recordings, initial dashboard analysis | 9.970 s | 7.537 s | 1.32× |
+
+Relative to the initial UI timings at the start of the performance work
+(150.430 s and 128.411 s), the two new 500-race runs were 7.79× and 7.66×
+faster respectively. These earlier measurements were from separate runs.
+During the paired runs, the peak combined working set of the simulation
+and analysis workers fell from 4,278 to 2,628 MiB for rotating teams and
+from 3,979 to 2,582 MiB for fixed teams. Sampling ran every half second.
+
+All 1,000 stored summaries matched the prior review and the initial benchmark
+by run index. All 24 normal dashboard payloads matched after expanding the
+columns and excluding the build-specific authorization object. End-to-end
+dashboard timing includes the recording, engine and reference checks,
+projection, packing and persistence.
+
+All 720 timed batch responses matched. All 120 detailed Simulator results
+and 90 verified results also matched the prior worker. The cold-start
+check matched all 60 summaries and all 60 detailed dashboards.
+
+We compared each alternate path with a fresh full trajectory, including
+constrained and unconstrained interval speeds, acceleration ranges,
+targets, reasons and current-speed adjustments. Across
+five complete recordings, 1,015 alternate trajectories matched at all
+951,733 samples. Specialized midpoint calculations also matched 295,825
+direct evaluations of the full equations. Comparisons used exact values,
+including finish times and skill contributions.
+
+## Opening races in the desktop dashboard
+
+Two paired Edge runs compared the prior review with this update. Each run
+opened the same 10 verified and 14 inferred races, then reopened the saved
+dashboards in a fresh browser context with the same desktop service. The
+runs used opposite build orders. Background race analysis was disabled
+to keep the first pass uncached. The library was open for 1.9 seconds
+before the first click, allowing the new worker to start during browsing.
+
+Timing starts at the click and ends one animation frame after the selected
+race has a replay canvas and the loading placeholder disappears. These
+times include service checks and the first visible charts. They exclude
+application launch, pauses between clicks and charts opened later.
+
+| Operation | Prior review | Updated | Speedup |
+| --- | ---: | ---: | ---: |
+| First uncached click, mean of two runs | 2.208 s | 1.334 s | 1.66× |
+| Uncached race, mean of 48 clicks | 843 ms | 626 ms | 1.35× |
+| Saved race, mean of 48 clicks | 178 ms | 93 ms | 1.91× |
+| Switching back to an in-memory race, mean of 16 clicks | 32 ms | 27 ms | 1.19× |
+
+The sum of the 24 saved opens averaged 4.26 s before and 2.23 s after.
+The first saved open in each fresh browser averaged 456 ms before and
+315 ms after, including loading shared references. A worker message timing
+that ends after the dashboard handler runs also includes chart preparation
+and rendering. It cannot isolate browser transfer cost.
+
+Saved charts use exact binary doubles in long numeric columns, with one
+JSON section per runner. The browser transfers the decompressed buffer
+and decodes chart sections on demand. Preparing field summaries in the
+worker lets the table render without opening every trajectory. Expanded
+dashboards matched on all 24 races after excluding build authorization
+and checking the new summaries separately against the original calculations.
+The combined compressed size fell from 29,486,491 to 27,145,676 bytes.
+
+The desktop service preloads one display worker and the current reference
+catalog when a window polls health. It evaluates no race purely to warm
+up. Windows can promote the live process for an interactive request.
+The service checks resident memory once after 60 seconds without analysis
+and replaces a worker still above 256 MiB while the window is active.
+After two minutes without a window heartbeat or worker activity it
+releases the process. The threshold applies to idle memory only.
+
+In a separate Windows run over the same 24 recordings, the display worker
+used 97 MiB after prewarming, peaked at 652 MiB during analysis and
+settled at 176 MiB. The same process survived the idle memory check.
+Its CPU time did not increase measurably over the final 40 idle seconds.
+A separate check confirmed release about 120 seconds after the window
+closed. These measurements cover the analysis worker alone.

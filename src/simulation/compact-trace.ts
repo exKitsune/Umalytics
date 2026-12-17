@@ -11,43 +11,86 @@ const finite=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v);
 const same=(a:unknown,b:number[])=>Array.isArray(a)&&a.length===b.length&&a.every((v,i)=>v===b[i]);
 
 /** Expand exact ticks for the existing calculations. No state interpolation,
- * formula reconstruction or changes to the immutable wire payload. */
-export function expandTrace(input:unknown):DecisionTrace {
+ * formula reconstruction or changes to the immutable wire payload.
+ * A serial service worker may lend rows until its next call. A borrowed
+ * trace never enters the decoded trace cache or a stored dashboard. */
+export function expandTrace(input:unknown,runners?:number,scratch?:number[][]):DecisionTrace {
   const t=input as Record<string,any>;
+  if(runners!==undefined&&!integer(runners,1,64))invalid();
   if(t?.schema!==COMPACT_TRACE_SCHEMA)return input as DecisionTrace;
-  const saved=cache.get(t);if(saved)return saved;
+  const saved=!scratch&&runners===undefined&&cache.get(t);if(saved)return saved;
   const n=t.motionCount,encoded=t.motionData;
   if(t.complete!==true||t.dropped!==0||!integer(n,1,100000)||t.motionEncoding!=='f64le-base64'||!same(t.motionIndices,core)||!same(t.stateIndices,states))invalid();
   const length=n*core.length*8;
-  if(typeof encoded!=='string'||encoded.length!==4*Math.ceil(length/3)||!/^[A-Za-z0-9+/]*={0,2}$/.test(encoded))invalid();
+  const maxRunner=(runners??64)-1;
   let bytes:Uint8Array;
-  try{bytes=typeof Buffer!=='undefined'?Buffer.from(encoded,'base64'):Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));}catch{invalid();}
+  if(typeof encoded!=='string'||encoded.length!==4*Math.ceil(length/3))invalid();
+  try{
+    if(typeof Buffer!=='undefined'){
+      // Node accepts whitespace and malformed padding. Require the exact
+      // standard encoding and use the native base64 implementation both ways.
+      const decoded=Buffer.from(encoded,'base64');
+      if(decoded.length!==length||decoded.toString('base64')!==encoded)invalid();
+      bytes=decoded;
+    }else{
+      if(!/^[A-Za-z0-9+/]*={0,2}$/.test(encoded))invalid();
+      bytes=Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));
+    }
+  }catch{invalid();}
   if(bytes!.byteLength!==length)invalid();
   const view=new DataView(bytes!.buffer,bytes!.byteOffset,bytes!.byteLength);
-  if(!Array.isArray(t.strings)||t.strings.length>100000||t.strings.some((s:unknown)=>typeof s!=='string')||t.strings.reduce((n:number,s:string)=>n+s.length,0)>2*1024*1024||!Array.isArray(t.events)||t.events.length>250000||!Array.isArray(t.states)||t.states.length>100000)invalid();
+  if(!Array.isArray(t.strings)||t.strings.length>100000||t.strings.some((s:unknown)=>typeof s!=='string')
+    ||t.strings.reduce((n:number,s:string)=>n+s.length,0)>2*1024*1024
+    ||!Array.isArray(t.events)||!t.events.length||t.events.length>250000
+    ||!Array.isArray(t.states)||t.states.length>100000)invalid();
   let previous=0,observations=0;
+  const max=Number.MAX_SAFE_INTEGER,lastString=t.strings.length-1;
   const events:DecisionEvent[]=t.events.map((r:unknown[])=>{
-    if(!Array.isArray(r)||r.length!==13||r.slice(0,7).some(v=>!finite(v)||v<0)||!integer(r[0],previous+1,Number.MAX_SAFE_INTEGER)||!integer(r[1],r[0],Number.MAX_SAFE_INTEGER)||Number(r[3])-Number(r[2])+1!==r[6]||Number(r[5])<Number(r[4])||r[7]!==null&&!integer(r[7],0,63)||![8,9,11].every(i=>integer(r[i],0,t.strings.length-1))||!integer(r[10],0,Number.MAX_SAFE_INTEGER)||!r[12]||typeof r[12]!=='object'||Array.isArray(r[12]))invalid();
-    previous=Number(r[0]);observations+=Number(r[6]);
-    return {sequence:r[0],lastSequence:r[1],tick:r[2],lastTick:r[3],time:r[4],lastTime:r[5],count:r[6],horseIndex:r[7],stage:t.strings[Number(r[8])],skillId:t.strings[Number(r[9])],detail:r[10],kind:t.strings[Number(r[11])],data:r[12]} as DecisionEvent;
+    if(!Array.isArray(r)||r.length!==13)invalid();
+    const [sequence,lastSequence,tick,lastTick,time,lastTime,count,horseIndex,stage,skill,detail,kind,data]=r;
+    if(!integer(sequence,previous+1,max)||!integer(lastSequence,sequence,max)
+      ||!integer(tick,0,max)||!integer(lastTick,tick,max)||!integer(count,1,max)||lastTick-tick+1!==count
+      ||!finite(time)||time<0||!finite(lastTime)||lastTime<time
+      ||horseIndex!==null&&!integer(horseIndex,0,maxRunner)||!integer(detail,0,max)
+      ||!integer(stage,0,lastString)||!integer(skill,0,lastString)||!integer(kind,0,lastString)
+      ||!data||typeof data!=='object'||Array.isArray(data))return invalid();
+    previous=sequence;
+    observations+=count;
+    return {sequence,lastSequence,tick,lastTick,time,lastTime,count,horseIndex,stage:t.strings[stage],
+      skillId:t.strings[skill],detail,kind:t.strings[kind],data} as DecisionEvent;
   });
   const histories=new Map<number,number[][]>();
   for(const r of t.states){
-    if(!Array.isArray(r)||r.length!==12||!r.every(finite)||!integer(r[0],0,Number.MAX_SAFE_INTEGER)||r[1]<0||!integer(r[2],0,63)||![3,5,7,8,9,10,11].every(i=>r[i]===0||r[i]===1)||!integer(r[4],0,4)||!integer(r[6],0,5))invalid();
+    if(!Array.isArray(r)||r.length!==12||!r.every(finite)||!integer(r[0],0,Number.MAX_SAFE_INTEGER)||r[1]<0||!integer(r[2],0,maxRunner)||![3,5,7,8,9,10,11].every(i=>r[i]===0||r[i]===1)||!integer(r[4],0,4)||!integer(r[6],0,5))invalid();
     const history=histories.get(r[2])??[];if(history.length&&r[0]<=history.at(-1)![0])invalid();history.push(r);histories.set(r[2],history);
   }
   const cursors=new Map<number,number>(),ticks=new Map<number,number>(),motion:number[][]=[];
+  decodeMotion(view,n,maxRunner,scratch,histories,cursors,ticks,motion);
+  if((runners!==undefined&&ticks.size!==runners)||histories.size!==ticks.size
+    ||[...histories].some(([horse,history])=>cursors.get(horse)!==history.length)
+    ||observations+n!==t.observations)invalid();
+  const result={schema:'umalytics-decisions-v1',complete:true,dropped:0,observations:t.observations,events,motion,motionColumns:columns} as DecisionTrace;
+  if(!scratch&&runners===undefined)cache.set(t,result);
+  return result;
+}
+
+/** Dense movement validation is separate from the sparse event decoder. */
+function decodeMotion(view:DataView,n:number,maxRunner:number,scratch:number[][]|undefined,histories:Map<number,number[][]>,
+  cursors:Map<number,number>,ticks:Map<number,number>,motion:number[][]){
+  const max=Number.MAX_SAFE_INTEGER;
   for(let i=0,offset=0;i<n;i++){
-    const r=Array(43).fill(0);
+    const r=scratch?.[i]??Array(columns.length).fill(0);
+    if(scratch)scratch[i]=r;
     for(const column of core){const v=view.getFloat64(offset,true);offset+=8;if(!Number.isFinite(v))invalid();r[column]=v;}
     const horse=r[2],tick=r[0];
-    if(!integer(horse,0,63)||!integer(tick,0,Number.MAX_SAFE_INTEGER)||tick<=(ticks.get(horse)??-1)||r[3]<=0||r[20]<0||r[21]<0||!integer(r[15],-1,63))invalid();ticks.set(horse,tick);
+    if(!integer(horse,0,maxRunner)||!integer(tick,0,max)||tick<=(ticks.get(horse)??-1)
+      ||r[3]<=0||r[20]<0||r[21]<0||!integer(r[15],-1,maxRunner))invalid();
+    ticks.set(horse,tick);
     const history=histories.get(horse)??[];let index=cursors.get(horse)??0;
     while(index<history.length&&history[index][0]<=tick){if(history[index][0]!==tick||history[index][1]!==r[1])invalid();index++;}
     if(!index)invalid();cursors.set(horse,index);
-    states.forEach((column,i)=>r[column]=history[index-1][i+3]);motion.push(r);
+    const state=history[index-1];
+    for(let j=0;j<states.length;j++)r[states[j]]=state[j+3];
+    motion.push(r);
   }
-  if(histories.size!==ticks.size||[...histories].some(([horse,history])=>cursors.get(horse)!==history.length)||observations+n!==t.observations)invalid();
-  const result={schema:'umalytics-decisions-v1',complete:true,dropped:0,observations:t.observations,events,motion,motionColumns:columns} as DecisionTrace;
-  cache.set(t,result);return result;
 }

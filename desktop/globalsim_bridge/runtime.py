@@ -70,6 +70,8 @@ class RuntimeConfig:
     decode_frames: bool = True
     # Internal analysis IPC: the consumer validates and decodes retained frames.
     retain_binary_frames: bool = False
+    # Internal IPC only. The pinned display worker validates the compact reply.
+    retain_binary_metadata: bool = False
     profile: str = adapter.CURRENT_PROFILE
 
     def __post_init__(self):
@@ -107,6 +109,11 @@ def _canonical(value: Any) -> bytes:
 
 def _digest(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
+
+
+def _file_stamp(path: Path) -> tuple:
+    stat = path.stat()
+    return path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_ctime_ns, stat.st_mtime_ns
 
 
 def _file_digest(path: Path) -> str:
@@ -403,7 +410,9 @@ def _capabilities(comparison: dict) -> dict:
     return answer
 
 
-def evaluate_capture(capture: dict, config: RuntimeConfig, *, context: dict | None = None) -> dict:
+def evaluate_capture(capture: dict, config: RuntimeConfig, *, context: dict | None = None,
+                     _verified_references: tuple[RuntimeConfig, adapter.ReferenceData] | None = None,
+                     _verified_engine: tuple[RuntimeConfig, tuple] | None = None) -> dict:
     """Evaluate one immutable capture without altering it or its recorded data.
 
     `verified` covers the named recorded fields only. `modeled` remains a
@@ -459,10 +468,20 @@ def evaluate_capture(capture: dict, config: RuntimeConfig, *, context: dict | No
         return finish("unsupported", "INVALID_CAPTURE", "Capture cannot be decoded safely", {"reason": str(error)})
 
     try:
-        references = adapter.ReferenceData.load(config.umalytics_root, config.globalsim_root, config.profile)
-        if config.skill_catalog:
-            references = references.with_skill_catalog(config.skill_catalog)
-        initial, audit = adapter.prepare_capture(capture, references, context=context)
+        if _verified_references is not None:
+            # Only the in-process analysis gate supplies this pair after
+            # checking the registered fingerprint. Config equality omits the
+            # catalog, so require the exact config instance for this call.
+            owner, references = _verified_references
+            if owner is not config:
+                raise ValueError('Reference snapshot belongs to another simulator configuration')
+        else:
+            references = adapter.ReferenceData.load(config.umalytics_root, config.globalsim_root, config.profile)
+            if config.skill_catalog:
+                references = references.with_skill_catalog(config.skill_catalog)
+        # The runtime only serializes this pinned catalog. Public adapter
+        # callers still receive a private, mutable copy by default.
+        initial, audit = adapter.prepare_capture(capture, references, context=context, share_catalog=True)
         report["inputAudit"] = audit
     except ValueError as error:
         return finish("unsupported", "REFERENCE_DATA_UNSUPPORTED", "Configured reference data cannot be used",
@@ -485,7 +504,13 @@ def evaluate_capture(capture: dict, config: RuntimeConfig, *, context: dict | No
         if config.decision_trace_schema:
             payload = _canonical({**initial, "decisionTrace": True, "traceConservePower": True}) + b"\n"
         code_identity, cache_eligible = _code_identities()
-        engine_hash = _file_digest(config.engine_path)
+        # The gate just measured this executable for this specific call.
+        # Rehash on any change. The full post-execution check still applies.
+        if (_verified_engine and _verified_engine[0] is config and config.expected_engine_sha256
+                and _verified_engine[1] == _file_stamp(config.engine_path)):
+            engine_hash = config.expected_engine_sha256
+        else:
+            engine_hash = _file_digest(config.engine_path)
         report["identities"] = {
             "engine": {"sha256": engine_hash, "expectedSha256": config.expected_engine_sha256,
                        "binaryPinVerified": config.expected_engine_sha256 == engine_hash,

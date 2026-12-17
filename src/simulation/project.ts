@@ -1,8 +1,9 @@
+import {checkpointIndices,positionCheckpoints} from '../sandbox/position-checkpoints';
 import {traceIndex,eventsOf} from './trace-index';
 /** Display adapter for a freshly authorized engine result. No inference engine,
  * effect formula, condition evaluator, random draw or counterfactual runs here. */
 import type { Race, Runner, Frame } from '../data/types';
-import type { RaceAnalysis, RunnerAnalysis, SkillRow, SkillActivation, StatusInterval } from '../data/analytics';
+import type { AnalyticsSample, RaceAnalysis, RunnerAnalysis, SkillRow, SkillActivation, StatusInterval } from '../data/analytics';
 import type { ReferenceData } from '../data/reference';
 import { effectNames } from '../data/skill-effect-names';
 import {resolveCourseIdentity} from '../data/course-detection';
@@ -17,7 +18,7 @@ import { rankSamples, runnerGap } from '../view-model';
 import { statusLabel } from '../data/status-presentation';
 import { trafficIntervals } from './traffic';
 import {powerSummary} from './power';
-import {simulationConditions,simulationRestriction} from './conditions';
+import {simulationConditions,simulationRestriction,summaryRestriction} from './conditions';
 import {explainTraceSpeed} from './speed-explanations';
 import {traceLaneBonus,laneBonusStatuses} from './lane-bonus';
 
@@ -30,25 +31,37 @@ const loss=(duration=0)=>({duration,assessedDuration:0,coverage:null,distanceLos
 const slowdown=():SlowdownAnalysis=>({duration:0,assessedDuration:0,coverageRate:null,distanceLoss:null,distanceLossMin:null,distanceLossMax:null,assessedDistanceLossMin:null,assessedDistanceLossMax:null,timeLossMin:null,timeLossMax:null,intervals:[],unavailableReasons:[unavailable],detail:unavailable});
 const keys=['speed','stamina','power','guts','wisdom'] as const;
 
-function intervals(rows:number[][],stop:number):StatusInterval[] {
-  const conditions:[string,(r:number[])=>boolean][]=[
-    ['rushed',r=>r[m.rushing]>0],['rushed-boost',r=>r[m.rushing]===4],['downhill-mode',r=>r[m.downhill]===1],
-    ['hp-empty',r=>r[m.hp]<=0],
-    ['last-spurt',r=>r[m.spurt]===1],['spot-struggle',r=>r[m.spotStruggle]===1],
-    ['dueling',r=>r[m.duel]===1],
-    ['speed-up',r=>r[m.paceMode]===1],['overtake',r=>r[m.paceMode]===2],
-    ['pace-up',r=>r[m.paceMode]===3],['pace-down',r=>r[m.paceMode]===4],
-    ['extra-pace-up',r=>r[m.paceMode]===5],['force-in',r=>r[m.forceIn]===1],
-  ];
-  return [...trafficIntervals(rows,stop),...conditions.flatMap(([kind,active])=>{
-    const result:StatusInterval[]=[];let start:number|null=null;
-    for(const row of rows){if(row[m.time]>=stop)break;
-      if(active(row)&&start===null)start=row[m.time];
-      if(!active(row)&&start!==null){result.push({kind,label:statusLabel(kind),start,end:row[m.time],evidence:'simulated',detail:'State from the matched engine execution at each simulation tick.'});start=null;}
+function emptySample():AnalyticsSample{
+  return {time:0,distance:null,speed:null,hp:null,lane:null,leadGap:null,rank:null,acceleration:null,hpDelta:null,hpRate:null};
+}
+const stateKinds=['rushed','rushed-boost','downhill-mode','hp-empty','last-spurt','spot-struggle','dueling',
+  'speed-up','overtake','pace-up','pace-down','extra-pace-up','force-in'] as const;
+function intervals(rows:number[][],stop:number,includeTraffic=true):StatusInterval[] {
+  // Track all edges in one pass. Keep one list per kind so simultaneous
+  // starts retain their original, stable ordering after sorting by time.
+  const byKind=stateKinds.map(()=>[] as StatusInterval[]),starts=new Float64Array(stateKinds.length);
+  let prior=0;
+  function transition(bits:number,time:number,finish:boolean){
+    let changed=prior^bits;
+    while(changed){
+      const flag=changed&-changed,index=31-Math.clz32(flag),kind=stateKinds[index];
+      if(bits&flag)starts[index]=time;
+      else byKind[index].push({kind,label:statusLabel(kind),start:starts[index],end:time,evidence:'simulated',
+        detail:finish?'Engine state remains active through the finish.':'State from the matched engine execution at each simulation tick.'});
+      changed^=flag;
     }
-    if(start!==null)result.push({kind,label:statusLabel(kind),start,end:stop,evidence:'simulated',detail:'Engine state remains active through the finish.'});
-    return result;
-  })].sort((a,b)=>a.start-b.start);
+    prior=bits;
+  }
+  for(let i=0;i<rows.length;i++){
+    const row=rows[i],time=row[m.time],pace=row[m.paceMode];
+    if(time>=stop)break;
+    const bits=(row[m.rushing]>0?1:0)|(row[m.rushing]===4?2:0)|(row[m.downhill]===1?4:0)|(row[m.hp]<=0?8:0)|
+      (row[m.spurt]===1?16:0)|(row[m.spotStruggle]===1?32:0)|(row[m.duel]===1?64:0)|
+      (pace>=1&&pace<=5&&Number.isInteger(pace)?1<<(6+pace):0)|(row[m.forceIn]===1?4096:0);
+    if(bits!==prior)transition(bits,time,false);
+  }
+  if(prior)transition(0,stop,true);
+  return [...(includeTraffic?trafficIntervals(rows,stop):[]),...byKind.flat()].sort((a,b)=>a.start-b.start);
 }
 
 /** cp_acc is a precomputed magnitude, not an active-state flag. These internal
@@ -62,7 +75,7 @@ function internalIntervals(events:DecisionEvent[],stop:number):StatusInterval[] 
 }
 
 
-function skills(runner:Runner,events:DecisionEvent[],modeled:JsonObject,reference:ReferenceData|null,stop:number,runners:Runner[],allEvents:DecisionEvent[],motion:number[][]) {
+function skills(runner:Runner,events:DecisionEvent[],modeled:JsonObject,reference:ReferenceData|null,stop:number,runners:Runner[],allEvents:DecisionEvent[],motion:number[][],summaryOnly:boolean) {
   const reported=objects(modeled.skillEvents).filter(e=>e.horseIndex===runner.index);
   const bySkill=new Map<number,DecisionEvent[]>();
   const add=(id:number,event:DecisionEvent)=>{let rows=bySkill.get(id);if(!rows)bySkill.set(id,rows=[]);rows.push(event);};
@@ -133,10 +146,15 @@ function skills(runner:Runner,events:DecisionEvent[],modeled:JsonObject,referenc
         timingKind:passive?'passive':duration===0?'instant':'reported',timingReason:'Engine activation and effect expiry ticks.',
         detail:`Simulator activation; ${applied.length} self effects applied, ${targetRunnerIds.length} confirmed recipients.`};
     });
-    const evaluation=simulationConditions(own,motion,runners.length),restriction=simulationRestriction(own,evaluation),failed=wit.some(e=>e.data.checked===true&&e.data.passed===false);
-    const nonProcReason=activations.length?'Activated in the simulation.':restriction.detail;
+    // An activation already proves this skill ran. Non-activations still
+    // need their condition verdict because it changes the aggregate score.
+    const failed=wit.some(e=>e.data.checked===true&&e.data.passed===false);
+    const evaluation=summaryOnly?null:simulationConditions(own,motion,runners.length);
+    const restriction=activations.length?null:summaryOnly&&!failed?summaryRestriction(own,motion,runners.length):simulationRestriction(own,evaluation);
+    const nonProcReason=restriction?.detail??'Activated in the simulation.';
     rows.push({skillId:id,equipped:!!runner.skills?.some(s=>s.id===id),activationCount:activations.length,activations,nonProcReason,evidence:'simulated',
-      activationStatus:activations.length?'simulated':failed?'wit-failure-supported':restriction.failed?'conditions-unmet':'unknown',effectiveActive:!!activations.length,conditionEvaluation:evaluation,inferredBranches:[],simulation:{checks:own.filter(e=>e.kind!=='rng-draw'),wit}});
+      activationStatus:activations.length?'simulated':failed?'wit-failure-supported':restriction?.failed?'conditions-unmet':'unknown',effectiveActive:!!activations.length,conditionEvaluation:evaluation,inferredBranches:[],simulation:{checks:summaryOnly?[]:own.filter(e=>e.kind!=='rng-draw'),wit}});
+    if(summaryOnly)continue;
     const items:SkillMetric[]=[];
     const add=(label:string,value:number|string,unit:string,detail:string)=>items.push({label,value,unit,detail,evidence:'simulated'});
     for(const check of wit)add('Wit check',check.data.checked?(check.data.passed?'Passed':'Failed'):'Not required','',`Actual engine check at ${check.time.toFixed(3)} s.`);
@@ -178,50 +196,122 @@ function spurt(events:DecisionEvent[],rows:number[][],stop:number):SpurtComparis
     targetTime:last?.time??null,waitingPlateau,startTime:start,delaySeconds:start===null||!inputs.length?null:Math.max(0,start-inputs[0].time),decisions};
 }
 
-export function projectSimulation(recorded:Race,report:AnalysisGateReport,reference:ReferenceData|null):PreparedRace|null {
-  const trace=decisionTrace(report),modeled=report.simulation?.modeled;
+/** Only the serial service worker lends display rows. It enriches and
+ * serializes the result before reusing the workspace for another race. */
+export class ProjectionWorkspace{
+  frames:Frame[]=[];
+  samples:AnalyticsSample[][]=[];
+  changes:PreparedRunner['speedChanges'][]=[];
+}
+export function projectSimulation(recorded:Race,report:AnalysisGateReport,reference:ReferenceData|null,workspace?:ProjectionWorkspace):PreparedRace|null {
+  return projectWithTrace(recorded,report,reference,workspace)?.value??null;
+}
+
+// The serial worker consumes both results together. Validate the binding
+// and decode once, without retaining borrowed rows in the report cache.
+export function projectWithTrace(recorded:Race,report:AnalysisGateReport,reference:ReferenceData|null,workspace?:ProjectionWorkspace,scratch?:number[][]){
+  const trace=decisionTrace(report,scratch),modeled=report.simulation?.modeled;
   if(!trace||!modeled)return null;
-  return projectModeledRace(reference?resolveCourseIdentity(recorded,reference):recorded,modeled,trace,reference);
+  const value=projectModeledRace(reference?resolveCourseIdentity(recorded,reference):recorded,modeled,trace,reference,false,undefined,workspace);
+  return {value,trace};
+}
+
+function projectFrames(input:unknown,runners:Runner[],frames:Frame[]=[]){
+  const source=objects(input);
+  for(let i=0;i<source.length;i++){
+    const f=source[i],horses=objects(f.horses),frame=frames[i]??={time:0,runners:[]};
+    frame.time=Number(f.t);
+    for(let j=0;j<runners.length;j++){
+      const runner=runners[j],row=horses[runner.index];
+      if(!row)throw new Error('Simulator frame is incomplete.');
+      const sample=frame.runners[j]??={runnerId:runner.id,distance:null,speed:null,hp:null,lane:null,temptationMode:null,blockFrontRunnerIndex:null};
+      sample.runnerId=runner.id;sample.distance=num(row.pos);sample.speed=num(row.speed);sample.hp=num(row.hp);
+      sample.lane=num(row.lane);sample.temptationMode=num(row.temptationMode);sample.blockFrontRunnerIndex=num(row.blockFrontHorseIndex);
+    }
+    frame.runners.length=runners.length;
+  }
+  frames.length=source.length;
+  return frames;
 }
 
 /** Called only with a service-validated execution trace. This projection does
  * not compare a capture or grant recorded-race compatibility authorization. */
-export function projectModeledRace(recorded:Race,modeled:JsonObject,trace:NonNullable<ReturnType<typeof decisionTrace>>,reference:ReferenceData|null,summaryOnly=false,decodedFrames?:Frame[]):PreparedRace {
+export function projectModeledRace(recorded:Race,modeled:JsonObject,trace:NonNullable<ReturnType<typeof decisionTrace>>,reference:ReferenceData|null,summaryOnly=false,decodedFrames?:Frame[],workspace?:ProjectionWorkspace):PreparedRace {
   const results=objects(modeled.results);
   if(results.length!==recorded.runners.length)throw new Error('Simulator runner results are incomplete.');
   const runners=recorded.runners.map(r=>{const result=results[r.index];if(!result)throw new Error('Simulator runner mapping is incomplete.');return {...r,
     finishTimeRaw:num(result.finishTimeRaw),finishTime:num(result.finishTime),finishOrder:num(result.finishOrder)===null?null:Number(result.finishOrder)+1,
     startDelay:num(result.startDelayTime),lastSpurtDistance:num(result.actualLastSpurtStartDistance),strategyCode:num(result.runningStyle)??r.strategyCode};});
-  const frames:Frame[]=decodedFrames??objects(modeled.frames).map(f=>({time:Number(f.t),runners:runners.map(r=>{const row=objects(f.horses)[r.index];if(!row)throw new Error('Simulator frame is incomplete.');return {runnerId:r.id,distance:num(row.pos),speed:num(row.speed),hp:num(row.hp),lane:num(row.lane),temptationMode:num(row.temptationMode),blockFrontRunnerIndex:num(row.blockFrontHorseIndex)};})}));
+  const frames=decodedFrames??projectFrames(modeled.frames,runners,workspace?.frames);
   const race:Race={...recorded,analysisSource:'simulation',runners,frames,events:[],raw:undefined,duration:frames.at(-1)?.time??recorded.duration};
   const analysis:RaceAnalysis={source:'simulation',runners:{},debuffs:[],warnings:[]},prepared:PreparedRace={race,analysis,runners:{}};
-  const sampleRanks=new Map(frames.map(f=>[f,rankSamples(race,f.runners,f.time)]));
-  for(const runner of runners){
+  const sampleRanks=new Map<Frame,Map<string,number>>();
+  function rank(frame:Frame,id:string){
+    let ranks=sampleRanks.get(frame);
+    if(!ranks)sampleRanks.set(frame,ranks=rankSamples(race,frame.runners,frame.time));
+    return ranks.get(id)??null;
+  }
+  for(const [slot,runner] of runners.entries()){
     const events=traceIndex(trace).events.get(runner.index)??[],rows=traceIndex(trace).motion.get(runner.index)??[],stop=runner.finishTimeRaw??race.duration;
     if(!rows.length)throw new Error('Simulator motion is incomplete.');
     const power=powerSummary(events,objects(modeled.conservePowerDiagnostics).find(d=>d.horseIndex===runner.index),stop);
-    const {rows:skillRows,metrics}=skills(runner,events,modeled,reference,stop,runners,trace.events,rows),activations=skillRows.flatMap(s=>s.activations);
-    const initial=events.find(e=>e.kind==='initial-stats'),laneBonus=traceLaneBonus(race,runner,rows,activations,num(initial?.data.power));
-    const states=[...intervals(rows,stop),...internalIntervals(events,stop),...power.intervals,...laneBonusStatuses(laneBonus,reference)].sort((a,b)=>a.start-b.start);
-    const samples=frames.filter(f=>f.time<=stop+.067).map((f,index)=>{const s=f.runners.find(s=>s.runnerId===runner.id)!,before=frames[index-1]?.runners.find(s=>s.runnerId===runner.id),dt=index?f.time-frames[index-1].time:0;
+    const {rows:skillRows,metrics}=skills(runner,events,modeled,reference,stop,runners,trace.events,rows,summaryOnly),activations=skillRows.flatMap(s=>s.activations);
+    const initial=events.find(e=>e.kind==='initial-stats');
+    // Batch metrics read blocking from the trace. Traffic strips and
+    // lane status labels are built when the detailed replay is opened.
+    const compact=summaryOnly&&!!workspace;
+    const points=workspace?(workspace.samples[slot]??=[]):undefined;
+    const changes=workspace&&!summaryOnly?(workspace.changes[slot]??=[]):undefined;
+    const laneBonus=compact||summaryOnly&&!activations.some(a=>a.effects.some(e=>e.type===28))?[]:
+      traceLaneBonus(race,runner,rows,activations,num(initial?.data.power));
+    const states=[...intervals(rows,stop,!compact),...internalIntervals(events,stop),...power.intervals,...laneBonusStatuses(laneBonus,reference)].sort((a,b)=>a.start-b.start);
+    const retained=frames.filter(f=>f.time<=stop+.067);
+    // Only the first/last observations and discrete crossing frames are
+    // consumed by a batch. HP totals still integrate every retained frame.
+    const samples:AnalyticsSample[]=[];
+    const thresholds=compact&&race.distance!=null?positionCheckpoints.map(c=>c.distance(race.distance!)):[];
+    let checkpoint=0,minimumHp=Infinity,maximumLeadGap=0;
+    let hpUsed=0,hpRecovered=0,maxSpeed=-Infinity;
+    for(let index=0;index<retained.length;index++){
+      const f=retained[index];const s=f.runners[slot],before=frames[index-1]?.runners[slot],dt=index?f.time-frames[index-1].time:0;
       const hpDelta=before?.hp==null||s.hp===null?null:s.hp-before.hp;
-      return {time:f.time,distance:s.distance,speed:s.speed,hp:s.hp,lane:s.lane,leadGap:runnerGap(race,f.runners,runner.id),rank:sampleRanks.get(f)!.get(runner.id)??null,
-        acceleration:motionAt(rows,f.time)?.[m.acceleration]??null,hpDelta,hpRate:dt&&hpDelta!==null?hpDelta/dt:null};});
-    const first=samples[0],last=samples.at(-1),spurtValue=spurt(events,rows,stop),blocking=blockingSummary(rows.filter(r=>r[m.time]<stop));
+      hpUsed+=Math.max(0,-(hpDelta??0));hpRecovered+=Math.max(0,hpDelta??0);maxSpeed=Math.max(maxSpeed,s.speed??0);
+      minimumHp=Math.min(minimumHp,s.hp??Infinity);
+      if(compact){
+        const prior=checkpoint;
+        while(checkpoint<thresholds.length&&s.distance!=null&&s.distance>=thresholds[checkpoint])checkpoint++;
+        if(index>0&&index<retained.length-1&&checkpoint===prior)continue;
+      }
+      const point=points?(points[samples.length]??=emptySample()):emptySample();
+      point.time=f.time;point.distance=s.distance;point.speed=s.speed;point.hp=s.hp;point.lane=s.lane;
+      point.leadGap=summaryOnly?null:runnerGap(race,f.runners,runner.id);point.rank=summaryOnly&&!compact?null:rank(f,runner.id);
+      maximumLeadGap=Math.max(maximumLeadGap,-(point.leadGap??0));
+      point.acceleration=summaryOnly?null:motionAt(rows,f.time)?.[m.acceleration]??null;
+      point.hpDelta=hpDelta;point.hpRate=dt&&hpDelta!==null?hpDelta/dt:null;
+      samples.push(point);
+    }
+    // Multi-race summaries need places only on the four actual crossing
+    // frames. A detailed dashboard gets standings for the entire replay.
+    if(summaryOnly&&!compact)for(const index of checkpointIndices(samples,race.distance)){
+      if(index!==null)samples[index].rank=rank(retained[index],runner.id);
+    }
+    const first=samples[0],last=samples.at(-1),spurtValue=spurt(events,rows,stop),blocking=blockingSummary(rows,stop);
     const stats=Object.fromEntries(keys.map(key=>[key,{raw:runner.stats?.[key]??null,overcap:null,base:null,moodMultiplier:null,moodGain:null,baseCapGain:null,capGain:null,courseMultiplier:null,courseGain:null,strategyMultiplier:null,strategyGain:null,groundGain:null,careerGain:null,passiveGain:null,final:num(initial?.data[key]),detail:'Final adjusted stat copied from the engine after initial skills. Individual bonus stages are not traced.'}])) as RunnerStatBreakdown['stats'];
-    const motionSamples:MotionSample[]=rows.filter(r=>r[m.time]<stop).map(r=>({time:r[m.time],distance:r[m.position],actual:r[m.speed],currentSpeedDelta:r[m.skillSpeed]-r[m.selfSpeed],selfActual:r[m.selfSpeed],targetBase:exact(r[m.base]),targetActive:exact(r[m.target]),healthyTargetActive:null,healthyAccelerationRange:null,hpEmpty:r[m.hp]<=0,
+    // enrichSimulation constructs the displayed path from the same ticks.
+    // Standalone projections still provide their original chart immediately.
+    const motionSamples:MotionSample[]=workspace?[]:rows.filter(r=>r[m.time]<stop).map(r=>({time:r[m.time],distance:r[m.position],actual:r[m.speed],currentSpeedDelta:r[m.skillSpeed]-r[m.selfSpeed],selfActual:r[m.selfSpeed],targetBase:exact(r[m.base]),targetActive:exact(r[m.target]),healthyTargetActive:null,healthyAccelerationRange:null,hpEmpty:r[m.hp]<=0,
       free:exact(r[m.target]),constrained:exact(r[m.speed]),acceleration:r[m.acceleration],accelerationRange:exact(r[m.acceleration]),blockCap:r[m.blocker]>=0?r[m.cap]:null,
       constraint:{kind:r[m.blocker]>=0?'recorded-block':'none',cap:r[m.blocker]>=0?r[m.cap]:null,runnerId:runners.find(x=>x.index===r[m.blocker])?.id??null,detail:'Actual simulator collision cap.'},nearbySlowdown:false,downhillTargetDelta:exact(0),pace:['normal','speed-up','overtake','pace-up','pace-down','extra-pace-up'][r[m.paceMode]],startDash:null,cumulativeDistance:exact(0),cumulativeTime:exact(0),evidence:'simulated',reasons:[],assumptions:[],blockingClamps:{self:r[m.selfLoss],final:r[m.finalLoss]}}));
     const motion:RunnerMotion={samples:motionSamples,sections:[],coverage:{target:1,free:0,constrained:1,calibrated:0,assessedDuration:stop,duration:stop},distanceLoss:null,timeLoss:null,assessedDistanceLoss:null,assessedTimeLoss:null,observedTrafficDeficit:null,observedTrafficTime:null,observedTrafficDuration:blocking.blockedSeconds,observedTrafficAssessedDuration:0,observedTrafficCoverage:null,trafficLoss:loss(blocking.blockedSeconds),exhaustionLoss:loss(),initialStats:Object.fromEntries(keys.map(k=>[k,stats[k].final===null?null:exact(stats[k].final!)])) as unknown as RunnerMotion['initialStats'],paceStarts:[],detail:'Target, acceleration and collision clamps copied from the matched simulator. No counterfactual path.'};
     const winner=Math.min(...runners.map(r=>r.finishTimeRaw??Infinity));
     const detail:RunnerAnalysis={cornerPath:{extraDistance:null,equivalentTime:null,assessedExtraDistance:null,assessedEquivalentTime:null,cornerDistance:null,assessedCornerDistance:0,timedCornerDistance:0,coverage:null,timeCoverage:null,evidence:'unknown',detail:unavailable},slowdown:{blocking:slowdown(),exhaustion:slowdown()},
       summary:{startDelay:runner.startDelay??null,finishTime:runner.finishTime,rawTime:runner.finishTimeRaw??null,gap:stop-winner,spurtDistance:runner.lastSpurtDistance??null,spurtTime:spurtValue.startTime,spurtDelayDistance:runner.lastSpurtDistance==null||race.distance==null?null:Math.max(0,runner.lastSpurtDistance-race.distance*2/3),spurtSpeed:spurtValue.target?.mid??null,finishGapDistance:null,
-        rushedDuration:states.filter(s=>s.kind==='rushed').reduce((n,s)=>n+s.end!-s.start,0),blockedDuration:blocking.blockedSeconds,hpStart:first?.hp??null,hpFinish:last?.hp??null,hpUsed:samples.reduce((n,s)=>n+Math.max(0,-(s.hpDelta??0)),0),hpRecovered:samples.reduce((n,s)=>n+Math.max(0,s.hpDelta??0),0),maxSpeed:Math.max(...samples.map(s=>s.speed??0)),meanSpeed:race.distance===null?null:race.distance/stop,leadTime:samples.reduce((n,s,index)=>n+(s.rank===1&&index?s.time-samples[index-1].time:0),0),finishOrder:runner.finishOrder,minimumHp:Math.min(...samples.map(s=>s.hp??Infinity)),maximumLeadGap:Math.max(0,...samples.map(s=>-(s.leadGap??0))),distanceTravelled:last?.distance??null,hpZeroTime:rows.find(r=>r[m.hp]<=0)?.[m.time]??null,sampleCount:samples.length},
+        rushedDuration:states.filter(s=>s.kind==='rushed').reduce((n,s)=>n+s.end!-s.start,0),blockedDuration:blocking.blockedSeconds,hpStart:first?.hp??null,hpFinish:last?.hp??null,hpUsed,hpRecovered,maxSpeed,meanSpeed:race.distance===null?null:race.distance/stop,leadTime:summaryOnly?null:samples.reduce((n,s,index)=>n+(s.rank===1&&index?s.time-samples[index-1].time:0),0),finishOrder:runner.finishOrder,minimumHp,maximumLeadGap,distanceTravelled:last?.distance??null,hpZeroTime:rows.find(r=>r[m.hp]<=0)?.[m.time]??null,sampleCount:retained.length},
       intervals:states,skillActivations:activations,skillRows,samples,statusImpacts:[],statBreakdown:{stats,startingHp:{observed:first?.hp??null,modeled:first?.hp??null,difference:0,staminaContribution:null,distanceContribution:null,strategyCoefficient:null,detail:'Initial HP emitted by the simulator.'},evidence:'simulated',detail:'Engine initial stats.'},hillImpacts:[],hillTotals:{uphill:total(),downhill:total()},skillImpacts:[],receivedDebuffImpacts:[],receivedDebuffTotals:total()};
     analysis.runners[runner.id]=detail;
-    const modes:PreparedRunner['modes']=[...new Set(states.map(s=>s.kind))].map(kind=>({source:'simulation',kind,intervals:states.filter(s=>s.kind===kind).length,duration:states.filter(s=>s.kind===kind).reduce((n,s)=>n+s.end!-s.start,0),reachableExtraDistance:null,reachableExtraTime:null,reachableExtraHp:null,assessedReachableExtraDistance:null,assessedReachableExtraTime:null,assessedReachableExtraHp:null,assessedDuration:0,coverage:0,carryoverDuration:0,complete:false,reachableRange:null,detail:unavailable}));
-    const sections=race.distance?Array.from({length:24},(_,i)=>{const start=race.distance!*i/24,end=race.distance!*(i+1)/24,row=rows.find(r=>r[m.position]>=start&&r[m.position]<end&&!r[m.spurt]);return row?{section:i+1,start,end,modifier:row[m.section],base:row[m.base]}:null;}).filter((s):s is NonNullable<typeof s>=>s!==null):[];
-    prepared.runners[runner.id]={power,sections,motion,inferredMotion:motion,modes,spurt:spurtValue,blocking,speedChanges:summaryOnly?[]:explainTraceSpeed(race,runner,reference,rows,events,laneBonus),metrics,impacts:Object.fromEntries(skillRows.map(s=>[s.skillId,null])),
+    const modes:PreparedRunner['modes']=workspace?[]:[...new Set(states.map(s=>s.kind))].map(kind=>({source:'simulation',kind,intervals:states.filter(s=>s.kind===kind).length,duration:states.filter(s=>s.kind===kind).reduce((n,s)=>n+s.end!-s.start,0),reachableExtraDistance:null,reachableExtraTime:null,reachableExtraHp:null,assessedReachableExtraDistance:null,assessedReachableExtraTime:null,assessedReachableExtraHp:null,assessedDuration:0,coverage:0,carryoverDuration:0,complete:false,reachableRange:null,detail:unavailable}));
+    const sections=!summaryOnly&&race.distance?Array.from({length:24},(_,i)=>{const start=race.distance!*i/24,end=race.distance!*(i+1)/24,row=rows.find(r=>r[m.position]>=start&&r[m.position]<end&&!r[m.spurt]);return row?{section:i+1,start,end,modifier:row[m.section],base:row[m.base]}:null;}).filter((s):s is NonNullable<typeof s>=>s!==null):[];
+    prepared.runners[runner.id]={power,sections,motion,inferredMotion:motion,modes,spurt:spurtValue,blocking,speedChanges:summaryOnly?[]:explainTraceSpeed(race,runner,reference,rows,events,laneBonus,changes),metrics,impacts:Object.fromEntries(skillRows.map(s=>[s.skillId,null])),
       totals:{skills:skillRows.map(s=>({skillId:s.skillId,motion:null,score:null,coverage:0,active:0,assessed:0})),benefit:null,score:null,coverage:0,active:0,assessed:0}} satisfies PreparedRunner;
     for(const a of activations){
       race.events.push({time:a.start,type:'skill',runnerId:runner.id,skillId:a.skillId,label:'Simulated skill activation',params:[runner.index,a.skillId,a.duration??-1,a.effectBranch??0]});

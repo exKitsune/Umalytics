@@ -1,4 +1,5 @@
 """Explicit custom-race inputs. These never authorize a recorded replay match."""
+from collections import Counter
 from copy import deepcopy
 import random
 import re
@@ -152,6 +153,9 @@ def setup(value):
                 raise ValueError('Choose valid race aptitude overrides.')
             p['aptitudeOverrides'] = dict(overrides)
         result['participants'].append(p)
+    sizes = Counter(p['team'] for p in result['participants'] if p['team'] is not None)
+    if any(n > 3 for n in sizes.values()):
+        raise ValueError('Teams can have up to three runners.')
     if len({p['id'] for p in result['participants']}) != len(roster):
         raise ValueError('Participant IDs must be unique.')
     if len({p['gate'] for p in result['participants']}) != len(roster):
@@ -166,6 +170,9 @@ def setup(value):
         if not isinstance(builds,list) or not 1<=len(builds)<=20 or result['count']*(len(builds)+1)>1000:
             raise ValueError('Comparisons allow up to 20 alternatives and 1,000 total races.')
         result['variations']={'participantId':variants['participantId'],'builds':[build(v) for v in builds]}
+    if any('rotation' in t or 'pick' in t for t in value.get('teams',[])):
+        from sandbox_opponents import validate_sources
+        validate_sources(value, result)
     return result
 
 def variant_setup(value,index):
@@ -255,6 +262,22 @@ def run_draws(value, index=0, seed_schedule=None):
     return {'index':index, 'seed':seed, 'moods':moods, 'gates':gates, 'variantIndex':variant_index, 'variantLabel':label}
 
 
+def horse_for(p, course, refs, team, mood, gate):
+    uma = p['uma']; inventory = []
+    grades = race_aptitudes(p, course)
+    for s in uma['skills']:
+        definition = refs.skill_data.get(str(s['id']))
+        issue = skill_issue(refs.skill_data, s['id'])
+        if issue:
+            raise ValueError(f"{uma['name']}: skill {s['id']} is not supported. {issue}")
+        unique = definition.get('rarity') in (3,4,5)
+        inventory.append({'skillId':str(s['id']), 'level':s['level'] if unique else 1, 'isUnique':unique})
+    return {**uma['stats'], 'strategy':STYLE[p['strategy']][0], 'gateIndex':gate-1, 'teamRank':0,
+            'mood':mood-3, 'teamId':team, 'popularity':p['popularity'], 'charaId':uma['charaId'],
+            'fans':uma['fans'], 'careerWins':uma['careerWins'], 'skills':inventory,
+            'distanceAptitude':grades['distance'], 'surfaceAptitude':grades['surface'], 'strategyAptitude':grades['strategyAptitude']}
+
+
 def prepare(value, refs, index=0, seed_schedule=None):
     """Seed schedules are independent of batch size, mood and gate settings."""
     run = run_draws(value,index,seed_schedule)
@@ -267,15 +290,6 @@ def prepare(value, refs, index=0, seed_schedule=None):
     used_teams = {p['team'] for p in value['participants'] if p['team'] is not None}
     next_solo_team = 0
     for i,p in enumerate(value['participants']):
-        uma = p['uma']; inventory = []
-        grades = race_aptitudes(p, course)
-        for s in uma['skills']:
-            definition = refs.skill_data.get(str(s['id']))
-            issue = skill_issue(refs.skill_data, s['id'])
-            if issue:
-                raise ValueError(f"{uma['name']}: skill {s['id']} is not supported. {issue}")
-            unique = definition.get('rarity') in (3,4,5)
-            inventory.append({'skillId':str(s['id']), 'level':s['level'] if unique else 1, 'isUnique':unique})
         team = p['team']
         if team is None:
             while next_solo_team in used_teams:
@@ -283,10 +297,7 @@ def prepare(value, refs, index=0, seed_schedule=None):
             team = next_solo_team
             used_teams.add(team)
             next_solo_team += 1
-        horses.append({**uma['stats'], 'strategy':STYLE[p['strategy']][0], 'gateIndex':gates[i]-1, 'teamRank':0,
-            'mood':moods[i]-3, 'teamId':team, 'popularity':p['popularity'], 'charaId':uma['charaId'],
-            'fans':uma['fans'], 'careerWins':uma['careerWins'], 'skills':inventory,
-            'distanceAptitude':grades['distance'], 'surfaceAptitude':grades['surface'], 'strategyAptitude':grades['strategyAptitude']})
+        horses.append(horse_for(p, course, refs, team, moods[i], gates[i]))
     spec = deepcopy(refs.settings)
     spec.update({'seed':seed, 'courseId':value['courseId'], 'weather':WEATHER[value['weather']],
         'groundCondition':GROUND[value['ground']], 'season':SEASON[value['season']], 'time':TIME[value['time']], 'grade':GRADE[value['grade']],
@@ -301,12 +312,12 @@ def prepare(value, refs, index=0, seed_schedule=None):
     return spec, run
 
 
-def popularity_for(value, refs, moods=None, gates=None):
+def popularity_for(value, refs, moods=None, gates=None, bonuses=None):
     from sandbox_popularity import calculate
     course = refs.course_data.get(str(value['courseId']))
     if not course:
         raise ValueError('Choose a supported course for popularity.')
-    return calculate(value, course, refs.metadata.get('popularitySkills', refs.metadata.get('skills', {})), moods, gates, race_aptitudes)
+    return calculate(value, course, refs.metadata.get('popularitySkills', refs.metadata.get('skills', {})), moods, gates, race_aptitudes, bonuses)
 
 
 class PreparedInputs:
@@ -320,21 +331,42 @@ class PreparedInputs:
         self.seed_schedule = tuple(seed_schedule) if seed_schedule is not None else None
         self.templates, self.views = {}, {}
 
+        self.rivals = {}
+        self.bonuses = None
+        if value.get('autoPopularity'):
+            from sandbox_popularity import BonusCache
+            self.bonuses = BonusCache(refs.metadata.get('popularitySkills',refs.metadata.get('skills',{})))
+
     def setup_for(self, index):
         variant=index//self.value['count'] if self.value.get('variations') else 0
         if variant not in self.views:
             self.views[variant]=variant_setup(self.value,index)
         return self.views[variant]
 
-    def prepare(self, index):
+    def prepare(self, index, view=None):
         run=run_draws(self.value,index,self.seed_schedule)
         variant=run['variantIndex']
         if variant not in self.templates:
             self.templates[variant]=prepare(self.value,self.refs,index,self.seed_schedule)[0]
         template=self.templates[variant]
-        popularity = popularity_for(self.setup_for(index), self.refs, run['moods'], run['gates']) if self.value.get('autoPopularity') else None
-        if popularity:
-            run['popularities'] = [p['rank'] for p in popularity]
-        return {**template, 'seed':run['seed'], 'horses':[
-            {**horse, 'mood':run['moods'][i]-3, 'gateIndex':run['gates'][i]-1, **({'popularity':popularity[i]['rank']} if popularity else {})}
-            for i,horse in enumerate(template['horses'])]}, run
+        view = view or self.setup_for(index)
+        if self.bonuses is not None:
+            ranks = popularity_for(view,self.refs,run['moods'],run['gates'],self.bonuses)
+            run['popularities'] = [p['rank'] for p in ranks]
+        horses = []
+        for i,horse in enumerate(template['horses']):
+            p = view['participants'][i]
+            gate,mood = run['gates'][i],run['moods'][i]
+            if 'sourceIndex' in p:
+                # The source for each slot is pinned for this entire job.
+                # Reuse inventories across paired builds, with bounded memory.
+                key = i,p['sourceIndex']
+                if key not in self.rivals:
+                    if len(self.rivals)>=256:
+                        self.rivals.clear()
+                    course = self.refs.course_data[str(view['courseId'])]
+                    self.rivals[key] = horse_for(p,course,self.refs,p['team'],mood,gate)
+                horse = self.rivals[key]
+            horses.append(dict(horse,mood=mood-3,gateIndex=gate-1,
+                               popularity=run['popularities'][i] if 'popularities' in run else p['popularity']))
+        return {**template, 'seed':run['seed'], 'horses':horses}, run

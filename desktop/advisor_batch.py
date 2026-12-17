@@ -76,18 +76,35 @@ class Templates:
         self.templates = {}
         self.skill_entries = {}
 
-    def load(self,teams,settings):
+    def load(self,teams,settings,*,encode=True):
         # A snapshot is immutable and private to the Advisor. Intern the
         # simple ID/level records only after the entire build is validated.
         skills = {}
         for team in teams:
             for p in team:
-                self.template(p,settings)
+                if encode:
+                    self.template(p,settings)
+                else:
+                    # Simulator draws use the validated builds directly. Avoid
+                    # compiling a native Advisor packet for every unpicked Uma.
+                    uma,_,_ = self.validate(p,settings)
+                    for skill in uma['skills']:
+                        sid = skill['id']
+                        if not self.refs.skill_data.get(str(sid)):
+                            raise ValueError(f'Skill {sid} is unavailable in the selected simulator.')
                 entries = p['uma']['skills']
                 for i,row in enumerate(entries):
                     if len(row)==2:
                         entries[i] = skills.setdefault((row['id'],row['level']),row)
         return self
+
+    def validate(self,participant,settings):
+        uma = build(participant['uma'])
+        strategy = integer(participant['strategy'],'Strategy',1,5)
+        grades = race_aptitudes(participant,self.refs.course_data[str(settings['courseId'])])
+        if any(grades[k] not in tuple('GFEDCBAS') for k in ('distance','surface','strategyAptitude')):
+            raise ValueError('Invalid opponent aptitudes.')
+        return uma,strategy,grades
 
     def template(self,participant,settings):
         # Keep the original object alive for the lifetime of its cache key.
@@ -98,11 +115,7 @@ class Templates:
             # A large field can contain thousands of runners. Validate each
             # build once and serialize just its race inputs, without cloning
             # the sandbox settings or running one disposable draw per owner.
-            uma = build(participant['uma'])
-            strategy = integer(participant['strategy'],'Strategy',1,5)
-            grades = race_aptitudes(participant,self.refs.course_data[str(settings['courseId'])])
-            if any(grades[k] not in tuple('GFEDCBAS') for k in ('distance','surface','strategyAptitude')):
-                raise ValueError('Invalid opponent aptitudes.')
+            uma,strategy,grades = self.validate(participant,settings)
             row = dict(uma['stats'],strategy=STYLE[strategy][0],teamRank=0,charaId=uma['charaId'],
                        fans=uma['fans'],careerWins=uma['careerWins'],distanceAptitude=grades['distance'],
                        surfaceAptitude=grades['surface'],strategyAptitude=grades['strategyAptitude'])

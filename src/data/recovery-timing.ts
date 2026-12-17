@@ -4,7 +4,7 @@ import type { RecoveryTiming } from './effect-types';
 import { atTime, trace } from './effect-sampling';
 import { selfSpeedAt } from './mechanics-effects';
 import type { CourseReference } from './reference';
-import { mechanicsContext, hpReference } from './mechanics-model';
+import { mechanicsContext, hpDrain } from './mechanics-model';
 import { distanceAptitude } from './race-stats';
 import { effectiveStrategyCode } from './skill-details';
 export function recoveryTimingFor(race:Race,runner:Runner,analysis:Pick<RaceAnalysis,'runners'>,activation:SkillActivation,restored:number|null,nominal:number|null,course:CourseReference|null):RecoveryTiming {
@@ -21,7 +21,8 @@ export function recoveryTimingFor(race:Race,runner:Runner,analysis:Pick<RaceAnal
   else if(ctx&&eventDistance!==null&&restored!==null&&before?.sample.hp!=null&&stats.speed.final!==null&&stats.guts.final!==null&&stats.power.final!==null&&ctx.distanceRank!==null){
     const base=20-(ctx.course.distance-2000)/1000,term=Math.sqrt(500*stats.speed.final)*distanceAptitude[ctx.distanceRank-1]*.002,style=({1:.962,2:.975,3:.994,4:1,5:.95} as Record<number,number>)[ctx.style];
     const maxSpurt=(base*style+term+.01*base)*1.05+term+(450*stats.guts.final)**.597*.0001,minimum=.85*base+Math.sqrt(200*stats.guts.final)*.001;
-    let cost=0,known=true;for(let d=eventDistance;d<ctx.course.distance-60;){const next=Math.min(ctx.course.distance-60,d+5),mid=(d+next)/2,slope=ctx.course.slopes.find(s=>mid>=s.start&&mid<s.start+s.length)?.slopePercent??0,speed=Math.min(30,Math.max(minimum,maxSpurt-(slope>0?slope*200/stats.power.final:0))),rate=hpReference(ctx,speed,mid);if(rate===null){known=false;break;}cost+=rate*(next-d)/speed;d=next;}
+    const drain=hpDrain(ctx);
+    let cost=0,known=true;for(let d=eventDistance;d<ctx.course.distance-60;){const next=Math.min(ctx.course.distance-60,d+5),mid=(d+next)/2,slope=ctx.course.slopes.find(s=>mid>=s.start&&mid<s.start+s.length)?.slopePercent??0,speed=Math.min(30,Math.max(minimum,maxSpurt-(slope>0?slope*200/stats.power.final:0))),rate=drain(speed,mid);if(rate===null){known=false;break;}cost+=rate*(next-d)/speed;d=next;}
     if(known){referenceMaxSpurtHpCost=cost;const pre=before.sample.hp,post=Math.min(detail.statBreakdown.startingHp.modeled??Infinity,pre+restored);referenceBudgetBefore=cost>0?Math.min(1,Math.max(0,pre/cost)):1;referenceBudgetAfter=cost>0?Math.min(1,Math.max(0,post/cost)):1;
       referenceBudgetOutcome=pre>=cost?'already-covered':post>=cost?'unlocked':'still-short';benefitReason=referenceBudgetOutcome==='unlocked'?'This heal covers the reference maximum-spurt HP shortfall.':referenceBudgetOutcome==='already-covered'?'The reference maximum-spurt HP budget was already covered.':'The reference maximum-spurt HP budget remains short.';}
   }

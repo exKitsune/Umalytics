@@ -90,7 +90,8 @@ console.log('Analysis follow-up: condition blockers, latched prerequisites, skip
 // The ordinary dashboard remains available without authorizing any mechanics.
 const {recordedDashboard}=await import('../src/analysis/recorded');
 const {parseRaceJson}=await import('../src/data/import');
-const {packDashboard,restoreDashboard}=await import('../src/analysis/dashboard-codec');
+const {encodeSnapshot}=await import('../scripts/dashboard-snapshot');
+const {packDashboard,restoreDashboard,readSnapshot}=await import('../src/analysis/dashboard-codec');
 const observations=recordedDashboard(parseRaceJson(JSON.parse(readFileSync(new URL('./fixtures/race.json',import.meta.url),'utf8')))[0]);
 assert.equal(observations.analysis.source,'recorded');
 for(const runner of Object.values(observations.runners)){assert.equal(runner.spurt.target,null);assert.equal(runner.totals.benefit,null);assert.deepEqual(runner.motion.samples,[]);}
@@ -98,6 +99,22 @@ for(const runner of Object.values(observations.analysis.runners)){assert.equal(r
 const before=JSON.stringify(observations),after=restoreDashboard(JSON.parse(JSON.stringify(packDashboard(observations))));
 assert.equal(JSON.stringify(after),before,'Dashboard codec preserves observations and missing mechanics.');
 
+// Repeated scalar runs and identical exact columns round-trip on both
+// the eager and the lazy trajectory readers, including the final boundary.
+const repeated=JSON.parse(before),repeatedId=Object.keys(repeated.runners)[0];
+const trajectory=Array.from({length:64},(_,i)=>{
+  const speed=i<8?null:i<59?17.125:0;
+  return {time:i/15,speed,actual:speed,target:speed===null?null:{min:speed,mid:speed,max:speed},active:i>=8};
+});
+repeated.runners[repeatedId].motion.samples=trajectory;
+const compact=JSON.parse(JSON.stringify(packDashboard(repeated)));
+const encodedColumns=compact.tables[repeatedId].motion.columns;
+assert.deepEqual(encodedColumns.find((c:any)=>c.key==='speed').ends,[8,59,64]);
+assert.equal(encodedColumns.find((c:any)=>c.key==='actual').source,1);
+for(const lazy of [false,true]){
+  const decoded=restoreDashboard(structuredClone(compact),lazy);
+  assert.deepEqual(decoded.runners[repeatedId].motion.samples,trajectory);
+}
 // Saved dashboards defer parsing trajectories until their runner is inspected.
 const fixture=JSON.parse(before);
 const tableRunner=Object.keys(fixture.runners)[0];
@@ -113,6 +130,29 @@ const motion=restored.runners[tableRunner].motion;
 assert.ok(Object.getOwnPropertyDescriptor(motion,'samples')?.get);
 assert.deepEqual(motion.samples,[sample]);
 assert.equal(Object.getOwnPropertyDescriptor(motion,'samples')?.get,undefined);
+
+// A saved snapshot remains valid JSON. Opening it defers each runner and
+// preserves nullable doubles, including subnormals and column aliases.
+const binary=JSON.parse(before),utf8=new TextEncoder();
+const chart=binary.runners[repeatedId];
+chart.motion.samples=trajectory.map(({time},i)=>{
+  const speed=i===0?null:i===1?Number.MIN_VALUE:i===2?Number.MAX_VALUE:time;
+  return {time,speed,actual:speed};
+});
+chart.inferredMotion=chart.motion;
+const expectedBinary=JSON.parse(JSON.stringify(binary));
+const binaryPacked=packDashboard(binary);
+chart.inferredMotion=null;
+const snapshot=encodeSnapshot({value:binary},binaryPacked.tables);
+assert.ok(JSON.parse(snapshot).tables[repeatedId].motion.columns[1].doubles);
+const opened=restoreDashboard(readSnapshot(utf8.encode(snapshot)),true);
+assert.ok(Object.getOwnPropertyDescriptor(opened.runners[repeatedId].motion,'samples')?.get);
+assert.equal(opened.runners[repeatedId].motion,opened.runners[repeatedId].inferredMotion);
+assert.deepEqual(JSON.parse(JSON.stringify(opened)),expectedBinary);
+assert.deepEqual(restoreDashboard(readSnapshot(utf8.encode(JSON.stringify(servicePacked))),true).runners[tableRunner].motion.samples,[sample]);
+assert.throws(()=>readSnapshot(utf8.encode(snapshot.slice(0,-1))),/Incomplete dashboard/);
+const badColumn=snapshot.replace(/"doubles":"[^"]+"/,'"doubles":"AA=="');
+assert.throws(()=>readSnapshot(utf8.encode(badColumn)).value.runners[repeatedId].motion.samples,/column length/);
 
 // Simulate hover, then a policy change between preloading and clicking.
 // Never publish the old dashboard, and reauthorize even on a warm reopen.

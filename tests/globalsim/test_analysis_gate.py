@@ -93,12 +93,46 @@ class AnalysisGateTests(unittest.TestCase):
             result = gate.evaluate_for_analysis(self.capture, self.registry if registry is None else registry,
                 self.simulator_bindings, evidence=self.evidence(era), context=context,
                 inference_bindings=self.inference_bindings if inference else {})
+            if runtime.called:
+                owner, snapshot = runtime.call_args.kwargs['_verified_references']
+                self.assertIs(owner, self.simulator.config)
+                self.assertIs(snapshot, refs.return_value)
         return result, refs.call_count, runtime.call_count
 
     def revalidate(self, plan, era='future', **changes):
         args = {'evidence':self.evidence(era), 'measured_artifact_sha256':self.inference.artifact_sha256,
                 'measured_data_sha256':self.inference.data_sha256, **changes}
         return gate.revalidate_inference_plan(plan, self.capture, self.registry, self.inference_bindings, **args)
+
+    def test_reference_reuse_checks_content_catalog_and_geometry(self):
+        import os
+        from globalsim_bridge.reference_snapshot import freeze
+        cache = gate.ReferenceCache()
+        source = self.root/'metadata'
+        source.write_bytes(b'abc')
+        shape = self.root/'data/course_geometry/1.json'
+        shape.parent.mkdir(parents=True)
+        shape.write_bytes(b'{}')
+        catalog = freeze({'version': 1})
+        config = replace(self.config, skill_catalog=catalog)
+        def load(config):
+            return SimpleNamespace(source_files={'app/metadata': {'sha256':gate._file_sha(source)}},
+                                   geometry_hashes={'1':gate._file_sha(shape)})
+        with patch.object(gate.adapter,'APP_BASELINE_PINS',{'metadata':None}), \
+             patch.object(gate.adapter,'ENGINE_FILE_PINS',{}), \
+             patch.object(gate,'_load_references',side_effect=load) as loader:
+            first = cache.get(config)
+            self.assertIs(cache.get(replace(config)), first)
+            stamp = source.stat()
+            source.write_bytes(b'xyz')
+            os.utime(source, ns=(stamp.st_atime_ns,stamp.st_mtime_ns))
+            second = cache.get(config)
+            self.assertIsNot(first,second)
+            shape.write_bytes(b'[]')
+            third = cache.get(config)
+            self.assertIsNot(second,third)
+            self.assertIsNot(cache.get(replace(config,skill_catalog=freeze({'version':2}))),third)
+            self.assertEqual(loader.call_count,4)
 
     def test_old_unknown_future_and_unconfigured_gate_touch_no_model_resources(self):
         for era, registry in (('old', self.registry), (None, self.registry), ('future', self.registry),

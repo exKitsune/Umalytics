@@ -40,6 +40,22 @@ class CompactTraceTests(unittest.TestCase):
                 with self.subTest(column=CORE_INDICES[column],value=value):
                     self.assertEqual(validate_trace(wire,1) is None,expected)
 
+    def test_compact_event_validation_matches_expanded(self):
+        for column in range(13):
+            for value in (-1,0,1,2,3,1.5,None,True,[],{},'3',float('nan'),float('inf')):
+                wire = fixture()['wire']
+                wire['events'][0][column] = value
+                try:
+                    expected = validate_trace(expand_trace(wire),1) is None
+                except (ValueError,TypeError,OverflowError):
+                    expected = False
+                with self.subTest(column=column,value=value):
+                    self.assertEqual(validate_trace(wire,1) is None,expected)
+        wire = fixture()['wire']
+        wire['events'].append(deepcopy(wire['events'][0]))
+        wire['observations'] += 2
+        self.assertIsNotNone(validate_trace(wire,1))
+
     def test_exact_expansion_and_immutable_wire(self):
         v=fixture();before=deepcopy(v['wire']);expanded=expand_trace(v['wire'])
         self.assertEqual(expanded['motion'],v['motion']);self.assertEqual(expanded['events'],v['events'])

@@ -10,16 +10,23 @@ export const positionCheckpoints=[
 
 /** Standing on the first recorded frame at/after this runner crosses each
  * boundary. Ranks are discrete: never interpolate a fractional place. */
-export function checkpointPositions(samples:Pick<AnalyticsSample,'distance'|'rank'>[],length:number|null){
+export function checkpointIndices(samples:Pick<AnalyticsSample,'distance'>[],length:number|null){
   let cursor=0;
-  return Object.fromEntries(positionCheckpoints.map(checkpoint=>{
-    if(length===null||!Number.isFinite(length)||length<=0)return [checkpoint.key,null];
+  return positionCheckpoints.map(checkpoint=>{
+    if(length===null||!Number.isFinite(length)||length<=0)return null;
     const boundary=checkpoint.distance(length);
     while(cursor<samples.length&&(samples[cursor].distance===null||samples[cursor].distance!<boundary))cursor++;
-    const sample=samples[cursor],first=samples[0];
+    const first=samples[0];
     // A truncated recording starting after the boundary cannot establish it.
     const crossed=first?.distance!=null&&first.distance<=boundary;
-    const rank=sample?.rank;
-    return [checkpoint.key,crossed&&rank!=null&&Number.isInteger(rank)&&rank>0?rank:null];
+    return crossed&&cursor<samples.length?cursor:null;
+  });
+}
+
+export function checkpointPositions(samples:Pick<AnalyticsSample,'distance'|'rank'>[],length:number|null){
+  const indices=checkpointIndices(samples,length);
+  return Object.fromEntries(positionCheckpoints.map((checkpoint,i)=>{
+    const index=indices[i],rank=index===null?null:samples[index].rank;
+    return [checkpoint.key,rank!=null&&Number.isInteger(rank)&&rank>0?rank:null];
   }));
 }

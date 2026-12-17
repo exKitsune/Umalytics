@@ -7,10 +7,15 @@ import {motionIndex as m} from './trace';
 /** The target-speed calculation reads the PREVIOUS tick's voluntary move.
  * Motion rows precede overlap correction; frame lanes follow that correction. */
 export function previousLaneMoves(race:Race,runnerId:string,rows:readonly number[][]):(boolean|null)[]{
-  const beforeFrame=new Map(race.frames.slice(1).map((frame,i)=>[frame.time,race.frames[i]]));
+  const frames=race.frames,slot=race.runners.findIndex(r=>r.id===runnerId);
+  let index=0;
   return rows.map((row,i)=>{
     const previous=rows[i-1];if(!previous)return false;
-    const before=beforeFrame.get(previous[m.time]),start=before?.runners.find(s=>s.runnerId===runnerId)?.lane;
+    const time=previous[m.time];
+    while(index+1<frames.length&&frames[index+1].time<=time)index++;
+    const before=index>0&&frames[index].time===time?frames[index-1]:undefined;
+    const runner=before?.runners[slot];
+    const start=runner?.runnerId===runnerId?runner.lane:before?.runners.find(s=>s.runnerId===runnerId)?.lane;
     if(start==null||Math.abs(previous[m.time]-before!.time-previous[m.dt])>1e-4
       ||Math.abs(row[m.time]-previous[m.time]-row[m.dt])>1e-4)return null;
     return Math.fround(previous[m.lane])!==Math.fround(start);

@@ -40,17 +40,26 @@
   let comparingStats=false;
   $: displayedSetup={...job.setup,participants:job.setup.participants.map(p=>({...p,uma:variant>0&&job.setup.variations?.participantId===p.id?job.setup.variations.builds[variant-1]:p.uma}))};
   $: comparisonCourse=reference.courses[job.setup.courseId];
+  $: rotations=new Map(job.setup.participants.flatMap(p=>{
+    const team=job.setup.teams?.find(t=>t.id===p.team&&t.rotation);
+    return team?[[p.id,team.name] as const]:[];
+  }));
+  $: teamScores=(job.setup.teams??[]).map(team=>{
+    const ids=new Set(job.setup.participants.filter(p=>p.team===team.id).map(p=>p.id));
+    return {...team,ids,wins:variantRuns.filter(run=>run.runners.some(r=>ids.has(r.id)&&r.place===1)).length};
+  }).filter(t=>t.ids.size>0);
   $: teamRace=variantRuns[0]&&comparisonCourse?initialRace(displayedSetup,variantRuns[0],job.id,job.engine.version,reference):null;
   $: definitionRace=(definitionId!==null||comparingStats)?teamRace:null;
   $: participantsById=new Map(job.setup.participants.map(p=>[p.id,p]));
   $: teamLabels=Object.fromEntries(rows.map(row=>[row.id,job.total===1?finishPlace(row.place.mean)??'—':`${pct(row.win)} wins`]));
-  $: comparisonProfiles=definitionRace?.runners.map(r=>({...rawProfile(r,comparisonCourse),name:`#${r.index+1} ${r.name}`,mood:r.mood??null,moods:variantRuns.some(run=>run.moods[r.index]!==r.mood)?[1,2,3,4,5].map(mood=>({mood,weight:variantRuns.filter(run=>run.moods[r.index]===mood).length})).filter(m=>m.weight>0):undefined}))??[];
+  $: comparisonProfiles=definitionRace?.runners.filter(r=>!rotations.has(r.id)).map(r=>({...rawProfile(r,comparisonCourse),name:`#${r.index+1} ${r.name}`,mood:r.mood??null,moods:variantRuns.some(run=>run.moods[r.index]!==r.mood)?[1,2,3,4,5].map(mood=>({mood,weight:variantRuns.filter(run=>run.moods[r.index]===mood).length})).filter(m=>m.weight>0):undefined}))??[];
   $: definitionRunner=definitionRace?.runners.find(r=>r.id===current?.id)??null;
-  $: lobby=lobbyMetrics(variantRuns);
+  $: lobby=resultView==='statistics'?lobbyMetrics(variantRuns):{};
+  $: currentSkills=resultView==='overview'&&current?current.skills:[];
   let skillSort:SkillSort='gain',skillDirection:SortDirection='desc';
   function sortBy(key:SkillSort){skillDirection=skillSort===key?(skillDirection==='desc'?'asc':'desc'):key==='name'?'asc':'desc';skillSort=key;}
-  $: sortedSkills=current?sortSkills(current.skills,skillSort,skillDirection,current.win,id=>skillName(reference,id),impacts):[];
-  $: efficiencyScale=Math.max(.01,...(current?.skills??[]).map(s=>Math.abs(s.per100Sp??0)));
+  $: sortedSkills=current?sortSkills(currentSkills,skillSort,skillDirection,current.win,id=>skillName(reference,id),impacts):[];
+  $: efficiencyScale=Math.max(.01,...currentSkills.map(s=>Math.abs(s.per100Sp??0)));
   $: participantIndex=job.setup.participants.findIndex(p=>p.id===current?.id);
   $: witChances=currentBuild?.stats.wisdom!=null?variantRuns.filter(r=>r.runners.some(p=>p.id===current?.id)).map(r=>skillCheckChance(currentBuild!.stats.wisdom!,r.moods[participantIndex])):[];
   $: witReliability=witChances.length?witChances.reduce((sum,p)=>sum+p,0)/witChances.length:null;
@@ -75,19 +84,22 @@
   const statLabel=(key:string)=>key==='wisdom'?'Wit':key.charAt(0).toUpperCase()+key.slice(1);
 
   $: variantRuns=job.runs.filter(r=>(r.variantIndex??0)===variant);
-  $: rows=aggregate(variantRuns);
-  $: current=rows.find(r=>r.id===selected)??rows[0];
-  $: matchups=current?headToHead(variantRuns,current.id):[];
+  // A slot in a rotating trio has no single build, skill list or portrait.
+  $: summaryRuns=!rotations.size?variantRuns:variantRuns.map(run=>({...run,runners:run.runners.map(r=>
+    rotations.has(r.id)?{...r,name:rotations.get(r.id)+' · Random',skills:[]}:r)}));
+  $: rows=aggregate(summaryRuns);
+  $: current=rows.find(r=>r.id===selected)??rows.find(r=>!rotations.has(r.id))??rows[0];
+  $: matchups=resultView==='overview'&&current?headToHead(summaryRuns,current.id):[];
   $: fieldGain=Math.max(.01,...rows.map(r=>Math.abs(r.gain.mean??0)));
   $: timeLow=Math.min(...rows.map(r=>r.time.p10??Infinity));
   $: timeHigh=Math.max(timeLow+.05,...rows.map(r=>r.time.p90??-Infinity));
   const placeColors=['#e5c35e','#a9c4db','#d5a079','#8ebcac','#8aabd0','#a79bc9','#b08dbb','#9b9baa','#818992'];
   const placeColor=(i:number)=>placeColors[Math.min(i,placeColors.length-1)];
-  const identity=(id:string)=>job.setup.variations?.participantId===id&&variant>0?job.setup.variations.builds[variant-1]:job.setup.participants.find(p=>p.id===id)?.uma;
+  $: identity=(id:string)=>rotations.has(id)?undefined:job.setup.variations?.participantId===id&&variant>0?job.setup.variations.builds[variant-1]:job.setup.participants.find(p=>p.id===id)?.uma;
   const timePosition=(t:number|null)=>Math.max(0,Math.min(100,100*((t??timeLow)-timeLow)/(timeHigh-timeLow)));
   const combinedCarry=(row:ReturnType<typeof aggregate>[number])=>Math.min(Math.max(0,row.gain.mean??0),Math.max(0,row.carryover.mean??0));
-  $: gainScale=Math.max(.01,...(current?.skills??[]).map(s=>Math.abs(s.gain.mean??0)));
-  $: missingCarryover=current?.skills.some(s=>!s.carryoverRecorded)??false;
+  $: gainScale=Math.max(.01,...currentSkills.map(s=>Math.abs(s.gain.mean??0)));
+  $: missingCarryover=currentSkills.some(s=>!s.carryoverRecorded);
   const fmt=(v:number|null,d=2)=>v==null?'—':v.toFixed(d);
   const pct=(v:number|null)=>v==null?'—':`${(v*100).toFixed(1)}%`;
   const amount=(v:number|null,unit:string,d=2)=>v==null?'—':`${fmt(v,d)} ${unit}`;
@@ -99,7 +111,12 @@
   <div class="result-heading"><div><span class="eyebrow">{job.total===1?'SIMULATED RACE':'MULTI RACE ANALYSIS'}</span><h2>{job.completed} / {job.total} races</h2></div></div>
   {#if job.setup.variations}<label class="version-choice">Displayed version<select bind:value={variant}><option value={0}>Original</option>{#each job.setup.variations.builds as build,i}<option value={i+1}>{build.name}</option>{/each}</select></label>{/if}
   {#if rows.length}
-    {#if teamRace}<RaceTeams race={teamRace} {reference} selected={current?.id??''} onSelect={id=>selected=id} runnerLabels={teamLabels}/>{/if}
+    {#if rotations.size}
+      <div class="team-scores">{#each teamScores as t}
+        <div><strong>{t.name}</strong>{#if t.rotation}<small>{t.rotation.event.toUpperCase()} · Random each race</small>{/if}
+          <b>{pct(t.wins/variantRuns.length)} wins</b></div>
+      {/each}</div>
+    {:else if teamRace}<RaceTeams race={teamRace} {reference} selected={current?.id??''} onSelect={id=>selected=id} runnerLabels={teamLabels}/>{/if}
     <nav class="result-views" aria-label="Simulation result sections">
       <button class:active={resultView==='overview'} aria-pressed={resultView==='overview'} onclick={()=>resultView='overview'}><SimSymbol name="trophy" size={21}/><span>Overview</span></button>
       <button class:active={resultView==='statistics'} aria-pressed={resultView==='statistics'} onclick={()=>resultView='statistics'}><SimSymbol name="batch" size={21}/><span>Averaged race statistics</span></button>
@@ -107,11 +124,11 @@
     </nav>
     {#if resultView==='statistics'&&current}
       <div class="statistics-runners" role="group" aria-label="Select runner for average statistics">{#each rows as row}{@const uma=identity(row.id)}<button class:chosen={row.id===current.id} aria-pressed={row.id===current.id} onclick={()=>selected=row.id}>{#if uma&&portraitUrl(uma)}<img src={portraitUrl(uma)!} alt=""/>{/if}<span><small>#{row.slot}</small> {row.name}</span></button>{/each}</div>
-      <AverageRaceStats runner={current} {lobby} onCompare={()=>comparingStats=true}/>
+      <AverageRaceStats runner={current} {lobby} onCompare={rotations.size===job.setup.participants.length?undefined:()=>comparingStats=true}/>
     {:else if resultView==='races'}
       <IndividualRaces runs={variantRuns} setup={job.setup} {opening} {onOpen}/>
     {:else}
-    <div class="results-caption"><span><SimSymbol name="trophy" size={18}/> Finishing results</span><button onclick={()=>comparingStats=true}>Compare raw stats</button></div>
+    <div class="results-caption"><span><SimSymbol name="trophy" size={18}/> Finishing results</span>{#if rotations.size<job.setup.participants.length}<button onclick={()=>comparingStats=true}>{rotations.size?'Compare fixed runners':'Compare raw stats'}</button>{/if}</div>
     <div class="table-scroll race-result-table"><table aria-label="Averaged race results"><thead><tr><th>Uma</th><th class="gold">1st</th><th class="silver">2nd</th><th class="bronze">3rd</th><th><div class="podium-pair"><span>Top 2</span><span>Top 3</span></div></th><th>Mean place</th><th>Finish time <small>10–90% · median</small></th><th>HP left</th><th>Skill gain</th><th>Full spurt</th></tr></thead><tbody>{#each rows as row}
       {@const uma=identity(row.id)}{@const carry=combinedCarry(row)}
       <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -120,20 +137,20 @@
         {#each [row.win,row.placements[1]??0,row.placements[2]??0] as p,i}<td style={`--place:${placeColor(i)}`}><strong class="podium-value">{pct(p)}</strong><div class="result-meter"><span style:width={`${percentWidth(p)}%`}></span></div></td>{/each}
         <td><div class="podium-pair"><div class="podium-ring" style={`--ring:${percentWidth(row.top2)}%;`}><span>{pct(row.top2)}</span></div><div class="podium-ring" style={`--ring:${percentWidth(row.podium)}%;`}><span>{pct(row.podium)}</span></div></div></td><td>{fmt(row.place.mean)}</td>
         <td class="time-cell" title={`10–90%: ${amount(row.time.p10,'s')} to ${amount(row.time.p90,'s')}; median ${amount(row.time.median,'s')}`}><b>{amount(row.time.mean,'s')}</b><div class="time-spread" aria-hidden="true"><span style:left={`${timePosition(row.time.p10)}%`} style:width={`${Math.max(.7,timePosition(row.time.p90)-timePosition(row.time.p10))}%`}></span><i style:left={`${timePosition(row.time.median)}%`}></i></div></td>
-        <td>{fmt(row.hp.mean,0)}<div class="result-meter hp-meter" aria-hidden="true"><span style:width={`${percentWidth((row.hp.mean??0)/Math.max(1,row.metrics.find(m=>m.key==='Starting HP')?.mean??row.hp.mean??1))}%`}></span></div></td>
+        <td>{fmt(row.hp.mean,0)}<div class="result-meter hp-meter" aria-hidden="true"><span style:width={`${percentWidth((row.hp.mean??0)/Math.max(1,row.startingHp??row.hp.mean??1))}%`}></span></div></td>
         <td class="result-gain">{amount(row.gain.mean,'m')}<div class="gain-track" title={`Carryover: ${amount(row.carryover.mean,'m')}`}><span class="direct-fill" style:width={`${Math.max(0,(row.gain.mean??0)-carry)/fieldGain*100}%`}></span><span class="carry-fill" style:width={`${carry/fieldGain*100}%`}></span></div></td>
         <td>{pct(row.fullSpurt)}<div class="result-meter" aria-hidden="true"><span style:width={`${percentWidth(row.fullSpurt)}%`}></span></div></td>
       </tr>{/each}</tbody></table></div>
     {#if current}<div class="batch-cards"><div><small>Finish time · median</small><strong>{fmt(current.time.median)} s</strong><span>10–90%: {fmt(current.time.p10)}–{fmt(current.time.p90)} s</span></div><div><small>Combined effectiveness</small><strong>{pct(current.effectiveness.mean)}</strong><span>{current.effectiveness.n} assessed races</span></div><div><small>Full spurt</small><strong>{pct(current.fullSpurt)}</strong><span>Exhausted: {pct(current.exhaustion)}</span></div><div><small>Combined movement gain</small><strong>{fmt(current.gain.mean)} m</strong><span class="carry-total">Average carryover: {fmt(current.carryover.mean)} m</span></div></div>
-    <div class="impact-controls"><div><strong>Win impact</strong>{#if automatic}<label class="automatic-skills"><input type="checkbox" checked={automatic.enabled} onchange={e=>onAutomatic(e.currentTarget.checked)}/>Automatic skills <b>{automatic.completeSkills} / {automatic.totalSkills}</b><span>{automatic.pairs} pairs each · {automatic.phase==='waiting'?'Waiting for your run':automatic.phase}</span></label>{#if automatic.activeJob&&['queued','running'].includes(automatic.activeJob.phase)}<progress aria-label="Automatic skill batch progress" max={automatic.activeJob.total} value={automatic.activeJob.completed}></progress>{/if}{#if automatic.error}<small role="alert">{automatic.error}</small>{/if}{/if}</div><label>Additional pairs<input type="number" min="5" max="500" step="5" bind:value={impactCount}/></label><small>{impactCount*2||'—'} races per skill measurement</small></div>
-    {#if currentBuild}<div class="stat-impact-heading"><h3>{current.name} · stat sensitivity</h3><span>−{STAT_RANGE} to +{STAT_RANGE} · steps of {STAT_STEP}</span></div><div class="stat-impacts">{#each statKeys as stat}{@const measured=[...impacts.values()].filter(r=>r.target.kind==='stat'&&r.target.stat===stat)}<button style={`--stat:${statColors[stat]}`} onclick={()=>curveStat=stat}><span><GameIcon name={`stat-${stat}`} size={22}/>{statLabel(stat)}</span><strong>{currentBuild.stats[stat]}</strong><small>{measured.length?`${measured.length} measured ${measured.length===1?'value':'values'}`:'Explore win-rate curve'} <b>→</b></small></button>{/each}</div>{/if}
+    {#if currentBuild}<div class="impact-controls"><div><strong>Win impact</strong>{#if automatic}<label class="automatic-skills"><input type="checkbox" checked={automatic.enabled} onchange={e=>onAutomatic(e.currentTarget.checked)}/>Automatic skills <b>{automatic.completeSkills} / {automatic.totalSkills}</b><span>{automatic.pairs} pairs each · {automatic.phase==='waiting'?'Waiting for your run':automatic.phase}</span></label>{#if automatic.activeJob&&['queued','running'].includes(automatic.activeJob.phase)}<progress aria-label="Automatic skill batch progress" max={automatic.activeJob.total} value={automatic.activeJob.completed}></progress>{/if}{#if automatic.error}<small role="alert">{automatic.error}</small>{/if}{/if}</div><label>Additional pairs<input type="number" min="5" max="500" step="5" bind:value={impactCount}/></label><small>{impactCount*2||'—'} races per skill measurement</small></div>
+    <div class="stat-impact-heading"><h3>{current.name} · stat sensitivity</h3><span>−{STAT_RANGE} to +{STAT_RANGE} · steps of {STAT_STEP}</span></div><div class="stat-impacts">{#each statKeys as stat}{@const measured=[...impacts.values()].filter(r=>r.target.kind==='stat'&&r.target.stat===stat)}<button style={`--stat:${statColors[stat]}`} onclick={()=>curveStat=stat}><span><GameIcon name={`stat-${stat}`} size={22}/>{statLabel(stat)}</span><strong>{currentBuild.stats[stat]}</strong><small>{measured.length?`${measured.length} measured ${measured.length===1?'value':'values'}`:'Explore win-rate curve'} <b>→</b></small></button>{/each}</div>{/if}
     {#if impactJobs.length}<details class="measurements"><summary>Saved win-impact measurements · {impactJobs.length}</summary>{#each impactJobs as measured}<p>{measured.setup.participants.find(p=>p.id===measured.setup.variations?.participantId)?.uma.name} · {measured.setup.variations?.builds[0]?.name} · {measured.completed}/{measured.total} · {measured.phase}</p>{/each}</details>{/if}
     <details class="distribution-panel" open><summary>{current.name} · placements &amp; matchups</summary><div class="insight-grid">
       <div><h4>Finishing placement</h4><div class="placement-chart" role="img" aria-label={current.placements.map((p,i)=>`Place ${i+1}: ${pct(p)}`).join(', ')}>{#each current.placements as p,i}<div class="placement-column"><small>{pct(p)}</small><div><span style={`height:${Math.max(1,percentWidth(p))}%;background:${placeColor(i)}`}></span></div><b>{i+1}</b></div>{/each}</div><p>{current.n} races · each bar is the share finishing in that place.</p></div>
       <div><h4>Finishes ahead of</h4><div class="matchup-list">{#each matchups as m}<div title={`${m.ahead} ahead in ${m.n} shared races${m.ties?`; ${m.ties} tied`:''}`}><span>{#if m.slot}<small>#{m.slot} </small>{/if}{m.name}</span><div class="matchup-track"><b style:width={`${percentWidth(m.rate)}%`}></b></div><strong>{pct(m.rate)}</strong><small>{m.n} races</small></div>{/each}{#if !matchups.length}<p>Add opponents to compare finishing order.</p>{/if}</div><p>Observed in this field; a matchup rate is not a one-on-one win prediction.</p></div>
     </div></details>
     <ConditionInsights setup={job.setup} runs={variantRuns} participantId={current.id}/>
-    <div class="skill-heading">
+    {#if currentBuild}<div class="skill-heading">
       <div class="result-heading"><h3>{current.name} · skills</h3><div class="skill-summary"><span class="wit-number" title="Chance to pass a required Wit check: max(20%, 100% − 9000 / initial Wit). Includes the batch’s moods and the stat soft cap; excludes green skills and strategy aptitude. Guaranteed skills do not roll."><GameIcon name="stat-wisdom" size={19}/>Wit reliability <b>{pct(witReliability)}</b></span><span class="race-count">{current.n} races</span></div></div>
       <div class="gain-legend"><span><b class="direct-key"></b>Direct gain</span><span><b class="carry-key"></b>Carryover · included in total</span><small>Averages per race, including nonactivations</small></div>
     </div>
@@ -164,7 +181,7 @@
           <td class="efficiency-cell">{amount(s.per100Sp,'m')}{#if s.per100Sp!==null}<div class="rate-track efficiency" class:loss={s.per100Sp<0} title="Average distance gain per 100 skill points"><span style:width={`${Math.abs(s.per100Sp)/efficiencyScale*100}%`}></span></div>{/if}</td>
         </tr>
       {/each}</tbody>
-    </table></div>{/if}
+    </table></div>{/if}{/if}
     <details class="run-details"><summary>Run details</summary><p>Starting seed <b>{job.setup.seed}</b> · {job.setup.shuffleGates?'Gates shuffled':'Fixed gates'}</p></details>
     <details><summary>How to read these results</summary><p>WR when activated shows the percentage-point difference from the runner’s overall win rate, with both rates underneath; it does not measure causation. Effectiveness excludes wit failures; assessable condition failures count as zero. Wit reliability is the calculated chance per required check, averaged over the batch’s moods; guaranteed skills bypass it. Gain per race includes nonactivations. Combined gains are calculated together within each race before averaging.</p><p>Movement and time gains use the same fixed-context velocity comparisons as the race dashboard. They are estimates of an effect’s contribution, not a prediction of a different finishing order. Win impact uses separate races with identical starting seed, gate and mood schedules. Skill impact is the original win rate minus the rate without that skill; stat impact is the changed rate minus the original. Measurements accumulate distinct matched seeds, excluding repeat runs and isolating each engine and race setup. Seed pinning applies to the race setup; these analysis runs always draw fresh seeds. Values are percentage points (pp), not relative percentages. They include activation reliability. Later random decisions can diverge after a change. Open a measurement for its win rates, paired sample count and approximate 95% uncertainty range; a range crossing zero is not conclusive. Gain ranges include nonactivations and exclude unavailable estimates.</p></details>
     {/if}
@@ -195,4 +212,7 @@
   .results-caption{display:flex;justify-content:space-between;align-items:center;gap:12px}.results-caption>span{display:flex;align-items:center;gap:9px;font-weight:600;color:#e5c35e}.race-result-table th small{display:block;font-size:9px;white-space:nowrap;margin-top:4px}.runner-choice{display:flex;align-items:center;gap:9px;text-align:left;max-width:230px}.runner-choice img{width:34px;height:34px;object-fit:contain;border-radius:50%}.runner-choice>span{display:grid;gap:4px;white-space:normal;min-width:125px}.runner-choice small{color:var(--muted);font-size:9px}.runner-choice strong{font-size:12px}.race-result-table .placement-bar{height:5px;margin-top:10px}.podium-value{color:var(--place);font-size:13px}.result-meter{height:5px;min-width:55px;margin-top:8px;border-radius:3px;background:color-mix(in srgb,var(--text) 6%,transparent);overflow:hidden}.result-meter>span{display:block;height:100%;background:var(--place,#8db9ca);border-radius:3px}.hp-meter>span{background:#73c9a0}.podium-ring{display:grid;place-items:center;width:49px;height:49px;margin-left:auto;border-radius:50%;background:conic-gradient(#79b9bd var(--ring),var(--border) 0);position:relative}.podium-ring:before{content:'';position:absolute;inset:3px;border-radius:50%;background:var(--panel)}.podium-ring span{position:relative;font-size:10px}.time-cell{min-width:120px}.time-spread{height:12px;margin-top:6px;position:relative;background:linear-gradient(var(--border),var(--border)) center/100% 1px no-repeat}.time-spread span{position:absolute;top:4px;height:4px;background:#91adce;border-radius:3px}.time-spread i{position:absolute;top:2px;height:8px;width:2px;background:#e0eafa}.result-gain{min-width:105px}.race-result-table .gain-track{height:5px;margin-top:8px}.race-result-table .gold{color:#e5c35e}.race-result-table .silver{color:#a9c4db}.race-result-table .bronze{color:#d5a079}.distribution-panel{background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:16px}.distribution-panel>summary{font-size:13px;font-weight:550;color:var(--text)}.insight-grid{display:grid;grid-template-columns:1fr 1.2fr;gap:28px;margin-top:18px}.insight-grid h4{margin:0 0 15px;font-size:12px;color:var(--muted);font-weight:500}.insight-grid p{font-size:10px;margin-bottom:0}.placement-chart{display:flex;gap:7px;height:160px;align-items:stretch}.placement-column{display:flex;flex:1;min-width:0;flex-direction:column;gap:7px;align-items:center}.placement-column small{font-size:9px;font-variant-numeric:tabular-nums}.placement-column>div{height:110px;width:100%;max-width:40px;display:flex;align-items:flex-end;background:color-mix(in srgb,var(--text) 3%,transparent);border-radius:4px;overflow:hidden}.placement-column span{width:100%;border-radius:4px}.placement-column b{font-size:11px;font-weight:500;color:var(--muted)}.matchup-list{display:grid;gap:9px;max-height:180px;overflow:auto}.matchup-list>div{display:grid;grid-template-columns:minmax(110px,1.5fr) minmax(60px,1fr) 44px 46px;gap:9px;align-items:center;font-size:11px}.matchup-list>div>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.matchup-list>div>span small{margin-right:4px}.matchup-list strong{text-align:right;font-weight:500;color:#91c5ce}.matchup-list small{font-size:9px;color:var(--muted);text-align:right}.matchup-track{height:7px;border-radius:3px;background:var(--border);overflow:hidden}.matchup-track b{display:block;height:100%;background:linear-gradient(90deg,#7d9cb8,#8dd0c4)}@media(max-width:1050px){.insight-grid{grid-template-columns:1fr}.results-caption{align-items:flex-start;flex-direction:column}}
 
   .version-choice{display:flex;gap:12px;align-items:center;font-size:12px;color:var(--muted)}.version-choice select{padding:7px;background:var(--bg);color:var(--text);border:1px solid var(--border)}.impact-controls{display:flex;align-items:center;gap:16px;flex-wrap:wrap;border-top:1px solid var(--border);padding-top:18px}.impact-controls>div{display:grid;gap:5px;flex:1;min-width:220px}.impact-controls strong{font-size:14px}.impact-controls span,.impact-controls>small{font-size:11px;color:var(--muted)}.impact-controls label{display:flex;gap:8px;align-items:center;font-size:11px;color:var(--muted)}.impact-controls input{width:70px;padding:6px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px}.stat-impact-heading{display:flex;justify-content:space-between;align-items:center}.stat-impact-heading h3{font-size:13px;margin:0}.stat-impact-heading>span{font-size:12px;color:var(--muted)}.stat-impacts{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px}.stat-impacts>button{padding:12px;border:1px solid color-mix(in srgb,var(--stat) 35%,var(--border));border-radius:8px;background:color-mix(in srgb,var(--stat) 4%,var(--bg))}.stat-impacts>button>span{display:flex;align-items:center;gap:6px;color:var(--stat);font-size:12px}.stat-impacts>button>strong{display:block;font-size:22px;margin:8px 0;font-weight:500}.stat-impacts>button{display:grid;gap:6px;text-align:left}.stat-impacts>button>small{font-size:11px;color:var(--muted)}.stat-impacts>button b{color:var(--stat);margin-left:5px}.stat-impacts>button:hover{border-color:var(--stat)}.gain-range{display:block;font-size:9px;color:var(--muted);margin-top:6px}.measurements p{margin:5px 0;font-size:11px}@media(max-width:1100px){.stat-impacts{grid-template-columns:repeat(3,minmax(0,1fr))}}@media(max-width:650px){.stat-impacts{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  .team-scores{display:flex;gap:10px;flex-wrap:wrap}
+  .team-scores div{flex:1 1 245px;display:grid;grid-template-columns:1fr auto;align-items:center;gap:5px;padding:14px;background:var(--bg);border:1px solid var(--border);border-radius:10px}
+  .team-scores small{grid-column:1}.team-scores b{grid-column:2;grid-row:1/3;color:var(--accent-text)}
 </style>

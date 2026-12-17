@@ -7,12 +7,34 @@ import { promisify } from 'node:util';
 if(process.argv[2]==='--scenario'){
   const {importRace}=await import('../src/data/import');const {assembleReferenceData}=await import('../src/data/reference');const {analyzeRace}=await import('../src/data/analytics');
   const {createRaceMotionEngine,activationMotionKey}=await import('../src/data/race-motion');
+  const {pairedSamples}=await import('../src/data/motion-sample-index');
   const folder=resolve(process.argv[3]),input=JSON.parse(await readFile(process.argv[4],'utf8')),json=async(name:string)=>JSON.parse(await readFile(join(folder,name),'utf8'));
   const reference=assembleReferenceData(await json('metadata.json'),await json('courses.json'),await json('reference-source.json'),await json('simulator-skill-ids.json'));
   const bytes=new TextEncoder().encode(JSON.stringify(input));const race=(await importRace(bytes.buffer as ArrayBuffer,'synthetic-motion.json'))[0],analysis=analyzeRace(race,reference),engine=createRaceMotionEngine(race,reference,race.courseId,analysis);
   const full=engine.build({runnerId:race.runners[0].id}),value=full.runners[race.runners[0].id],activation=analysis.runners[race.runners[0].id].skillActivations[0];
   const excluded=activation?engine.build({runnerId:race.runners[0].id,excludeActivationKey:activationMotionKey(race.runners[0].id,activation)}).runners[race.runners[0].id]:null;
-  console.log(JSON.stringify({motion:value,excluded,cacheIdentity:engine.build({runnerId:race.runners[0].id}).runners[race.runners[0].id]===value,intervals:analysis.runners[race.runners[0].id].intervals}));
+  // The display path runs the full integrator. Compare all inputs to the
+  // benefit calculation, including expiry impulses and uncertainty bounds.
+  const runnerId=race.runners[0].id;
+  function checkPath(options:{excludeStatusKey?:string;excludeActivationKey?:string},expected:typeof value){
+    const read=pairedSamples(value.samples,engine.compare!({runnerId,...options}));
+    for(const [i,s] of expected.samples.entries()){
+      const sample=read(i)!;
+      for(const field of ['time','selfActual','targetActive','currentSpeedDelta','acceleration','accelerationRange',
+        'constrained','intervalConstrained','intervalFree','reasons'] as const){
+        assert.deepEqual(sample[field],s[field],field+' at '+s.time);
+      }
+    }
+  }
+  if(activation&&excluded)checkPath({excludeActivationKey:activationMotionKey(runnerId,activation)},excluded);
+  for(const {kind} of analysis.runners[runnerId].intervals){
+    if(!['release-conserve-power','stamina-limit-break','compete-before-spurt','secure-lead'].includes(kind))continue;
+    const options={runnerId,excludeStatusKey:'kind:'+kind};
+    checkPath(options,engine.build(options).runners[runnerId]);
+  }
+  const {explainSpeedChanges}=await import('../src/data/speed-changes');
+  const changes=explainSpeedChanges(race,reference,analysis,race.runners[0],value);
+  console.log(JSON.stringify({motion:value,excluded,changes,cacheIdentity:engine.build({runnerId:race.runners[0].id}).runners[race.runners[0].id]===value,intervals:analysis.runners[race.runners[0].id].intervals}));
 }else{
   const root=resolve(import.meta.dirname,'..'),folder=resolve(process.argv[2]),run=promisify(execFile);await mkdir(folder,{recursive:true});const reference=join(folder,'reference');await mkdir(reference);
   for(const name of ['metadata.json','reference-source.json','simulator-skill-ids.json'])await writeFile(join(reference,name),await readFile(join(root,'public/data',name)));
@@ -35,9 +57,29 @@ if(process.argv[2]==='--scenario'){
   const near=(a:number,b:number,t=.0001)=>assert.ok(Math.abs(a-b)<t,`${a} vs${b}`);
   let race=base(),result=await analyze('normal-bounded-early-path',race);assert.ok(at(result,10).free);assert.ok(at(result,10).targetActive.max>at(result,10).targetActive.min);assert.match(at(result,10).pace,/reference/);assert.equal(result.cacheIdentity,true);
   assert.ok(at(result,.1).free.mid<at(result,.1).targetActive.mid);assert.ok(at(result,2).free.mid>17);assert.ok(at(result,60).free.mid<=at(result,60).targetActive.max+.001);
+  race=base();race.runners[0].stats.power=1500;
+  race.events=[6,7,8,10].map((type,i)=>({type,time:50+i,runnerId:'fixture-0',params:[0]}));
+  result=await analyze('starts-without-an-observed-end',race);
+  assert.ok(at(result,51).accelerationRange.max>at(result,51).accelerationRange.mid);
+  near(at(result,65).accelerationRange.max,at(result,65).accelerationRange.mid);
   race=base();race.events=[event(850001)];result=await analyze('compound-target-skill-and-exclusion',race);near(at(result,51).targetActive.mid-at(result,51).targetBase.mid,.5);const excludedAt=result.excluded.samples.find((s:any)=>s.time===at(result,51).time);assert.ok(at(result,54).free.mid>result.excluded.samples.find((s:any)=>s.time===at(result,54).time).free.mid);near(at(result,51).targetActive.mid-excludedAt.targetActive.mid,.5);
   race=base();race.events=[event(850001),event(850002)];result=await analyze('compound-target-plus-acceleration',race);assert.ok(at(result,51).acceleration>.8);near(at(result,51).targetActive.mid-at(result,51).targetBase.mid,.5);
   race=base();race.events=[event(850003)];for(const f of race.frames)if(f.time>=50&&f.time<54)f.runners[0].speed=21;result=await analyze('direct-speed-normalization',race);near(at(result,51).currentSpeedDelta,1);near(at(result,51).selfActual,20);near(at(result,51).targetActive.mid,at(result,51).targetBase.mid);
+  race=base();delete race.runners[0].aptitudes.middle;race.events=[event(850003)];
+  const boundary=race.frames.find((f:any)=>f.time===50).runners;
+  boundary[0].speed=19;boundary[1].distance=boundary[0].distance+1;boundary[1].lane=boundary[0].lane;
+  result=await analyze('sparse-keeps-current-speed-and-block-boundaries',race);
+  assert.equal(result.motion.coverage.target,0);assert.equal(at(result,51).targetActive,null);
+  assert.ok(at(result,51).reasons.includes('Relevant stat or aptitude inputs unavailable.'));
+  near(at(result,49).currentSpeedDelta,0);near(at(result,50).selfActual,18);
+  near(at(result,51).currentSpeedDelta,1);near(at(result,54).currentSpeedDelta,0);
+  near(result.excluded.samples.find((p:any)=>p.time===50).selfActual,19);
+  assert.ok(result.motion.sections.every((s:any)=>s.observations===0));
+  const collision=result.changes.filter((c:any)=>c.reasons.some((r:any)=>r.label.startsWith('Collision range with')));
+  assert.deepEqual(collision.map((c:any)=>[c.start,c.end]),[[49.75,50],[50,50.25]]);
+  race=base();delete race.runners[0].stats.speed;
+  result=await analyze('missing-speed-still-allows-early-targets',race);
+  assert.ok(at(result,30).targetActive);assert.equal(at(result,80).targetActive,null);
   race=base();race.events=[event(850004)];result=await analyze('type22-expiry-self-residual',race);const before=at(result,53.999),after=at(result,54);assert.ok(after.free.mid>after.targetActive.mid+.5);near(after.currentSpeedDelta,0);
   race=base();race.events=[event(850005,50,4,1)];result=await analyze('foreign-target-debuff',race);near(at(result,51).targetActive.mid-at(result,51).targetBase.mid,-.5);
   assert.ok(at(result,51).targetActive.max-at(result,51).targetActive.min>.5);assert.match(at(result,51).assumptions.join(' '),/immunity unknown/);

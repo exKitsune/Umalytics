@@ -44,8 +44,35 @@ export function baseAcceleration(ctx:MechanicsContext,distance:number,speed:numb
   const surface=[.1,.3,.5,.7,.8,.9,1,1.05][ctx.surfaceRank-1],distanceA=[.4,.5,.6,1,1,1,1,1][ctx.distanceRank-1];
   return (slope > 0 ? 0.0004 : 0.0006)*Math.sqrt(500*power)*accelStyle[ctx.style][phase]*surface*distanceA+(startDash?24:0);
 }
-export function hpReference(ctx:MechanicsContext,speed:number,distance:number):number|null {
-  const guts=ctx.stats.stats.guts.final,ground=Number(ctx.race.conditions?.ground);if(guts===null||!Number.isInteger(ground)||ground<1||ground>4)return null;
+/** Within a phase, slope and spurt segment the reference target range
+ * and base acceleration are constant. Keep both dash states, using the
+ * original formulas at the first observed distance in each segment. */
+export function movementLimits(ctx:MechanicsContext){
+  const {course,runner}=ctx;
+  const edges=[course.distance/6,course.distance*2/3];
+  if(runner.lastSpurtDistance!=null&&runner.lastSpurtDistance>=0)edges.push(runner.lastSpurtDistance);
+  for(const slope of course.slopes)edges.push(slope.start,slope.start+slope.length);
+  edges.sort((a,b)=>a-b);
+  function pair(distance:number){
+    const range=baselineTarget(ctx,distance);
+    return [{range,baseAccel:baseAcceleration(ctx,distance,0)},{range,baseAccel:baseAcceleration(ctx,distance,0,true)}];
+  }
+  const limits:ReturnType<typeof pair>[]=[];
+  let segment=0;
+  return (distance:number,dash:boolean)=>{
+    while(segment>0&&distance<edges[segment-1])segment--;
+    while(segment<edges.length&&distance>=edges[segment])segment++;
+    return (limits[segment]??=pair(distance))[dash?1:0];
+  };
+}
+/** Fixed conditions for all HP comparisons on one runner. */
+export function hpDrain(ctx:MechanicsContext){
+  const guts=ctx.stats.stats.guts.final,ground=Number(ctx.race.conditions?.ground);
+  if(guts===null||!Number.isInteger(ground)||ground<1||ground>4)return ()=>null;
   const modifier=ground===4?1.02:ground===3?ctx.course.surface===1?1.02:1.01:1;
-  return 20*Math.max(0,speed-(20-(ctx.course.distance-2000)/1000)+12)**2/144*modifier*(distance>=ctx.course.distance*2/3?1+200/Math.sqrt(600*guts):1);
+  const base=20-(ctx.course.distance-2000)/1000,late=ctx.course.distance*2/3,factor=1+200/Math.sqrt(600*guts);
+  return (speed:number,distance:number)=>20*Math.max(0,speed-base+12)**2/144*modifier*(distance>=late?factor:1);
+}
+export function hpReference(ctx:MechanicsContext,speed:number,distance:number):number|null {
+  return hpDrain(ctx)(speed,distance);
 }

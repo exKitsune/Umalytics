@@ -3,6 +3,7 @@ from collections import OrderedDict
 import hashlib
 import hmac
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -18,7 +19,24 @@ class AnalysisInterrupted(Exception):
     pass
 
 
+def _resource_stats(folder):
+    # Windows directory records already carry the size and timestamps.
+    # Preserve the original recursive file set and deterministic Path order.
+    with os.scandir(folder) as entries:
+        for item in entries:
+            if item.is_file():
+                yield Path(item.path), item.stat()
+            elif item.is_dir(follow_symlinks=False):
+                yield from _resource_stats(item.path)
+
+
 class BackgroundAnalysis:
+    # Keep one display worker ready while a window is open. Heavy backlogs
+    # leave a large committed heap even after the JS objects are collected.
+    IDLE_RECYCLE_BYTES = 256 * 1024 * 1024
+    IDLE_RECYCLE_SECONDS = 60
+    INACTIVE_SECONDS = 120
+
     def __init__(self, service, root):
         self.service, self.root = service, Path(root)
         self.cache = AnalysisCache(service.data_dir)
@@ -39,6 +57,12 @@ class BackgroundAnalysis:
         from globalsim_bridge.worker_pool import WorkerPool
         self.node_pool = WorkerPool()
         self.node_identity = None
+        self.window_seen = 0
+        self.warm_pending = False
+        self.last_node_use = 0
+        self.check_idle_memory = False
+        self.node_digest_lock = threading.Lock()
+        self.node_digest = None
         self.build = self.root / 'simulation/analysis/build.json'
         self.worker = self.root / 'simulation/analysis/worker.mjs'
         self.node = str(self.root / 'analysis-runtime/node.exe') if getattr(sys, 'frozen', False) else shutil.which('node')
@@ -47,6 +71,104 @@ class BackgroundAnalysis:
         if self.available:
             self.thread = threading.Thread(target=self.loop, name='saved-race-analysis', daemon=True)
             self.thread.start()
+
+    def window_active(self):
+        # The window polls health once a second. A headless collector should
+        # not start a display process solely because it is listening.
+        now = time.monotonic()
+        with self.lock:
+            if self.available and not self.closed and (not self.window_seen or now - self.window_seen > 10):
+                self.warm_pending = True
+                self.wake.set()
+            self.window_seen = now
+
+    def _node_request(self, build, payload, *, foreground=False, cancel=None, warm=False):
+        from globalsim_bridge.runtime import RuntimeConfig
+        from globalsim_bridge.worker_pool import WorkerPool
+        with self.lock:
+            if self.closed:
+                raise AnalysisInterrupted()
+            if self.node_identity != build['identity']:
+                self.node_pool.close()
+                self.node_pool = WorkerPool()
+                self.node_identity = build['identity']
+            pool = self.node_pool
+        config = RuntimeConfig(Path(self.node), self.root, self.root,
+            work_root=self.service.data_dir / 'cache' / 'analysis-work',
+            engine_args=('--max-old-space-size=2048', str(self.worker), '--serve'),
+            expected_engine_sha256=self.node_sha256(),
+            timeout_seconds=10 if warm else 180, max_input_bytes=128*1024*1024, max_output_bytes=16384,
+            low_priority=not foreground and (not warm or sys.platform == 'win32'), cancel_event=cancel)
+        try:
+            reply, _, _ = pool.run(config, json.dumps(payload, separators=(',', ':')).encode() + b'\n')
+            if reply.get('ok') is not True:
+                raise ValueError('Dashboard analysis failed: ' + str(reply.get('error', 'Invalid reply'))[:1000])
+            return reply
+        finally:
+            if not warm:
+                self.check_idle_memory = True
+            self.last_node_use = time.monotonic()
+
+    def _idle_worker(self):
+        # Only the serial analysis loop calls this, behind real jobs. Check
+        # memory once per burst, after V8 has had time to reclaim its heap.
+        with self.lock:
+            if self.closed:
+                return
+            now = time.monotonic()
+            if now - max(self.window_seen, self.last_node_use) > self.INACTIVE_SECONDS:
+                if self.node_identity is not None:
+                    try:
+                        self.node_pool.close()
+                    except OSError:
+                        # A temporary folder cleanup failure must not stop the queue.
+                        pass
+                    self.node_identity = None
+                self.warm_pending = self.check_idle_memory = False
+                return
+            if not self.window_seen or now - self.window_seen > 10:
+                return
+            check = self.check_idle_memory and now - self.last_node_use > self.IDLE_RECYCLE_SECONDS
+            if not self.warm_pending and not check:
+                return
+            self.warm_pending = False
+            running = self.node_pool.session and self.node_pool.session.process.poll() is None
+            if running and not check:
+                return
+            self.check_idle_memory = False
+        try:
+            build = read_json(self.build)
+            if running:
+                stats = self._node_request(build, {'kind': 'memory'}, warm=True)
+                if stats['residentBytes'] <= self.IDLE_RECYCLE_BYTES:
+                    return
+                self.node_pool.close()
+                self.node_identity = None
+            _, manifest = self.service.simulation.config()
+            bundle = next(r for r in reversed(manifest['bundles']) if r['kind'] == 'inference')
+            key = bundle['data_sha256']
+            path = self.reference_path(key)
+            master = getattr(self.service, 'game_race_data', None)
+            projection = master.read() if master else None
+            if projection:
+                path, key = self.service.simulation.skill_catalog.display_reference(path, None, projection)
+            self._node_request(build, {
+                'kind': 'prewarm', 'referenceKey': key, 'referencePath': str(path),
+            }, warm=True)
+        except Exception:
+            # A real request performs normal validation and owns its error.
+            pass
+
+    def node_sha256(self):
+        # All analysis pools validate the pin before launching a worker.
+        # Share its expected digest while the installed executable is stable.
+        path = Path(self.node)
+        with self.node_digest_lock:
+            stat = path.stat()
+            stamp = (path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_ctime_ns, stat.st_mtime_ns)
+            if self.node_digest is None or self.node_digest[0] != stamp:
+                self.node_digest = stamp, hashlib.sha256(path.read_bytes()).hexdigest()
+            return self.node_digest[1]
 
     def _reference_file(self, key):
         """Only an installed, content-verified file may reach the local worker."""
@@ -95,6 +217,7 @@ class BackgroundAnalysis:
             allowed = {selection.get(k, {}).get('engineId') for k in ('simulation', 'inference')}
         latest = next((r['engine_id'] for r in reversed(manifest.get('bundles', [])) if r['kind'] == 'inference'), None)
         allowed.add(latest)
+        measured = {}
         for row in manifest.get('bundles', []):
             if row['engine_id'] not in allowed:
                 continue
@@ -105,8 +228,11 @@ class BackgroundAnalysis:
                 paths.append(self.service.simulation.path(row['data']))
             else:
                 for key in ('appRoot', 'resourceRoot'):
-                    paths.extend(sorted(p for p in self.service.simulation.path(row[key]).rglob('*') if p.is_file()))
-        return tuple((str(p), st.st_mtime_ns, st.st_ctime_ns, st.st_size) for p in paths for st in [p.stat()])
+                    files = dict(_resource_stats(self.service.simulation.path(row[key])))
+                    paths.extend(sorted(files))
+                    measured.update(files)
+        return tuple((str(p), st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+                     for p in paths for st in [measured.get(p) or p.stat()])
 
     def identity(self, race_id, expected=None):
         snap = self.service.simulation.snapshot(race_id, expected, None)
@@ -361,6 +487,7 @@ class BackgroundAnalysis:
                 with self.lock:
                     if any(j['phase'] == 'queued' for j in self.jobs.values()):
                         continue
+                self._idle_worker()
                 self.wake.wait(1)
                 self.wake.clear()
 
@@ -373,14 +500,16 @@ class BackgroundAnalysis:
         race_id, snap = job['raceId'], job['snap']
         simulation = self.service.simulation
         selected = simulation.submit(race_id, {'expectedEntrySha256': snap['entry_hash']}, transient=True, cancel_event=job['cancel'])
-        while selected['phase'] != 'complete':
+        # A local service job can signal completion directly. Avoid repeated
+        # artifact/manifest probes while the worker is still simulating.
+        while not simulation.wait_for_completion(race_id, selected['jobId'], .05):
             self.checkpoint(job)
-            self.wake.wait(.05)
-            self.wake.clear()
-            selected = simulation.get(race_id, selected['jobId'])
         self.checkpoint(job)
-        detail = simulation.get(race_id, selected['jobId'], True)
-        report = detail['report']
+        completed, _ = simulation.get_job(race_id, selected['jobId'])
+        if completed['phase'] != 'complete':
+            raise AnalysisInterrupted()
+        selected = simulation.project(completed)
+        report = completed['report']
         summary = {'phase': 'complete', 'key': job['key'], 'entrySha256': snap['entry_hash'],
                    'revision': job['build']['revision'], 'report': selected['report'], 'hasAnalysis': report['mode'] != 'recorded_only'}
         packed = b''
@@ -405,30 +534,22 @@ class BackgroundAnalysis:
                 if snap.get('master_reference'):
                     reference_path, summary['referenceKey'] = simulation.skill_catalog.display_reference(
                         reference_path, None, snap['master_reference'])
+                # The worker needs the approved mode and, for matched races,
+                # the modeled trace. Observed comparisons stay in this process.
+                display_report = {'mode': report['mode']}
+                if report['mode'] == 'verified_simulation':
+                    display_report = {**selected['report'], 'simulation': {
+                        **selected['report']['simulation'], 'modeled': report['simulation']['modeled']}}
                 payload = {'capture': snap['capture'], 'raceId': race_id, 'entrySha256': snap['entry_hash'],
-                           'report': report, 'auth': auth, 'referencePath': str(reference_path),
+                           'report': display_report, 'auth': auth, 'referencePath': str(reference_path),
                            'referenceKey': summary['referenceKey'], 'artifact': str(simulation.path(bundle['artifact']))}
                 folder = self.service.data_dir / 'cache' / 'analysis-work'
                 folder.mkdir(parents=True, exist_ok=True)
                 with tempfile.TemporaryDirectory(prefix='job-', dir=folder) as temporary:
                     output = Path(temporary) / 'prepared.gz'
                     payload['output'] = str(output)
-                    from globalsim_bridge.runtime import RuntimeConfig
-                    from globalsim_bridge.worker_pool import WorkerPool
-                    if self.node_identity != job['build']['identity']:
-                        self.node_pool.close()
-                        self.node_pool = WorkerPool()
-                        self.node_identity = job['build']['identity']
-                    config = RuntimeConfig(Path(self.node), self.root, self.root, work_root=folder,
-                        engine_args=('--max-old-space-size=2048', str(self.worker), '--serve'),
-                        expected_engine_sha256=hashlib.sha256(Path(self.node).read_bytes()).hexdigest(),
-                        timeout_seconds=180, max_input_bytes=128*1024*1024, max_output_bytes=16384,
-                        low_priority=not job.get('foreground', False), cancel_event=job['cancel'])
-                    # Keep each request self-contained if an idle worker exits.
-                    # The worker still reuses its assembled immutable reference.
-                    reply, _, _ = self.node_pool.run(config, json.dumps(payload, separators=(',', ':')).encode() + b'\n')
-                    if reply.get('ok') is not True:
-                        raise ValueError('Dashboard analysis failed: ' + str(reply.get('error', 'Invalid reply'))[:1000])
+                    self._node_request(job['build'], payload, foreground=job.get('foreground', False),
+                                       cancel=job['cancel'])
                     packed = output.read_bytes()
                 if auth:
                     simulation.authorize(race_id, {'jobId': selected['jobId']})

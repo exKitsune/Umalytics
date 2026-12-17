@@ -23,6 +23,7 @@
   export let onSave:(value:UmaBuild)=>Promise<void>;
   export let onTemplate:(name:string,skills:UmaBuild['skills'])=>Promise<void>;
   export let onClose:()=>void;
+  export let participantMode:'add'|'edit'|undefined=undefined;
   export let applyLabel='Use build';
   export let onDraft:(draft:UmaBuild,defaults:number[])=>void=()=>{};
   export let outfitDefaults:number[]=[];
@@ -64,7 +65,18 @@
   async function save(close=false){if(savingBuild)return;if(close&&library.umas.some(u=>u.id===draft.id)){savingBuild=true;failure='';try{const value=snapshot();await onSave(value);onApply(value);}catch(e){failure=String(e);}finally{savingBuild=false;}return;}closeAfterSave=close;saveAs=true;}
   async function saveNamed(name:string,id:string){const value={...snapshot(),name,id};await onSave(value);draft=value;if(closeAfterSave)onApply(value);}
   function useBuild(){if(!ownUnique||savingBuild)return;if(applyLabel==='Save & close')void save(true);else onApply(snapshot());}
-  function load(saved:UmaBuild){defaults=[];draft=withOwnUnique({...structuredClone(saved),aptitudes:buildAptitudes(saved)},reference);tagText=(saved.tags??[]).join(', ');loadOpen=false;}
+  let createTab:HTMLButtonElement,loadTab:HTMLButtonElement,loaded=false;
+  function switchTab(saved:boolean){
+    loadOpen=saved;
+    (saved?loadTab:createTab)?.focus();
+  }
+  function tabKey(e:KeyboardEvent){
+    if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){
+      e.preventDefault();
+      switchTab(e.key==='End'||(e.key!=='Home'&&!loadOpen));
+    }
+  }
+  function load(saved:UmaBuild){defaults=[];draft=withOwnUnique({...structuredClone(saved),aptitudes:buildAptitudes(saved)},reference);tagText=(saved.tags??[]).join(', ');loaded=true;switchTab(false);}
   async function saveTemplate(){try{await onTemplate(templateName,draft.skills);templateName='';}catch(e){failure=String(e);}}
   function focus(node:HTMLElement){
     const previous=document.activeElement as HTMLElement;node.focus();
@@ -79,12 +91,28 @@
     return {destroy(){node.removeEventListener('keydown',trap);previous?.focus();}};
   }
 </script>
-<div class="modal-backdrop" role="presentation" onclick={e=>{if(e.target===e.currentTarget)useBuild();}} onkeydown={e=>{if(e.key==='Escape')onClose();}}>
+<div class="modal-backdrop" role="presentation" onclick={e=>{if(e.target===e.currentTarget&&!(participantMode&&loadOpen))useBuild();}} onkeydown={e=>{if(e.key==='Escape')onClose();}}>
   <div class="uma-editor" role="dialog" aria-modal="true" aria-label="Edit Uma" tabindex="-1" use:focus>
-    <header><div><span class="eyebrow">UMA BUILD</span><h2>{draft.name}</h2></div><button class="icon-button" aria-label="Close Uma editor" onclick={onClose}>×</button></header>
-    <div class="editor-scroll">
+    <header>
+      {#if participantMode}
+        <div class="editor-tabs" role="tablist" aria-label="Participant source">
+          <button id="build-tab" role="tab" aria-selected={!loadOpen} aria-controls="build-panel" tabindex={loadOpen?-1:0} bind:this={createTab} onclick={()=>switchTab(false)} onkeydown={tabKey}>{participantMode==='add'&&!loaded?'Create Uma':'Edit Uma'}</button>
+          <button id="saved-tab" role="tab" aria-selected={loadOpen} aria-controls="saved-panel" tabindex={loadOpen?0:-1} bind:this={loadTab} onclick={()=>switchTab(true)} onkeydown={tabKey}>Load saved Uma</button>
+        </div>
+        {#if !loadOpen}<h2 class="draft-title">{draft.name}</h2>{/if}
+      {:else}
+        <div><span class="eyebrow">UMA BUILD</span><h2>{draft.name}</h2></div>
+      {/if}
+      <button class="icon-button" aria-label="Close Uma editor" onclick={onClose}>×</button>
+    </header>
+    {#if participantMode}
+      <div class="editor-scroll saved-panel" id="saved-panel" role="tabpanel" aria-labelledby="saved-tab" hidden={!loadOpen}>
+        {#if loadOpen}<UmaLibrary {library} {reference} view="all" picker onChoose={load}/>{/if}
+      </div>
+    {/if}
+    <div class="editor-scroll" id="build-panel" role={participantMode?'tabpanel':undefined} aria-labelledby={participantMode?'build-tab':undefined} hidden={!!participantMode&&loadOpen}>
       {#if failure}<p class="notice error" role="alert">{failure}</p>{/if}
-      <details class="load-library" bind:open={loadOpen}><summary>Load saved Uma</summary>{#if loadOpen}<UmaLibrary {library} {reference} picker onChoose={load}/>{/if}</details>
+      {#if !participantMode}<details class="load-library" bind:open={loadOpen}><summary>Load saved Uma</summary>{#if loadOpen}<UmaLibrary {library} {reference} picker onChoose={load}/>{/if}</details>{/if}
       <div class="editor-columns"><section class="build-column" aria-label="Uma details">
       <UmaOutfitPicker {reference} cardId={draft.cardId} onSelect={chooseOutfit}/>
 
@@ -105,7 +133,7 @@
       <details><summary>Skill templates</summary><div class="editor-load"><select aria-label="Skill template" bind:value={template}><option value="">Choose a template…</option>{#each library.templates as t}<option value={t.id}>{t.name}</option>{/each}</select><button disabled={!template} onclick={()=>{const t=library.templates.find(t=>t.id===template);if(t)replaceSkills(t.skills);}}>Replace skills</button></div><div class="editor-load"><input placeholder="Template name" aria-label="New skill template name" bind:value={templateName}/><button disabled={!templateName.trim()} onclick={saveTemplate}>Save template</button></div></details>
       </section></div>
     </div>
-    <footer><span class="muted">Race settings can override saved aptitudes.</span><div><button disabled={!ownUnique||savingBuild} onclick={()=>save()}>Save As</button><button class="primary" disabled={!ownUnique||savingBuild} onclick={useBuild}>{applyLabel}</button></div></footer>
+    {#if !participantMode||!loadOpen}<footer><span class="muted">Race settings can override saved aptitudes.</span><div><button disabled={!ownUnique||savingBuild} onclick={()=>save()}>Save As</button><button class="primary" disabled={!ownUnique||savingBuild} onclick={useBuild}>{applyLabel}</button></div></footer>{/if}
   </div>
 </div>
 {#if saveAs}<SaveAsDialog kind="Uma" allowDuplicateNames current={draft} records={library.umas} onSave={saveNamed} onClose={()=>saveAs=false}/>{/if}
@@ -142,4 +170,13 @@
   .uma-editor footer{border-top:1px solid var(--border);font-size:11px;flex-wrap:wrap}.uma-editor footer div{display:flex;gap:8px}summary{cursor:pointer;color:var(--muted);font-size:12px}details[open]>summary{margin-bottom:12px}
   @media(max-width:1150px){.editor-columns{min-height:auto;grid-template-columns:1fr}.editor-scroll{display:block}.editor-columns{margin-top:16px}.build-column{overflow:visible}.skills-column .skill-search-results{flex:none;max-height:none;height:480px}.build-stats{max-width:750px}.build-column .equipped-panel{min-height:0;flex:none}.owned-skills{flex:none;max-height:clamp(280px,45dvh,560px)}.uma-editor{height:94dvh}}
   @media(max-width:650px){.uma-editor header,.uma-editor footer,.editor-scroll{padding:12px}.editor-columns{gap:18px}.build-stats{gap:4px}.build-stats label{padding:8px 4px}.build-stats label>span{flex-direction:column;gap:3px}.build-stats input{font-size:18px;padding:7px 0}.skill-search>small{display:none}.skill-search-results{grid-template-columns:1fr!important}.organization{gap:8px}}
+  .editor-scroll[hidden]{display:none}
+  .editor-tabs{display:flex;flex:none;gap:4px;padding:4px;border-radius:10px;background:var(--bg);border:1px solid var(--border)}
+  .editor-tabs button{font-size:15px;font-weight:650;padding:9px 18px;background:transparent;border-color:transparent;color:var(--muted)}
+  .editor-tabs button:hover{color:var(--text)}
+  .editor-tabs button[aria-selected=true]{background:var(--accent-soft);color:var(--accent-text);border-color:color-mix(in srgb,var(--accent) 42%,var(--border))}
+  .draft-title{font-size:18px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin:0 0 0 8px}
+  .uma-editor header .icon-button{margin-left:auto;flex:none}
+  .saved-panel{display:block}
+  @media(max-width:650px){.editor-tabs button{font-size:13px;padding:9px}.draft-title{display:none}}
 </style>

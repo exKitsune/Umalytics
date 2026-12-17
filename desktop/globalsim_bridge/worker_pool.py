@@ -39,7 +39,7 @@ class WorkerPool:
         stat = config.engine_path.stat()
         key = (str(config.engine_path), stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size,
                config.expected_engine_sha256, config.engine_args, config.worker_protocol,
-               config.max_output_bytes, config.max_stderr_bytes, str(config.work_root), config.low_priority)
+               config.max_output_bytes, config.max_stderr_bytes, str(config.work_root), config.low_priority if os.name != 'nt' else None)
         with self.lock:
             started = time.monotonic()
             try:
@@ -58,6 +58,10 @@ class WorkerPool:
                             raise _WorkerFailure('ENGINE_PIN_MISMATCH', 'Reusable workers require a matching executable pin')
                         self.session = _Session(config, key, self.sent)
                     session = self.session
+                # Windows allows changing priority in both directions. Keep the
+                # initialized process when foreground and background jobs alternate.
+                if os.name == 'nt' and session.background != config.low_priority:
+                    self.set_background(config.low_priority)
                 session.requests.put_nowait(payload)
                 deadline = started + config.timeout_seconds
                 def receive():
@@ -92,9 +96,16 @@ class WorkerPool:
                         raise session.failure
                     return replies, time.monotonic()-started, ''
                 metadata, frames = receive()
-                modeled = _strict_json(metadata)
-                if not isinstance(modeled, dict):
-                    raise ValueError('Simulator reply is not an object')
+                if config.retain_binary_metadata:
+                    # Binary sandbox IPC has a strict decoder in the display
+                    # process. Keep the service GIL out of its per-tick data.
+                    if frames is None or not config.retain_binary_frames:
+                        raise ValueError('Missing binary simulator frames')
+                    modeled = {'_binary_metadata': metadata}
+                else:
+                    modeled = _strict_json(metadata)
+                    if not isinstance(modeled, dict):
+                        raise ValueError('Simulator reply is not an object')
                 if frames is not None and config.retain_binary_frames:
                     if 'frames' in modeled or '_binary_frames' in modeled:
                         raise ValueError('Duplicate binary frames')
@@ -140,7 +151,8 @@ class WorkerPool:
                     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
                     kernel.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
                     kernel.SetPriorityClass.restype = ctypes.c_int
-                    kernel.SetPriorityClass(int(process._handle), 0x4000 if background else 0x20)
+                    if kernel.SetPriorityClass(int(process._handle), 0x4000 if background else 0x20):
+                        self.session.background = background
                 elif hasattr(os, 'setpriority'):
                     try:
                         os.setpriority(os.PRIO_PROCESS, process.pid, 10 if background else 0)
@@ -159,6 +171,7 @@ class WorkerPool:
 class _Session:
     def __init__(self, config, key, sent=None):
         self.sent = sent
+        self.background = config.low_priority
         self.key, self.config = key, config
         self.failure = None
         self.stopped = threading.Event()
@@ -205,12 +218,10 @@ class _Session:
             self.fail(error)
 
     def exact(self, size):
-        output = bytearray()
-        while len(output) < size:
-            chunk = self.process.stdout.read(size - len(output))
-            if not chunk:
-                raise ValueError('Incomplete simulator response')
-            output.extend(chunk)
+        # Popen uses a buffered pipe. read(n) fills it up to n or EOF.
+        output = self.process.stdout.read(size)
+        if len(output) != size:
+            raise ValueError('Incomplete simulator response')
         return output
 
     def read(self):

@@ -1,8 +1,42 @@
 import type {Race,Runner} from '../data/types';
 import {runnerName,skillName,type ReferenceData} from '../data/reference';
-import type {SpeedChange} from '../data/speed-changes';
+import type {SpeedChange,SpeedChangeReason} from '../data/speed-changes';
 import {motionIndex as m,paceModes,type DecisionEvent} from './trace';
 import type {LaneBonusTick} from './lane-bonus';
+
+// Preserve the exact displayed decimal strings. The dashboard stores
+// this pattern once, without reparsing thousands of generated sentences.
+const tickParts=["Executed tick ", ": target ", " m/s (base ", ", section ", ", pace ×", "); acceleration ", " m/s² over ", " s. Before clamp ", " → self speed ", " → after current-speed effects ", " → final ", " m/s. Self/final cuts ", " / ", " m/s; floor ", ", ceiling ", " m/s. Separate clamp stages are not added as race-time loss."];
+export const tickPattern=tickParts.join('\u0001n');
+const tickNumbers=new WeakMap<SpeedChangeReason,string[]>();
+export function formattedTick(reason:SpeedChangeReason){return tickNumbers.get(reason);}
+const signed=(n:number)=>(n>=0?'+':'')+n.toFixed(3);
+const tickColumns=[m.tick,m.target,m.base,m.section,m.pace,m.acceleration,m.dt,m.unclamped,m.selfSpeed,m.skillSpeed,m.speed,m.selfLoss,m.finalLoss,m.minimum,m.cap];
+function tickFormatter(){
+  // Tick fields such as the phase target and floor can be unchanged for
+  // hundreds of frames. Reuse only exact matches at the same precision.
+  const last:number[]=[],strings:string[]=[];
+  return (row:number[],out:string[])=>{
+    out[0]=String(row[m.tick]);
+    for(let i=1;i<tickColumns.length;i++){
+      const col=tickColumns[i],n=row[col];
+      if(last[i]!==n){
+        strings[i]=col===m.section||col===m.acceleration?signed(n):n.toFixed(4);
+        last[i]=n;
+      }
+      out[i]=strings[i];
+    }
+  };
+}
+const tickDetail:PropertyDescriptor={
+  enumerable:true,configurable:true,
+  get(this:SpeedChangeReason){
+    const numbers=tickNumbers.get(this)!;
+    let text=tickParts[0];
+    for(let j=0;j<numbers.length;j++)text+=numbers[j]+tickParts[j+1];
+    return text;
+  }
+};
 
 /** Mirror the matched engine's one-shot slope events and inclusive boundaries.
  * The motion position is the position used by the current tick's course pass. */
@@ -26,7 +60,7 @@ export function traceSlopeGrades(rows:number[][],slopes:{start:number;length:num
 
 /** Explain the executed velocity pipeline directly, including ordinary ticks
  * between skill/status transitions. No causal fitting to sampled positions. */
-export function explainTraceSpeed(race:Race,runner:Runner,reference:ReferenceData|null,rows:number[][],events:DecisionEvent[],laneBonus:LaneBonusTick[]=[]):SpeedChange[]{
+export function explainTraceSpeed(race:Race,runner:Runner,reference:ReferenceData|null,rows:number[][],events:DecisionEvent[],laneBonus:LaneBonusTick[]=[],pool?:SpeedChange[]):SpeedChange[]{
   const changes:SpeedChange[]=[],effects=events.filter(e=>['effect-applied','effect-ended'].includes(e.kind)).sort((a,b)=>a.time-b.time);let effectIndex=0;
   const grades=traceSlopeGrades(rows,reference?.courses[race.courseId??-1]?.slopes??[]);
   const initialPower=events.find(e=>e.kind==='initial-stats')?.data.power;
@@ -39,25 +73,32 @@ export function explainTraceSpeed(race:Race,runner:Runner,reference:ReferenceDat
   const movementTypes=new Set([1,3,4,21,22,27,28,31]);
   const movementIds=new Set(effects.filter(e=>e.kind==='effect-applied'&&movementTypes.has(Number(e.data.type))).map(e=>e.skillId));
   const effectName=(id:string)=>id==='asitame'?'Power release':id==='staminasyoubu'?'Stamina limit break':/^\d+$/.test(id)?skillName(reference,Number(id)):null;
+  // Keep application order. The same modifier label can cover hundreds of ticks.
+  const changesSpeed=applied.filter(e=>[21,22,27,31].includes(e.type)).map(e=>{
+    const name=effectName(e.skillId);
+    const unit=e.type===31?'m/s² acceleration':e.type===27?'m/s target':'m/s current speed';
+    return {...e,label:name?name+' '+signed(e.value)+' '+unit:null};
+  });
+  const format=tickFormatter();
+  const statusFlags=[[m.forceIn,'Inward positioning'],[m.spotStruggle,'Spot struggle'],[m.duel,'Dueling']] as const;
   let previousUphill=0,previousDownhill=0;
   for(let i=0;i<rows.length;i++){
     const r=rows[i],p=rows[i-1],start=r[m.time],end=Math.min(runner.finishTimeRaw??race.duration,rows[i+1]?.[m.time]??start+r[m.dt]);
     if(end<=start)continue;
     const from=p?.[m.speed]??0,to=r[m.speed],labels:string[]=[];
-    const signed=(n:number)=>`${n>=0?'+':''}${n.toFixed(3)}`;
     if(r[m.hp]<=0)labels.push(to<from-.00001?'HP-empty deceleration':'HP empty · minimum speed');
     else if(r[m.unclamped]>(p?.[m.selfSpeed]??0)+.00001)labels.push(r[m.spurt]?'Last-spurt acceleration':'Accelerating toward target');
     else if(p&&r[m.unclamped]<p[m.selfSpeed]-.00001)labels.push('Settling to lower target');
     const lane=laneBonus[i],priorLane=laneBonus[i-1];
     if(lane?.active)labels.push(`${lane.skillIds.map(id=>skillName(reference,id)).join(' / ')} lane bonus${lane.bonus===null?'':` +${lane.bonus.toFixed(3)} m/s`}`);
     else if(lane?.active===false&&priorLane?.active)labels.push(`${priorLane.skillIds.map(id=>skillName(reference,id)).join(' / ')} lane bonus ends${priorLane.bonus===null?'':` (−${priorLane.bonus.toFixed(3)} m/s target)`}`);
-    for(const e of applied.filter(e=>e.start<start&&start<e.end)){
-      const name=effectName(e.skillId);if(!name)continue;
-      if(e.type===31&&r[m.hp]>0&&r[m.acceleration]>0)labels.push(`${name} ${signed(e.value)} m/s² acceleration`);
-      else if(e.type===27&&r[m.hp]>0)labels.push(`${name} ${signed(e.value)} m/s target`);
-      else if([21,22].includes(e.type))labels.push(`${name} ${signed(e.value)} m/s current speed`);
+    for(const e of changesSpeed){
+      if(!e.label||!(e.start<start&&start<e.end))continue;
+      if(e.type===21||e.type===22||r[m.hp]>0&&(e.type===27||r[m.acceleration]>0))labels.push(e.label);
     }
-    const power=typeof initialPower==='number'?Math.min(2000,Math.max(1,initialPower+powerEffects.filter(e=>start>=e.start&&start<e.end).reduce((n,e)=>n+e.value,0))):null;
+    let bonus=0;
+    for(const e of powerEffects)if(start>=e.start&&start<e.end)bonus+=e.value;
+    const power=typeof initialPower==='number'?Math.min(2000,Math.max(1,initialPower+bonus)):null;
     const grade=grades[i],uphill=r[m.hp]>0&&grade>0?(power===null?null:Math.fround(grade*(200/Math.fround(power)))):0;
     if(uphill===null||uphill>0)labels.push(`Uphill${uphill===null?'':` −${uphill.toFixed(3)} m/s target`}${r[m.acceleration]>0?'; lower base acceleration':''}`);
     else if(previousUphill>0)labels.push(r[m.hp]>0?`Uphill penalty ends (+${previousUphill.toFixed(3)} m/s target)`:'HP-empty target replaces hill adjustment');
@@ -71,7 +112,7 @@ export function explainTraceSpeed(race:Race,runner:Runner,reference:ReferenceDat
     if(p&&Math.abs(r[m.base]-p[m.base])>.00001)labels.push(`${r[m.spurt]?'Spurt':'Phase'} base ${r[m.base].toFixed(3)} m/s`);
     if(p&&(Math.abs(r[m.pace]-p[m.pace])>.00001||r[m.paceMode]!==p[m.paceMode]))labels.push(r[m.paceMode]===0?`${paceModes[p[m.paceMode]]} ends`:`${paceModes[r[m.paceMode]]} ×${r[m.pace].toFixed(3)}`);
     if(p&&r[m.downhill]!==p[m.downhill])labels.push(`Downhill mode ${r[m.downhill]?'starts':'ends'}`);
-    for(const [column,name] of [[m.forceIn,'Inward positioning'],[m.spotStruggle,'Spot struggle'],[m.duel,'Dueling']] as const){
+    for(const [column,name] of statusFlags){
       if(p&&r[column]!==p[column])labels.push(`${name} ${r[column]?'starts':'ends'}`);
     }
     if(p&&(r[m.rushing]>0)!==(p[m.rushing]>0))labels.push(`Rushed ${r[m.rushing]>0?'starts':'ends'}`);
@@ -97,8 +138,22 @@ export function explainTraceSpeed(race:Race,runner:Runner,reference:ReferenceDat
     }
     if(p&&Math.abs(r[m.target]-p[m.target])>.00001)labels.push(`Target ${signed(r[m.target]-p[m.target])} m/s`);
     if(!labels.length)labels.push(Math.abs(to-from)<.00001?'Speed steady':'Velocity adjustment');
-    const detail=`Executed tick ${r[m.tick]}: target ${r[m.target].toFixed(4)} m/s (base ${r[m.base].toFixed(4)}, section ${signed(r[m.section])}, pace ×${r[m.pace].toFixed(4)}); acceleration ${signed(r[m.acceleration])} m/s² over ${r[m.dt].toFixed(4)} s. Before clamp ${r[m.unclamped].toFixed(4)} → self speed ${r[m.selfSpeed].toFixed(4)} → after current-speed effects ${r[m.skillSpeed].toFixed(4)} → final ${to.toFixed(4)} m/s. Self/final cuts ${selfCut.toFixed(4)} / ${finalCut.toFixed(4)} m/s; floor ${r[m.minimum].toFixed(4)}, ceiling ${r[m.cap].toFixed(4)} m/s. Separate clamp stages are not added as race-time loss.`;
-    changes.push({start,end,from,to,reasons:[{label:[...new Set(labels)].join(' · '),evidence:'simulated',start,end,detail}]});
+    const label=labels.length===1?labels[0]:[...new Set(labels)].join(' · ');
+    let change=pool?.[changes.length];
+    if(!change){
+      const reason:SpeedChangeReason={label,evidence:'simulated',start,end};
+      tickNumbers.set(reason,[]);
+      Object.defineProperty(reason,'detail',tickDetail);
+      change={start,end,from,to,reasons:[reason]};
+      if(pool)pool[changes.length]=change;
+    }else{
+      const reason=change.reasons[0];
+      reason.label=label;
+      change.start=reason.start=start;change.end=reason.end=end;
+      change.from=from;change.to=to;
+    }
+    format(r,tickNumbers.get(change.reasons[0])!);
+    changes.push(change);
   }
   return changes;
 }

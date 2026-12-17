@@ -15,7 +15,8 @@ class BackgroundBusy(Exception):
 
 
 def skill_targets(setup):
-    return [(p['id'], s['id']) for p in setup['participants'] for s in p['uma']['skills']]
+    rotating = {t['id'] for t in setup.get('teams',[]) if 'rotation' in t}
+    return [(p['id'], s['id']) for p in setup['participants'] if p.get('team') not in rotating for s in p['uma']['skills']]
 
 
 def removed_skills(setup):
@@ -201,6 +202,9 @@ class SkillAutomation:
                 _, config = self.store.installed(resume['engine'])
                 refs = references(config)
                 job = resume
+                if any('rotation' in t for t in job['setup'].get('teams',[])):
+                    from sandbox_opponents import schedule
+                    job['_draws'] = schedule(self.store.service.advisor,job['setup'],refs,job['seedSchedule'])
                 job.pop('error', None)
                 self.store.cancelled.discard(job['id'])
             else:

@@ -14,7 +14,7 @@ validated implementation/data bundle, not a new label on today's engine.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 from pathlib import Path
@@ -91,6 +91,51 @@ class InferenceBinding:
                 'identity': {'artifactSha256': self.artifact_sha256, 'dataSha256': self.data_sha256}}
 
 
+class ReferenceCache:
+    """One service-owned snapshot. Recheck the actual input bytes on every use."""
+
+    def __init__(self):
+        self.entry = None
+
+    def get(self, config):
+        app, engine = config.umalytics_root, config.globalsim_root
+        # Only a frozen, byte-checked catalog from EngineSkillCatalog may
+        # share compiled definitions. Diagnostic dictionaries stay private.
+        from .reference_snapshot import is_frozen_object
+        catalog = config.skill_catalog
+        if catalog is not None and not is_frozen_object(catalog):
+            return _load_references(config)
+        key = (app, engine, config.profile)
+        prior = self.entry
+        if prior and key == prior[0] and catalog is prior[1] and self.matches(prior[2], app, engine):
+            return prior[2]
+        refs = _load_references(config)
+        self.entry = key, catalog, refs
+        return refs
+
+    @staticmethod
+    def matches(refs, app, engine):
+        # Compare with the hashes computed while decoding these exact files.
+        # Do not infer content identity from sizes or modification times.
+        for root, names, prefix in ((app, adapter.APP_BASELINE_PINS, 'app'),
+                                    (engine, adapter.ENGINE_FILE_PINS, 'engine')):
+            for name in names:
+                path = root / name
+                if root == app and path.stat().st_size > 32 * 1024 * 1024:
+                    return False
+                if _sha(path.read_bytes()) != refs.source_files[f'{prefix}/{name}']['sha256']:
+                    return False
+        geometry = engine / 'data/course_geometry'
+        return refs.geometry_hashes == {
+            p.stem: _sha(p.read_bytes()) for p in geometry.glob('*.json') if p.stem.isdigit()
+        }
+
+
+def _load_references(config):
+    refs = adapter.ReferenceData.load(config.umalytics_root, config.globalsim_root, config.profile)
+    return refs.with_skill_catalog(config.skill_catalog) if config.skill_catalog else refs
+
+
 @dataclass(frozen=True)
 class SimulatorBinding(InferenceBinding):
     """App-controlled executable/data roots for one immutable registry entry.
@@ -100,6 +145,7 @@ class SimulatorBinding(InferenceBinding):
     Registering another era does not add a historical adapter implementation.
     """
     config: runtime.RuntimeConfig
+    reference_cache: ReferenceCache | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
         super().__post_init__()
@@ -326,15 +372,16 @@ def evaluate_for_analysis(capture: dict, registry: dict,
                 try:
                     # Compatibility has already passed. Measure immutable
                     # executable/data identity before runtime cache access.
-                    if _file_sha(simulator.config.engine_path) != simulator.artifact_sha256:
+                    config = simulator.config
+                    stamp = runtime._file_stamp(config.engine_path)
+                    if _file_sha(config.engine_path) != simulator.artifact_sha256:
                         raise ValueError('Registered simulator artifact differs')
-                    references = adapter.ReferenceData.load(simulator.config.umalytics_root,
-                                                             simulator.config.globalsim_root, simulator.config.profile)
-                    if simulator.config.skill_catalog:
-                        references = references.with_skill_catalog(simulator.config.skill_catalog)
+                    references = (simulator.reference_cache.get(config) if simulator.reference_cache
+                                  else _load_references(config))
                     if _sha(_canonical(references.identity)) != simulator.data_sha256:
                         raise ValueError('Registered simulator data differs')
-                    diagnostic = runtime.evaluate_capture(frozen_capture, simulator.config, context=frozen_context)
+                    diagnostic = runtime.evaluate_capture(frozen_capture, config, context=frozen_context,
+                        _verified_references=(config, references), _verified_engine=(config, stamp))
                     report['simulation'] = diagnostic
                     if not _simulator_report_matches(diagnostic, decision['captureSha256'], simulator):
                         # Early runtime input failures legitimately have no
