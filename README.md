@@ -308,6 +308,17 @@ automatically upload races, API archives or logs.** Exporting or sharing files i
 your choice. The game still connects to its servers, and app updates still use
 GitHub, so the app is not completely disconnected from the internet.
 
+### Restoring deleted races
+
+Use **Undo** just after removing a race, or open **Races → Recycle Bin**,
+find the race by track, date, category or tag, and choose **Restore**.
+Auto-delete defaults to **Never**. Choose **After 30 days** in the bin or
+under **Settings → Storage & cache** to permanently delete races after
+30 days in the bin. This includes existing entries. If the app is closed
+when a race expires, cleanup runs the next time you open it.
+The desktop bin is stored locally. The web viewer keeps a separate bin in
+each browser profile, so clearing site data also clears that bin.
+
 ### What is saved
 
 Files live under `%LOCALAPPDATA%\Umalytics`.
@@ -315,6 +326,7 @@ Files live under `%LOCALAPPDATA%\Umalytics`.
 | Files | What they contain |
 | --- | --- |
 | Saved races and runner data | Replay information used by the viewer and simulator. |
+| `recycle-bin/` | Removed races, including their original replay data. Clear them with **Empty Recycle Bin** or **Delete all saved data**. |
 | `cache/final-shop.json` | The latest final-turn career only, including the runner, SP, offers, hints, evolution counters and final checkout. |
 | `veterans/latest.json` | Latest complete local roster, including career and legacy details, favorite markers and memos. New records omit trainer account IDs. |
 | `cache/responses/` and `cache/api-trace.jsonl` | Older versions may have retained full responses with personal data. Scan for missing races before clearing captures. This removes the latest shop and archived responses. Route logs, saved races and veterans are separate. |

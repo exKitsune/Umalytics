@@ -27,6 +27,7 @@ from storage import atomic_json, default_data_directory, prepare_storage, cleanu
 from simulation_service import SimulationService, StaleAnalysis, QueueFull
 import diagnostics
 from veterans import VeteranStore
+from race_recycle import RaceRecycleBin
 
 PORT = 4317
 PROXY_PORT = 4327
@@ -68,7 +69,7 @@ class LocalServer(ThreadingHTTPServer):
 
 def settings_default():
     return {'schemaVersion': 1, 'collectionEnabled': True, 'anonymizeExports': True,
-            'openAdvisor': True, 'focusOnCareerEnd': False,
+            'openAdvisor': True, 'focusOnCareerEnd': False, 'recycleBinDays': 0,
             'categories': {category: category not in ('career', 'team-trials') for category in CATEGORIES},
             'preferences': {'theme': 'dark', 'fontScale': 100, 'courseAssignments': {}, 'browserMigrationComplete': False}}
 
@@ -189,6 +190,7 @@ class Service:
         from debug_capture import DebugCapture
         self.debug_capture = DebugCapture(data_dir)
         self.inbox = data_dir / 'races'
+        self.recycle_bin = RaceRecycleBin(self, MAX_RACE, reserved_race_name)
         self.ca_dir = data_dir / 'capture'
         self.status_path = data_dir / 'cache' / 'collector-status.json'
         self.stop_path = data_dir / 'cache' / 'collector.stop'
@@ -373,7 +375,7 @@ class Service:
 
     def update_settings(self, patch, persist=True):
         if not isinstance(patch, dict) or set(patch) - {'schemaVersion', 'collectionEnabled', 'categories', 'preferences', 'exportDirectory', 'anonymizeExports',
-                                                      'openAdvisor', 'focusOnCareerEnd'}:
+                                                      'openAdvisor', 'focusOnCareerEnd', 'recycleBinDays'}:
             raise ValueError('Unknown setting.')
         if 'schemaVersion' in patch and patch['schemaVersion'] != 1:
             raise ValueError('Unsupported settings version.')
@@ -387,6 +389,11 @@ class Service:
             raise ValueError('Invalid collection categories.')
         preferences = self.validate_preferences(patch.get('preferences', {}))
         candidate = deepcopy(self.settings)
+        if 'recycleBinDays' in patch:
+            days = patch['recycleBinDays']
+            if type(days) is not int or days not in (0, 30):
+                raise ValueError('Choose Never or After 30 days for Recycle Bin cleanup.')
+            candidate['recycleBinDays'] = days
         if 'collectionEnabled' in patch:
             candidate['collectionEnabled'] = patch['collectionEnabled']
         for key in ('openAdvisor', 'focusOnCareerEnd'):
@@ -405,6 +412,8 @@ class Service:
         if persist:
             atomic_json(self.settings_path, candidate)
         self.settings = candidate
+        if persist and patch.get('recycleBinDays') == 30:
+            self.recycle_bin.expire()
         return self.public_settings()
 
     def career_notification(self):
@@ -783,10 +792,15 @@ class Service:
     def supervise(self):
         identity_ready = False
         retry_after = 0
+        next_bin_check = 0
         first = True
         while not self.closed.wait(0 if first else 1):
             first = False
             with self.lock:
+                # Run at startup and hourly, including while the app is in the tray.
+                if time.monotonic() >= next_bin_check:
+                    next_bin_check = time.monotonic() + 3600
+                    self.recycle_bin.expire()
                 if not identity_ready:
                     if not self.certificate_retry.is_set():
                         continue
@@ -1126,40 +1140,6 @@ class Service:
             return json.dumps(anonymize_trainers(entries[index]), ensure_ascii=False, indent=2, allow_nan=False).encode('utf-8')
         return raw if isinstance(data, dict) else selected
 
-    def delete_race(self, race_id):
-        if not isinstance(race_id, str) or not 1 <= len(race_id) <= 240 or any(part in race_id for part in ('/', '\\', '..')):
-            raise ValueError('Invalid race.')
-        stem, sep, suffix = race_id.rpartition('~')
-        index = int(suffix) if sep and suffix.isdigit() else None
-        file_stem = stem if index is not None else race_id
-        path = self.inbox / f'{file_stem}.json'
-        if path.is_symlink() or not path.is_file() or path.resolve().parent != self.inbox.resolve():
-            raise ValueError('Race not found.')
-        raw = path.read_bytes()
-        if len(raw) > MAX_RACE:
-            raise ValueError('Race not found.')
-        data = json.loads(raw.decode('utf-8-sig'))
-        if isinstance(data, list):
-            if index is None or index < 0 or index >= len(data):
-                raise ValueError('Race not found.')
-            if not isinstance(data[index], dict):
-                raise ValueError('Race not found.')
-            # Preserve every surviving ~index identity, hash, tag, and route.
-            data[index] = None
-            if not any(isinstance(entry, dict) for entry in data):
-                path.unlink()
-            else:
-                temporary = path.with_suffix('.json.tmp')
-                temporary.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
-                temporary.replace(path)
-        elif index not in (None, 0):
-            raise ValueError('Race not found.')
-        else:
-            path.unlink()
-        self._race_metadata.pop(path.name, None)
-        self.library_changed()
-        return {'ok': True}
-
     def shutdown(self, stop_server=True):
         self.diagnostics.event('service_shutdown_requested')
         self.storage_optimizer.close()
@@ -1436,9 +1416,12 @@ def make_handler(service):
                         result = service.reference_data.update()
                     self.send(200, result)
                 elif self.path == '/api/races/delete':
-                    race_id = body.get('id')
                     with service.lock:
-                        result = service.delete_race(race_id)
+                        service.recycle_bin.move(body.get('id'), body.get('sha256'))
+                    self.send(200, {'ok': True})
+                elif self.path == '/api/races/recycle-bin':
+                    with service.lock:
+                        result = service.recycle_bin.dispatch(body)
                     self.send(200, result)
                 elif self.path == '/api/app/exit':
                     if body.get('onlyIfIdle') is True:

@@ -1,4 +1,8 @@
 <script lang="ts">
+  import BinRetention from './components/BinRetention.svelte';
+  import RaceRecycleBin from './components/RaceRecycleBin.svelte';
+  import LibraryIcon from './components/LibraryIcon.svelte';
+  import {browserBinRetention,desktopEntry,recycleRace,restoreRace,type BinDays,type DesktopSummary} from './recycle-bin';
   import {newestLibraryFirst,raceIdentityColor} from './library';
   import SimulatorWorkspace from './components/SimulatorWorkspace.svelte';
   import {fromRace,type Setup,type UmaBuild,type Library as UmaLibraryData} from './sandbox/model';
@@ -71,10 +75,10 @@
   import {collectorStatus} from './collector-status';
   import {formatRaceTime} from './data/race-time';
   import { importRace, parseRaceJson, sampleAt } from './data';
-  import type { Race, RaceCategory } from './data/types';
+  import type { Race } from './data/types';
   import { loadReferenceData, loadInstalledRaceLookup, getCourse, runnerName, runnerOutfit, skillName, type ReferenceData } from './data/reference';
   import { buildUmalatorExport, jsonDownloadName, umaDownloadName } from './data/umalator';
-  import { categories, captureFacet, facetInfo, libraryFacets, runnerColors, saveRace, savedRaces, deleteSavedRace, createLibraryCaptionHydrator, type LibraryEntry } from './library';
+  import { categories, captureFacet, facetInfo, libraryFacets, runnerColors, saveRace, savedRaces, createLibraryCaptionHydrator, type LibraryEntry } from './library';
   import { api, saveDesktopExport, revealDesktop, defaultSettings, type Health, type CollectionSettings, type CertificateStatus, type Preferences } from './api';
   import { browserPreferences, migrateBrowserStorage, saveDesktopRace, raceSourceForExport, THEME_KEY } from './desktop-storage';
   import AnalysisDetails from './components/AnalysisDetails.svelte';
@@ -259,12 +263,31 @@
   $: uma = analysis && runner && analysisRace ? buildUmalatorExport(runner,analysisRace,reference) : null;
   const fmt = (n:number|null|undefined, decimals=0) => n==null?'—':n.toFixed(decimals);
   const date = formatRaceTime;
-  const tell = (text:string) => {message=text;error='';};
+  const tell = (text:string) => {undoRemoval=null;message=text;error='';};
   function merge(entries:LibraryEntry[]) {const byId=new Map(library.map(e=>[e.id,e]));for(const e of entries)byId.set(e.id,e);library=[...byId.values()];}
   function setRace(value:Race,id:string) {const entry=library.find(e=>e.id===id)??{id,title:value.title,receivedAt:value.capturedAt??new Date().toISOString(),race:value};if(!library.some(e=>e.id===id)&&id==='demo')merge([entry]);void selectEntry(entry);}
   function clearRace() {
     ++selectionRequest;openingId='';activeId='';race=null;recordedRace=null;analysis=null;analysisGate=null;historical=null;selected='';
     time=0;playing=false;skillDetail=null;runnerSelectionTouched=false;analysisClient.clearSelection();
+  }
+  let binOpen=false;
+  let browserBinDays:BinDays=0;
+  $: binDays=desktopSession?settings.recycleBinDays??0:browserBinDays;
+  async function setBinDays(days:BinDays){
+    if(desktopSession){
+      if(!health?.csrfToken)throw new Error('Reconnect to the desktop library and try again.');
+      settings=await api<CollectionSettings>('settings',{recycleBinDays:days},health.csrfToken);
+    }else browserBinDays=await browserBinRetention(days);
+  }
+  async function maintainBrowserBin(){
+    if(desktopSession||dataDeleted)return;
+    try{browserBinDays=await browserBinRetention();}
+    catch(e){error=`Recycle Bin unavailable: ${e}`;}
+  }
+  let undoRemoval:{key:string;selected:boolean}|null=null;
+  function binSession(){return desktopSession?{csrfToken:health?.csrfToken}:null;}
+  function forgetRemoval(key?:string){
+    if(undoRemoval&&(!key||key===undoRemoval.key)){undoRemoval=null;message='';}
   }
   async function removeRace(entry:LibraryEntry) {
     if(importing||removingId)return;
@@ -272,12 +295,39 @@
     const wasSelected=openingId===entry.id||activeId===entry.id||activeId.startsWith(`${entry.id}:`);
     if(wasSelected)clearRace();
     try {
-      if(entry.remoteId){if(!health?.csrfToken)throw new Error('Open the desktop app to delete a collected race.');await api('races/delete',{id:entry.remoteId},health.csrfToken);}
-      if(!entry.remoteId&&entry.id.startsWith('local-')){if(desktopSession)throw new Error('Wait for the desktop library to finish moving your saved races.');await deleteSavedRace(entry.id);}
+      if(entry.remoteId||entry.id.startsWith('local-')){
+        const key=await recycleRace(entry,binSession());
+        if(entry.remoteId)totalRemote=Math.max(0,totalRemote-1);
+        tell('Race moved to the Recycle Bin.');
+        undoRemoval={key,selected:wasSelected};
+      }
       library=library.filter(item=>item.id!==entry.id&&!item.id.startsWith(`${entry.id}:`));
       analysisClient.forget(entry.id);analysisClient.setLibrary(library,{});
+      if(wasSelected&&workspaceMode==='races'&&!activeId&&!openingId){
+        lastCapturedId='';
+        checkpointWorkspace({lastCapturedId});
+        writeRoute({kind:'races'},true);
+      }
     } catch(e){removingId='';if(wasSelected&&!activeId)void selectEntry(entry,true);error=String(e);}
     finally{removingId='';++libraryRevision;}
+  }
+  async function restoreRemoved(key:string,undo=false){
+    if(importing||removingId)throw new Error('Wait for the library update to finish.');
+    removingId=key;++libraryRevision;
+    try{
+      const entry=await restoreRace(key,binSession());
+      if(entry.remoteId&&!library.some(row=>row.id===entry.id))totalRemote++;
+      merge([entry]);
+      void hydrateCaptions(library,reference);
+      const reopen=undo&&undoRemoval?.key===key&&undoRemoval.selected;
+      forgetRemoval(key);
+      if(workspaceMode==='races'&&(reopen||(!openingId&&!activeId)))void selectEntry(entry);
+    }finally{removingId='';++libraryRevision;}
+  }
+  async function undoMove(){
+    if(!undoRemoval)return;
+    try{await restoreRemoved(undoRemoval.key,true);}
+    catch(e){error=String(e);}
   }
   async function selectEntry(entry:LibraryEntry,force=false,record=true) {
     workspaceMode='races';
@@ -393,9 +443,9 @@
   async function copy(text:string,success:string) {try{await navigator.clipboard.writeText(text);tell(success)}catch{error='Clipboard is unavailable. Use the download button instead.'}}
   async function loadPage(offset=0) {
     const revision=libraryRevision;
-    const page=await api<{races:{id:string;title?:string;category?:RaceCategory;receivedAt:string;racedAt?:string;raceMode?:'practice'|'room';savedReplay?:boolean;raceDesignation?:Race['raceDesignation'];filename:string;courseId?:number|null;distance?:number|null;conditions?:Race['conditions'];raceInstanceId?:number;sha256?:string;courseIdentity?:Race['courseIdentity']}[];total:number;nextOffset:number|null}>(`races?summary=1&limit=200&offset=${offset}`);
+    const page=await api<{races:DesktopSummary[];total:number;nextOffset:number|null}>(`races?summary=1&limit=200&offset=${offset}`);
     if(disposed||importing||removingId||revision!==libraryRevision)return false;
-    const entries=page.races.map(r=>({id:r.id.startsWith('local-')?r.id:`capture-${r.id}`,remoteId:r.id,title:r.title??r.filename,category:r.category,receivedAt:r.receivedAt,racedAt:r.racedAt,raceMode:r.raceMode,savedReplay:r.savedReplay,raceDesignation:r.raceDesignation,courseId:r.courseId,distance:r.distance,conditions:r.conditions,raceInstanceId:r.raceInstanceId,sha256:r.sha256,courseIdentity:r.courseIdentity}));
+    const entries=page.races.map(desktopEntry);
     const newest=entries[0], isNew=newest&&!library.some(e=>e.id===newest.id);
     merge(entries.map(e=>{const old=library.find(old=>old.id===e.id);return {...hydrateCaptions.cached(e,reference),...(old?.race?{race:old.race,title:old.race.title,category:old.race.category}:{})}}));totalRemote=page.total;
     void hydrateCaptions(library,reference);
@@ -457,7 +507,7 @@
   async function installCertificate() {if(!certificate?.sha256||!health?.csrfToken)return;busy=true;try{await api('certificate/install',{sha256:certificate.sha256},health.csrfToken);await refreshCertificate();}catch(e){error=String(e)}finally{busy=false}}
   function seek(t:number) {time=Math.max(0,Math.min(race?.duration??0,t));}
   function togglePlay(){if(!race)return;if(time>=race.duration)time=0;playing=!playing;}
-  function keydown(e:KeyboardEvent){if(workspaceMode!=='races'&&workspaceMode!=='simulation')return;if(downloadPromptOpen){if(e.key==='Escape')downloadPromptOpen=false;return;}if(e.defaultPrevented||settingsOpen||skillDetail!==null||(e.target instanceof HTMLElement&&['INPUT','SELECT','TEXTAREA','BUTTON'].includes(e.target.tagName)))return;if(e.code==='Space'){e.preventDefault();togglePlay();}else if(e.code==='ArrowRight'){seek(time+1)}else if(e.code==='ArrowLeft'){seek(time-1)}}
+  function keydown(e:KeyboardEvent){if(workspaceMode!=='races'&&workspaceMode!=='simulation')return;if(downloadPromptOpen){if(e.key==='Escape')downloadPromptOpen=false;return;}if(e.defaultPrevented||binOpen||settingsOpen||skillDetail!==null||(e.target instanceof HTMLElement&&['INPUT','SELECT','TEXTAREA','BUTTON'].includes(e.target.tagName)))return;if(e.code==='Space'){e.preventDefault();togglePlay();}else if(e.code==='ArrowRight'){seek(time+1)}else if(e.code==='ArrowLeft'){seek(time-1)}}
   function dismissPopups(event:PointerEvent){analysisClient.interacting();const node=event.target as HTMLElement|null;if(!node)return;if(pendingRemoval&&!node.closest('.race-delete'))pendingRemoval='';}
   onMount(()=>{
     const saveSession=()=>flushWorkspaceSession();
@@ -473,9 +523,14 @@
       else if(initialRoute.kind!=='races'||initialRoute.id)await navigate(initialRoute,false);
       void hydrateCaptions(library,reference);}}).catch(e=>error=String(e));
     if(!desktopSession)savedRaces().then(entries=>{if(cancelled||desktopSession)return;entries=entries.map(entry=>{if(!entry.race||entry.race.distance)return entry;try{return {...entry,race:parseRaceJson(entry.race)[0]}}catch{return entry}});merge(entries);if(!race&&entries.length)selectEntry(entries.sort((a,b)=>b.receivedAt.localeCompare(a.receivedAt))[0]);}).catch(e=>error=`Local library unavailable: ${e}`);
+    void maintainBrowserBin();
+    const binTimer=setInterval(maintainBrowserBin,60*60*1000);
+    const syncBin=()=>{if(!document.hidden)void maintainBrowserBin();};
+    document.addEventListener('visibilitychange',syncBin);
     poll();const catalogTimer=setInterval(refreshCatalog,60000);const healthTimer=setInterval(pollHealth,1000);const timer=setInterval(poll,5000);let previous=performance.now(),animation=0;
     const step=(now:number)=>{if(playing&&race){time=Math.min(race.duration,time+Math.min(.15,(now-previous)/1000)*playbackSpeed);if(time>=race.duration)playing=false;}previous=now;animation=requestAnimationFrame(step)};animation=requestAnimationFrame(step);
-    return()=>{saveSession();window.removeEventListener('pagehide',saveSession);document.removeEventListener('visibilitychange',saveSession);cancelled=true;disposed=true;stopEvents();analysisClient.dispose();clearInterval(timer);clearInterval(healthTimer);clearInterval(catalogTimer);cancelAnimationFrame(animation);hydrateCaptions.dispose()};
+    return()=>{clearInterval(binTimer);document.removeEventListener('visibilitychange',syncBin);
+      saveSession();window.removeEventListener('pagehide',saveSession);document.removeEventListener('visibilitychange',saveSession);cancelled=true;disposed=true;stopEvents();analysisClient.dispose();clearInterval(timer);clearInterval(healthTimer);clearInterval(catalogTimer);cancelAnimationFrame(animation);hydrateCaptions.dispose()};
   });
 </script>
 {#if runnerMenu}<RunnerSaveMenu {...runnerMenu} onSave={()=>{if(runnerMenu)saveDashboardRunner(runnerMenu.id);}} onClose={()=>runnerMenu=null}/>{/if}
@@ -505,7 +560,7 @@
         {@const entryInferred=!manuallySelected&&((entry.race?.courseIdentity??entry.courseIdentity)?.source==='skill-conditions'||!!inference?.trackId||!!inference?.courseId)}
         {#if sidebarCollapsed}<button class="race-mini" class:chosen={(openingId||activeId)===entry.id} aria-current={activeId===entry.id?'true':undefined} aria-label={`${courseCaption(entry.race??entry,reference)} · ${date(entry.race?.racedAt??entry.racedAt??entry.receivedAt)}`} title={`${courseCaption(entry.race??entry,reference)}
 ${date(entry.race?.racedAt??entry.racedAt??entry.receivedAt)}`} style={`--category:${category.color};--race-color:${raceIdentityColor(entry.id)}`} onpointerenter={()=>analysisClient.preview(entry)} onpointerleave={()=>analysisClient.cancelPreview()} onfocus={()=>analysisClient.preview(entry)} onblur={()=>analysisClient.cancelPreview()} onclick={()=>selectEntry(entry)}><svg viewBox="0 0 32 20" aria-hidden="true"><rect x="2" y="3" width="28" height="14" rx="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M22 2v16" stroke="currentColor" stroke-dasharray="2 2"/></svg><small>{entry.synthetic?'Demo':category.id==='room'?'Room':category.short}</small></button>{:else}
-        <div class="race-row"><button class="race-card" class:chosen={(openingId||activeId)===entry.id} aria-current={activeId===entry.id?'true':undefined} style={`--category:${category.color};--race-color:${raceIdentityColor(entry.id)}`} onpointerenter={()=>analysisClient.preview(entry)} onpointerleave={()=>analysisClient.cancelPreview()} onfocus={()=>analysisClient.preview(entry)} onblur={()=>analysisClient.cancelPreview()} onclick={()=>selectEntry(entry)}><span class="race-card-top"><span class="category-label">{entry.synthetic?'Demo':category.short}</span><span title="Race time in your local timezone">{date(entry.race?.racedAt??entry.racedAt??entry.receivedAt)}</span></span><strong>{sidebarCourse(entry)}</strong>{#if entry.category==='career'}<small>{careerLabel(entry.raceInstanceId??entry.race?.courseIdentity?.raceInstanceId,reference)}</small>{/if}<span class="race-distance">{sidebarDistance(entry)?.toLocaleString()??'Unknown'} m</span>{#if raceTags[entry.id]?.length}<span class="race-tags">{#each raceTags[entry.id] as tag}<span>{tag}</span>{/each}</span>{/if}<small>{conditionsCaption(entry.race??entry)||'Conditions unknown'}</small>{#if entryInferred}<small title="Course identified from equipped skills.">Inferred from skills</small>{:else if manuallySelected}<small>Course selected</small>{/if}{#if entry.race}<small class="race-card-count">{entry.race.runners.length} runners</small>{/if}</button>{#if pendingRemoval===entry.id}<button class="race-delete confirm" disabled={importing||!!removingId} onclick={()=>removeRace(entry)}>Remove</button>{:else}<button class="race-delete" disabled={importing||!!removingId} aria-label={`Remove ${courseCaption(entry.race??entry,reference)}`} onclick={()=>pendingRemoval=entry.id}>×</button>{/if}</div>{/if}
+        <div class="race-row"><button class="race-card" class:chosen={(openingId||activeId)===entry.id} aria-current={activeId===entry.id?'true':undefined} style={`--category:${category.color};--race-color:${raceIdentityColor(entry.id)}`} onpointerenter={()=>analysisClient.preview(entry)} onpointerleave={()=>analysisClient.cancelPreview()} onfocus={()=>analysisClient.preview(entry)} onblur={()=>analysisClient.cancelPreview()} onclick={()=>selectEntry(entry)}><span class="race-card-top"><span class="category-label">{entry.synthetic?'Demo':category.short}</span><span title="Race time in your local timezone">{date(entry.race?.racedAt??entry.racedAt??entry.receivedAt)}</span></span><strong>{sidebarCourse(entry)}</strong>{#if entry.category==='career'}<small>{careerLabel(entry.raceInstanceId??entry.race?.courseIdentity?.raceInstanceId,reference)}</small>{/if}<span class="race-distance">{sidebarDistance(entry)?.toLocaleString()??'Unknown'} m</span>{#if raceTags[entry.id]?.length}<span class="race-tags">{#each raceTags[entry.id] as tag}<span>{tag}</span>{/each}</span>{/if}<small>{conditionsCaption(entry.race??entry)||'Conditions unknown'}</small>{#if entryInferred}<small title="Course identified from equipped skills.">Inferred from skills</small>{:else if manuallySelected}<small>Course selected</small>{/if}{#if entry.race}<small class="race-card-count">{entry.race.runners.length} runners</small>{/if}</button>{#if pendingRemoval===entry.id}<button class="race-delete confirm" disabled={importing||!!removingId} onclick={()=>removeRace(entry)}>{entry.id==='demo'?'Remove':'Move to bin'}</button>{:else}<button class="race-delete" disabled={importing||!!removingId} title={entry.id==='demo'?'Remove':'Move to Recycle Bin'} aria-label={`Remove ${courseCaption(entry.race??entry,reference)}`} onclick={()=>pendingRemoval=entry.id}>×</button>{/if}</div>{/if}
       {/each}
       {#if !(sidebarCollapsed ? orderedLibrary : visible).length}<div class="library-empty">Your races will appear here.<br/>Import JSON, drop a file, or enable collection.</div>{/if}
       {#if historyLoading}<small role="status">Loading history…</small>{:else if nextOffset!==null}<button class="load-more" onclick={loadHistory}>Load older races</button>{/if}
@@ -513,13 +568,21 @@ ${date(entry.race?.racedAt??entry.racedAt??entry.receivedAt)}`} style={`--catego
     {:else if workspaceMode==='simulation'}<div class="simulation-sidebar"><div class="simulation-badge" title="Simulated race"><span>▷</span>{#if !sidebarCollapsed}<strong>Simulated race</strong>{/if}</div>{#if !sidebarCollapsed}<strong>{race?courseCaption(race,reference):'Opening simulation…'}</strong>{#if race?.sandbox}<small>Seed {race.sandbox.seed}</small>{/if}{/if}<button title="Back to simulation results" aria-label="Back to simulation results" onclick={()=>navigate({kind:'simulator',view:'results',jobId:race?.sandbox?.jobId??simulatorLocation.jobId})}><span aria-hidden="true">←</span>{#if !sidebarCollapsed}<span>Results</span>{/if}</button><button title="Race setup" aria-label="Back to race setup" onclick={()=>navigate({kind:'simulator',view:'setup',jobId:race?.sandbox?.jobId??simulatorLocation.jobId})}><span aria-hidden="true">⚙</span>{#if !sidebarCollapsed}<span>Race setup</span>{/if}</button></div>{:else}<div class="sim-sidebar-note"></div>{/if}
     <div class="sidebar-bottom">{#if !sidebarCollapsed}{#if workspaceMode==='races'}<label class="check"><input type="checkbox" bind:checked={following}/> Follow new races</label>{/if}
       {#if health?.update?.availableVersion}<SidebarUpdate status={health.update} disabled={!health.csrfToken||busy} onInstall={installAvailableUpdate}/>{/if}
-      {/if}<button onclick={openSettings} aria-label="Settings" title="Settings"><span>⚙</span>{#if !sidebarCollapsed} Settings{/if}</button>
+      {/if}
+      {#if workspaceMode==='races'}
+        <button aria-label="Recycle Bin" title="Recycle Bin" disabled={importing||!!removingId} onclick={()=>{playing=false;binOpen=true;}}>
+          <LibraryIcon name="trash" size={sidebarCollapsed?20:16}/>{#if !sidebarCollapsed}Recycle Bin{/if}
+        </button>
+      {/if}
+      <button onclick={openSettings} aria-label="Settings" title="Settings"><span>⚙</span>{#if !sidebarCollapsed} Settings{/if}</button>
     </div>
   </aside>
   <main>
     <header class="topbar"><div><span class="breadcrumb">Workspace</span><span class="slash">/</span><strong>{workspaceMode==='advisor'?'Career advisor':workspaceMode==='simulator'?'Race simulator':workspaceMode==='umas'?'Uma library':workspaceMode==='simulation'?'Simulation analysis':'Race analysis'}</strong>{#if workspaceMode==='simulation'&&race?.sandbox}<small class="analysis-source">Simulated race · Seed {race.sandbox.seed}</small>{:else if workspaceMode==='races'&&analysisGate?.mode==='verified_simulation'}<small class="analysis-source" title={analysis?.source==='simulation'?'All supported recorded fields match.':'Analysis estimated from the recorded race.'}>Simulation matched</small>{/if}{#if (workspaceMode==='races'||workspaceMode==='simulation')&&race&&reference}<button class="load-simulator" onclick={loadSimulator}>Load race into simulator</button>{/if}</div><div class="toolbar"><button onclick={()=>faqOpen=true}>FAQ</button><span class="connection" title={health?.proxy?.gameRunning&&!gameConnected?(health.proxy.lastGameTrafficAt?'Last game traffic · '+new Date(health.proxy.lastGameTrafficAt).toLocaleString():'No game traffic observed yet. Check the Steam launch option in Settings.'):undefined}><i class="status-dot" class:live={gameConnected} class:ready={collecting&&!gameConnected}></i>{collectorLabel}</span><button class="icon-button" aria-label={`Switch to ${theme==='dark'?'light':'dark'} mode`} title="Toggle theme" onclick={()=>setTheme(theme==='dark'?'light':'dark')}>{theme==='dark'?'☀':'☾'}</button></div></header>
     {#if migrationError}<div class="notice" role="status">{migrationError}</div>{/if}
-    {#if error||message}<div class="notice" class:error={!!error} role="status"><span>{error||message}</span><button aria-label="Dismiss message" onclick={()=>{message='';error=''}}>×</button></div>{/if}
+    {#if error||message}<div class="notice" class:error={!!error} role="status"><span>{error||message}</span>
+      {#if undoRemoval&&!error}<button class="undo-race" disabled={importing||!!removingId} onclick={undoMove}>Undo</button>{/if}
+      <button aria-label="Dismiss message" onclick={()=>{forgetRemoval();message='';error=''}}>×</button></div>{/if}
     {#if workspaceMode==='races'&&race&&analysis&&(!analysisState.busy||analysisState.background)&&analysis.source!=='simulation'}
       <div class="analysis-fallback-banner" role="status"><div>
         <strong>
@@ -631,7 +694,11 @@ ${date(entry.race?.racedAt??entry.racedAt??entry.receivedAt)}`} style={`--catego
         <div class="font-scale-setting"><label for="font-scale">Text size <output for="font-scale">{fontScale}%</output></label><div class="font-scale-control"><input id="font-scale" type="range" min={MIN_FONT_SCALE} max={MAX_FONT_SCALE} step="5" aria-label="Text size" aria-valuetext={`${fontScale}%`} bind:value={fontScale} onchange={()=>saveFontScale()}/><button onclick={()=>saveFontScale(100)}>Reset</button></div><small>Telemetry graph text stays the same size.</small></div>
       </section></div>
 <div class="settings-page" hidden={settingsCategory!=='updates'}>{#if desktopSession}<AppUpdates csrfToken={health?.csrfToken} beforeInstall={flushWorkspaceSession}/>{:else}<section><h3>Reference data</h3><p>Game names, course paths and skill data are included with this viewer.</p><a href="data/NOTICE.txt" target="_blank" rel="noreferrer">Sources and licenses ↗</a></section>{/if}</div>
-<div class="settings-page" hidden={settingsCategory!=='storage'}>{#if desktopSession}<section>
+<div class="settings-page" hidden={settingsCategory!=='storage'}>
+        <section><h3>Recycle Bin</h3>
+          <BinRetention days={binDays} save={setBinDays} disabled={desktopSession&&!health?.csrfToken}/>
+        </section>
+        {#if desktopSession}<section>
           <h3>Downloads</h3>
           <label class="setting-row"><span>Anonymize trainer names and IDs on export</span><input type="checkbox" role="switch" checked={settings.anonymizeExports??true} disabled={!health?.csrfToken||busy} onchange={e=>updateSettings({anonymizeExports:e.currentTarget.checked})}/></label>
           <p>Race JSON and Uma JSON are saved here, then shown in Explorer.</p>
@@ -659,6 +726,7 @@ ${date(entry.race?.racedAt??entry.racedAt??entry.receivedAt)}`} style={`--catego
 {#if skillDetail!==null&&analysisRace&&analysis}<SkillDetails onFaq={()=>{skillDetail=null;faqOpen=true}} skillId={skillDetail} {reference} race={analysisRace} {analysis} runner={analysisRace.runners.find(r=>r.id===(skillDetailRunner??selected))??null} onClose={()=>skillDetail=null} onSeek={seek}/>{/if}
 
 <style>
+  .notice button.undo-race{margin-left:auto;font-size:var(--font-12);font-weight:700;text-decoration:underline;text-underline-offset:3px;padding:3px 7px}
   .settings-window{width:min(1120px,96vw);height:min(820px,90vh);max-height:90vh}
   .settings-window>.modal-title{display:flex;align-items:center;justify-content:space-between;flex:none}
   .settings-layout{display:grid;grid-template-columns:215px minmax(0,1fr);flex:1;min-height:0}
@@ -702,3 +770,7 @@ ${date(entry.race?.racedAt??entry.racedAt??entry.receivedAt)}`} style={`--catego
 
 {#if deleteDataConfirm}<div class="modal-backdrop" role="presentation"><div class="settings-modal download-prompt" use:modalFocus role="dialog" aria-modal="true" aria-label="Delete all saved data" tabindex="-1"><h2>Delete all saved data?</h2><p>Deletes races, saved builds, settings, caches, logs, and the capture certificate and key. Stops collection. This cannot be undone.</p><p>Close the game first. Downloaded runtime files and files exported elsewhere stay.</p><div class="toolbar"><button class="danger" disabled={busy} onclick={deleteAllData}>{busy?'Deleting…':'Delete all saved data'}</button><button disabled={busy} onclick={()=>deleteDataConfirm=false}>Cancel</button></div>{#if error}<p role="alert">{error}</p>{/if}</div></div>{/if}
 {#if dataDeleted}<div class="modal-backdrop" role="presentation"><div class="settings-modal download-prompt" role="alertdialog" aria-modal="true" aria-label="Saved data deleted" tabindex="-1"><h2>Saved data deleted</h2><p>Collection has stopped. Close Umalytics. Open it again for a fresh setup.</p></div></div>{/if}
+{#if binOpen}
+  <RaceRecycleBin session={desktopSession?{csrfToken:health?.csrfToken}:null} {reference} tags={raceTags}
+    days={binDays} saveDays={setBinDays} onRestore={restoreRemoved} onDiscard={forgetRemoval} onClose={()=>binOpen=false}/>
+{/if}

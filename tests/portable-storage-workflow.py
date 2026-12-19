@@ -338,6 +338,7 @@ def workflows(temporary):
     instance = Installation(data)
     try:
         assert instance.request('/data/metadata.json')[1]['release'] == 'release-2'
+        assert instance.request('/api/settings', {'recycleBinDays':30})[1]['recycleBinDays'] == 30
         assert instance.request('/api/races/delete', {'id': race_id}) == (200, {'ok': True})
         assert instance.request('/api/races/' + race_id)[0] == 404
         assert (data / 'races/captured.json').read_bytes() == capture_raw
@@ -359,6 +360,12 @@ def workflows(temporary):
     instance = Installation(data)
     try:
         assert instance.request('/data/metadata.json')[1]['release'] == 'release-2'
+        assert instance.request('/api/settings')[1]['recycleBinDays'] == 30
+        recycled = instance.request('/api/races/recycle-bin', {'action':'list'})[1]['items']
+        assert len(recycled) == 1 and recycled[0]['entry']['id'] == race_id
+        assert instance.request('/api/races/recycle-bin', {'action':'restore','token':recycled[0]['token']})[0] == 200
+        assert instance.request('/api/races/' + race_id)[1]['data'] == race
+        assert not instance.request('/api/races/recycle-bin', {'action':'list'})[1]['items']
         assert not transaction.exists()
         assert instance.request('/api/preferences')[1]['courseAssignments'] == {}
     finally:

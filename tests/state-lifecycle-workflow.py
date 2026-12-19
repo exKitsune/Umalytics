@@ -112,6 +112,99 @@ with tempfile.TemporaryDirectory(prefix='state-lifecycle-') as name:
   assert api('races/bundle~2')[1]['data'][0]['title']=='C'
   assert api('races/delete',{'id':'bundle~2'})[0]==200 and not app.inbox.joinpath('bundle.json').exists()
 
+  # Slots survive deleting the last race and restoring the bundle out of order.
+  def bin_api(action='list', **fields):
+   return api('races/recycle-bin',dict(action=action,**fields))
+  items=bin_api()[1]['items']
+  tokens={item['entry']['id']:item['token'] for item in items}
+  assert len(tokens)==3
+  # A damaged item must not lock users out of the remaining archived races.
+  damaged=data/'recycle-bin'/('0'*32+'.race')
+  damaged.write_bytes(b'incomplete')
+  snapshot=bin_api()[1]
+  assert snapshot['unreadable']==1 and len(snapshot['items'])==3
+  assert bin_api('empty',revision=snapshot['revision'],confirm='empty')[0]==400
+  for i in (1,2,0):
+   restored=bin_api('restore',token=tokens[f'bundle~{i}'])
+   assert restored[0]==200 and restored[1]['entry']['id']==f'bundle~{i}',restored
+   assert api(f'races/bundle~{i}')[1]['data'][0]['title']=='ABC'[i]
+  assert damaged.read_bytes()==b'incomplete'
+  damaged.unlink()
+  assert api('races/bundle~1')[1]['sha256']==prior['sha256']
+  assert api('preferences')[1]['raceTags']==tags
+  assert bin_api('restore',token=tokens['bundle~1'])[0]==400
+  assert bin_api('restore',token='../bundle')[0]==400
+  assert not bin_api()[1]['items']
+  assert api('races/delete',{'id':'bundle~1','sha256':'0'*64})[0]==400
+  with patch('race_recycle.atomic_bytes',side_effect=OSError('disk full')):
+   assert api('races/delete',{'id':'bundle~1'})[0]==500
+  assert api('races/bundle~1')[1]['sha256']==prior['sha256'] and not bin_api()[1]['items']
+  # A reused ID never silently overwrites a live race. Keep exact original bytes.
+  single=app.inbox/'observed-test.json'
+  original_bytes=b'{"title": "old", "id": 9007199254740993}\n'
+  single.write_bytes(original_bytes)
+  stamp=single.stat().st_mtime_ns
+  token=bin_api('move',id='observed-test~0')[1]['token']
+  assert not single.exists()
+  single.write_bytes(b'{"title":"new"}')
+  assert bin_api('restore',token=token)[0]==400
+  assert single.read_bytes()==b'{"title":"new"}'
+  first=bin_api()[1]
+  other=bin_api('move',id='observed-test~0')[1]['token']
+  assert bin_api('empty',revision=first['revision'],confirm='empty')[0]==400
+  assert bin_api('purge',token=other)[0]==400
+  assert bin_api('purge',token=other,confirm='purge')[0]==200
+  assert bin_api('restore',token=token)[0]==200
+  assert single.read_bytes()==original_bytes and single.stat().st_mtime_ns==stamp
+  assert api('races/delete',{'id':'observed-test~0'})[0]==200
+  assert bin_api('empty',revision=bin_api()[1]['revision'],confirm='empty')[0]==200
+  assert not bin_api()[1]['items'] and not single.exists()
+
+  # Expiry counts from deletion. An old race, a bad clock or a failed
+  # settings write can never opt a user into cleanup.
+  from datetime import datetime,timedelta,timezone
+  assert before['recycleBinDays']==0
+  for invalid in (1,True,30.0,'30',None,-1):
+   assert api('settings',{'recycleBinDays':invalid})[0]==400
+  def removed(name,when):
+   (app.inbox/(name+'.json')).write_text('{"title":"Old race","raced_at":"2019-01-01T00:00:00Z"}')
+   key=bin_api('move',id=name+'~0')[1]['token']
+   path=data/'recycle-bin'/(key+'.race')
+   line,raw=path.read_bytes().split(b'\n',1)
+   header=json.loads(line)
+   header['deletedAt']=when
+   path.write_bytes(json.dumps(header).encode()+b'\n'+raw)
+   return path
+  now=datetime.now(timezone.utc)
+  old=removed('old-race',(now-timedelta(days=65)).isoformat())
+  recent=removed('recent',(now-timedelta(days=29)).isoformat())
+  unknown=removed('unknown','not a timestamp')
+  damaged=removed('corrupt',(now-timedelta(days=35)).isoformat())
+  damaged.write_bytes(damaged.read_bytes()+b'changed')
+  app.recycle_bin.expire(now+timedelta(days=90))
+  assert old.exists() and recent.exists()
+  with patch.object(service_module,'atomic_json',denied):
+   assert api('settings',{'recycleBinDays':30})[0]==500
+  assert api('settings')[1]['recycleBinDays']==0 and old.exists()
+  assert api('settings',{'recycleBinDays':30})[1]['recycleBinDays']==30
+  assert not old.exists() and recent.exists() and unknown.exists() and damaged.exists()
+  app.recycle_bin.expire(now+timedelta(days=1)-timedelta(microseconds=1))
+  assert recent.exists()
+  app.recycle_bin.expire(now+timedelta(days=1))
+  assert not recent.exists() and unknown.exists() and damaged.exists()
+  assert api('settings',{'recycleBinDays':0})[1]['recycleBinDays']==0
+  kept=removed('retained',(now-timedelta(days=100)).isoformat())
+  assert len(bin_api()[1]['items'])==3 and kept.exists()
+  assert bin_api('empty',revision=bin_api()[1]['revision'],confirm='empty')[0]==200
+
+  # A race beyond the first summary page comes back to its original slot.
+  archive=app.inbox/'archive.json'
+  archive.write_text(json.dumps([{'title':str(i)} for i in range(205)]))
+  old=bin_api('move',id='archive~203')[1]['token']
+  assert bin_api('restore',token=old)[1]['entry']['title']=='203'
+  assert api('races/archive~203')[1]['data']==[{'title':'203'}]
+  archive.unlink()
+
   # Repair through the actual API resumes the same supervisor after startup failed.
   calls=[]
   def ensure():

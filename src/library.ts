@@ -115,15 +115,33 @@ export function createLibraryCaptionHydrator(onCaption:(id:string,caption:Librar
   return Object.assign(hydrate,{cached,dispose(){disposed=true;currentReference=null;decoder.dispose();}});
 }
 let database: Promise<IDBDatabase> | undefined;
-function db() {
+export function libraryDatabase() {
   return database ??= new Promise<IDBDatabase>((resolve, reject) => {
-    const req = indexedDB.open('umatrace-library', 1);
-    req.onupgradeneeded = () => req.result.createObjectStore('races', { keyPath: 'id' });
-    req.onsuccess = () => resolve(req.result); req.onerror = () => {database=undefined;reject(req.error);};
+    const req = indexedDB.open('umatrace-library', 3);
+    let blocked=false;
+    req.onblocked=()=>{
+      blocked=true;
+      database=undefined;
+      reject(new Error('Close older Umalytics tabs and reload to update the race library.'));
+    };
+    req.onupgradeneeded = () => {
+      const db=req.result;
+      if(!db.objectStoreNames.contains('races'))db.createObjectStore('races',{keyPath:'id'});
+      const bin=db.objectStoreNames.contains('recycle')?req.transaction!.objectStore('recycle')
+        :db.createObjectStore('recycle',{keyPath:'token'});
+      if(!bin.indexNames.contains('deletedAt'))bin.createIndex('deletedAt','deletedAt');
+      if(!db.objectStoreNames.contains('preferences'))db.createObjectStore('preferences');
+    };
+    req.onsuccess = () => {
+      if(blocked){req.result.close();return;}
+      req.result.onversionchange=()=>{req.result.close();database=undefined;};
+      resolve(req.result);
+    };
+    req.onerror = () => {database=undefined;reject(req.error);};
   });
 }
 export async function savedRaces(): Promise<LibraryEntry[]> {
-  const database = await db();
+  const database = await libraryDatabase();
   return new Promise((resolve, reject) => {
     const req = database.transaction('races').objectStore('races').getAll();
     req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error);
@@ -153,7 +171,7 @@ export async function legacySavedRaces():Promise<LibraryEntry[]> {
   });
 }
 export async function deleteSavedRace(id: string): Promise<void> {
-  const database = await db();
+  const database = await libraryDatabase();
   await new Promise<void>((resolve, reject) => {
     const tx = database.transaction('races', 'readwrite'); tx.objectStore('races').delete(id);
     tx.oncomplete = () => resolve(); tx.onerror = tx.onabort = () => reject(tx.error??new Error('The browser library change was interrupted.'));
@@ -167,7 +185,7 @@ export async function raceLibraryEntry(race: Race): Promise<LibraryEntry> {
 }
 export async function saveRace(race: Race): Promise<LibraryEntry> {
   const entry = await raceLibraryEntry(race);
-  const database = await db();
+  const database = await libraryDatabase();
   await new Promise<void>((resolve, reject) => {
     const tx = database.transaction('races', 'readwrite'); tx.objectStore('races').put(entry);
     tx.oncomplete = () => resolve(); tx.onerror = tx.onabort = () => reject(tx.error??new Error('The browser library change was interrupted.'));
@@ -176,6 +194,12 @@ export async function saveRace(race: Race): Promise<LibraryEntry> {
 }
 
 export async function clearBrowserLibrary(){
-  const value=await db();
-  await new Promise<void>((resolve,reject)=>{const tx=value.transaction('races','readwrite');tx.objectStore('races').clear();tx.oncomplete=()=>resolve();tx.onerror=tx.onabort=()=>reject(tx.error);});
+  const value=await libraryDatabase();
+  await new Promise<void>((resolve,reject)=>{
+    const tx=value.transaction(['races','recycle','preferences'],'readwrite');
+    tx.objectStore('races').clear();
+    tx.objectStore('recycle').clear();
+    tx.objectStore('preferences').clear();
+    tx.oncomplete=()=>resolve();tx.onerror=tx.onabort=()=>reject(tx.error);
+  });
 }
