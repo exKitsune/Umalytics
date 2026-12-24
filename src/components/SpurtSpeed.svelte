@@ -44,6 +44,11 @@
   {:else}
     <div class="fact">{#if group&&group.indices.length>1}<span class="tag" title="Maximum spurt speed supported by HP.">Full</span>{/if}<strong class="target" title={group?.targetTime!=null?`Target speed at ${group.targetTime.toFixed(2)} s.`:'No clear target speed before the next recovery.'}>{target!=null?target.toFixed(2):'—'}</strong><span class="unit">m/s</span><span class="aside">max {format(value?.maximum)}</span>{#if target!=null&&value?.maximum&&value.maximum.mid-target>=.025}<span class="shortfall">−{(value.maximum.mid-target).toFixed(2)}</span>{/if}</div>
     <div class="spurt-meta">{#if startDistance!=null}<span>{startDistance.toFixed(0)} m</span>{/if}{#if value?.delaySeconds!=null}<span class="timing" class:on-time={normalDelay} title={`Spurt starts ${value.delaySeconds.toFixed(3)} s into the final leg.`}>{normalDelay?'On time':`delay ${value.delaySeconds.toFixed(2)} s`}</span>{/if}</div>
+    {#if value?.delaySeconds!=null&&!normalDelay&&value.source!=='simulation'}
+      <div class="delay-loss" title="Estimated distance lost by waiting to raise the speed target, including catch-up. Keeps acceleration, skill timing and HP decisions fixed.">
+        {value.delayLossMetres==null?'Loss unavailable':value.delayLossMetres<.005?'0.00 m lost':`−${value.delayLossMetres.toFixed(2)} m`}
+      </div>
+    {/if}
   {/if}
 </button>
 </div>
@@ -87,6 +92,7 @@
   .fact{display:flex;align-items:baseline;gap:6px;white-space:nowrap;font-variant-numeric:tabular-nums}
   .fact strong{font-size:var(--font-14);font-weight:600}.unit,.aside,.spurt-meta,.tag{color:var(--muted);font-size:var(--font-11);font-weight:550}
   .tag{font-weight:700;letter-spacing:.04em}.target{text-decoration:underline dotted var(--muted);text-underline-offset:3px}
+  .delay-loss{font-size:.85em;margin-top:3px;color:inherit}
   .spurt-meta{display:flex;align-items:baseline;gap:16px;margin-top:4px;white-space:nowrap}
   .timing{min-width:4.6em}.timing:not(.on-time){color:#ef7474;font-weight:650}
   .shortfall{color:#e6a085;font-size:var(--font-11);font-weight:550}

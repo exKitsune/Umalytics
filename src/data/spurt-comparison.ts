@@ -6,7 +6,7 @@ import { aptitudeRank, distanceAptitude } from './race-stats';
 import { effectiveStrategyCode } from './skill-details';
 import { crossing, atTime, trace, stopTime } from './effect-sampling';
 import { hpAt, hpSampledBridges } from './hp-timeline';
-import { proximityPressure } from './movement-context';
+import { advanceSelfArea, proximityPressure } from './movement-context';
 
 export interface SpurtCandidate {speed:number;delay:number;time:number;probability:number}
 export interface SpurtChoice {
@@ -26,7 +26,7 @@ export interface SpurtComparison extends SpurtChoice {
   initialTarget:number|null;initialTargetTime:number|null;
   targetTime:number|null;
   waitingPlateau:{start:number;end:number;speed:number}|null;
-  startTime:number|null;delaySeconds:number|null;
+  startTime:number|null;delaySeconds:number|null;delayLossMetres?:number|null;
   decisions:SpurtDecision[];
 }
 const channels=['min','mid','max'] as const;
@@ -89,6 +89,32 @@ export function spurtCandidates(total:number,position:number,hp:number,late:numb
   const p=clamp(.15+.0005*wisdom,0,1);let residual=1;
   for(const [index,candidate]of candidates.entries()){candidate.probability=index===candidates.length-1?residual:residual*p;residual-=candidate.probability;}
   return candidates;
+}
+
+/** Change only the start of the spurt target. Keep skill timing, HP decisions
+ * and acceleration fixed, including any catch-up after the recorded start. */
+export function spurtDelayLoss(samples:RunnerMotion['samples'],entry:number,start:number,total:number,initialTarget:number|null){
+  const first=samples.findIndex(s=>s.time>=entry);
+  const onset=samples.findIndex(s=>s.time>=start);
+  if(first<0||onset<0)return null;
+  const target=initialTarget??samples[onset].targetBase?.mid;
+  if(target==null)return null;
+  let loss=0,normal=0,early=0;
+  for(let i=first;i<samples.length-1;i++){
+    const s=samples[i],dt=samples[i+1].time-s.time;
+    if(s.time>=start&&Math.abs(normal-early)<1e-6)return Math.max(0,loss);
+    if(!s.targetActive||!s.targetBase||s.acceleration==null||s.distance==null||
+       s.selfActual==null||s.constraint.kind!=='none'||s.hpEmpty||dt>2)return null;
+    // Anchor equal paths to the replay until the waiting cap actually binds.
+    if(Math.abs(normal-early)<1e-6)normal=early=s.selfActual;
+    const cap=s.targetActive.mid;
+    const raised=s.time<start?cap+Math.max(0,target-s.targetBase.mid):cap;
+    const a=advanceSelfArea(normal,cap,s.acceleration,dt,s.distance,total);
+    const b=advanceSelfArea(early,raised,s.acceleration,dt,s.distance,total);
+    loss+=b.travel-a.travel;
+    normal=a.speed;early=b.speed;
+  }
+  return samples.at(-1)!.time>=start?Math.max(0,loss):null;
 }
 
 export function spurtComparison(race:Race,reference:ReferenceData,analysis:RaceAnalysis,runner:Runner,motion:RunnerMotion):SpurtComparison {
@@ -175,6 +201,8 @@ export function spurtComparison(race:Race,reference:ReferenceData,analysis:RaceA
   const initial=start==null?null:result.decisions.find(d=>start>=d.time&&start<d.end);
   const initialSpeed=initial?.observedTarget??null;
   result.initialTarget=initialSpeed!=null&&speed!=null&&Math.abs(initialSpeed-speed)<.025?speed:initialSpeed;result.initialTargetTime=initial?.observedTargetTime??null;
+  if(start!=null&&start-entry>NORMAL_SPURT_START_DELAY)
+    result.delayLossMetres=spurtDelayLoss(motion.samples,entry,start,total,result.initialTarget);
   const latest=result.decisions.at(-1);if(latest){
     const {candidates,matched,betterChance,decisionDistance,hp,checkChance,reason,deterministic}=latest;Object.assign(result,{candidates,matched,betterChance,decisionDistance,hp,checkChance,reason,deterministic});
     // The final target needs evidence after the final recovery. An assumed

@@ -230,11 +230,12 @@ export function nonProcLabel(row:SkillRow,reference:ReferenceData|null):string {
   if(row.activationStatus==='conditions-met')return 'Conditions met · trigger uncertain';
   return getSkillReference(reference,row.skillId)?.activateLot===0?'Condition result uncertain':'Condition or wit check uncertain';
 }
-export type SkillTone = 'unique' | 'accel' | 'speed' | 'recovery' | 'debuff' | 'other';
-/** Unique outranks acceleration, then speed, recovery, and debuff. */
+export type SkillTone = 'evolved' | 'unique' | 'accel' | 'speed' | 'recovery' | 'debuff' | 'other';
+/** Evolved and unique outrank acceleration, then speed, recovery, and debuff. */
 export function skillTone(reference:ReferenceData|null, skillId:number): SkillTone {
   const skill = getSkillReference(reference, skillId);
   if (!skill) return 'other';
+  if (skill.rarity === 6) return 'evolved';
   if (skill.rarity >= 5) return 'unique';
   const effects = skill.branches.flatMap(branch => branch.effects);
   if (effects.some(effect => effect.type === 31)) return 'accel';
@@ -244,7 +245,7 @@ export function skillTone(reference:ReferenceData|null, skillId:number): SkillTo
   return 'other';
 }
 export const skillToneColor: Record<SkillTone, string> = {
-  unique: '#3dbe6a', accel: '#e07a2f', speed: '#e2c04a', recovery: '#4aa0e0', debuff: '#e05050', other: '#9aa394',
+  evolved: '#f472b6', unique: '#3dbe6a', accel: '#e07a2f', speed: '#e2c04a', recovery: '#4aa0e0', debuff: '#e05050', other: '#9aa394',
 };
 /** Game skill sheet order: own unique, inherited unique, gold, then the rest. Within a tier, lower skill id comes first. */
 export function compareDisplayedSkills(reference: ReferenceData | null, a: number, b: number): number {

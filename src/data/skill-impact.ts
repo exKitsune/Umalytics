@@ -324,7 +324,11 @@ function evaluateImpact(race:Race,reference:ReferenceData|null,course:CourseRefe
   const complete=duration!==null&&Math.abs(assessable-duration)<1e-4,knownHp=detail.statBreakdown.startingHp.modeled;
   let instantHp:number|null=null;
   const hpBefore=beforeStart?.time??a.start,hpAfter=atStart?.time??a.start;
-  const sharedHpBracket=plan.hp.some(p=>p!==proc&&p.activation.start>hpBefore&&p.activation.start<=hpAfter);
+  const shared=plan.hp.filter(p=>p!==proc&&p.activation.start>hpBefore&&p.activation.start<=hpAfter);
+  // Multiple drains are additive if the runner still has HP afterwards.
+  // A heal in the same bracket or depletion makes clipping ambiguous.
+  const sharedHpBracket=shared.length>0&&!(hpFraction<0&&(atStart?.sample.hp??0)>0&&
+    shared.every(p=>p.recipientsKnown&&p.activation.effects.every(e=>e.type!==9||e.rawValue<0)));
 
   if(!immune&&!unknown&&!unsupported&&!sharedHpBracket&&hpFraction!==0&&knownHp!==null){const before=beforeStart?.sample.hp??null;if(before!==null)instantHp=hpFraction<0?Math.min(before,-hpFraction*knownHp):-Math.min(Math.max(0,knownHp-before),hpFraction*knownHp);}
   const instant= a.timingKind==='instant'&&!movement;
@@ -348,7 +352,9 @@ function evaluateImpact(race:Race,reference:ReferenceData|null,course:CourseRefe
   let utilizationRows:EffectUtilization[]|undefined;
   const utilizationFor=()=>utilizationRows??=componentUtilization(race,analysis,proc,target,effects,all,ctx,duration,end,scheduledDuration,finishClippedDuration);
   if(!deferUtilization)utilizationFor();
-  return {scheduledDuration,finishClippedDuration,get effectUtilization(){return utilizationFor();},set effectUtilization(value:EffectUtilization[]){utilizationRows=value;},skillId:a.referenceSkillId??a.skillId,sourceRunnerId:proc.source.id,targetRunnerId:target.id,start:a.start,end:a.effectiveEnd,activeDuration:duration,durationEvidence:a.timingKind==='reference'?'estimated':a.timingKind==='instant'?'derived':a.durationEvidence,observationStart,observationEnd,
+  return {hpOnly:effects.length>0&&effects.every(e=>e.type===9),
+    selfHpCost:proc.source.id===target.id&&effects.some(e=>e.type===9&&e.rawValue<0)?instantHp:undefined,
+    scheduledDuration,finishClippedDuration,get effectUtilization(){return utilizationFor();},set effectUtilization(value:EffectUtilization[]){utilizationRows=value;},skillId:a.referenceSkillId??a.skillId,sourceRunnerId:proc.source.id,targetRunnerId:target.id,start:a.start,end:a.effectiveEnd,activeDuration:duration,durationEvidence:a.timingKind==='reference'?'estimated':a.timingKind==='instant'?'derived':a.durationEvidence,observationStart,observationEnd,
     utilization,utilizationKind:laneOnly?'lane':instant?'hp-capacity':movement?'movement-active-time':'unknown',recovery,blockingDuration,blockingAssessedDuration:blockingAssessed,blockingDistanceLoss:Math.abs(blockingDuration-blockingAssessed)<1e-4?blockingLoss:null,assessedBlockingDistanceLoss:blockingAssessed>0?blockingLoss:blockingDuration===0?0:null,unavailableReasons,carryover,assessableDuration:assessable,usefulDuration:immune?0:assessable>0?useful:null,usefulRate:complete&&duration!>0?useful/duration!:null,
     coverageRate:instant?instantUtilization!==null?1:0:duration!==null&&duration>0?Math.min(1,assessable/duration):null,usefulAmongAssessed:assessable>0?useful/assessable:null,
     effectiveness:immune?'not-useful':instant&&instantUtilization!==null?instantUtilization===0?'not-useful':instantUtilization===1?'useful':'partial':assessable===0?'unresolved':useful===0?'not-useful':complete&&Math.abs(useful-assessable)<1e-4?'useful':'partial',evidence:effectKind,additiveDistance:pureDirect&&!unknown,
@@ -358,12 +364,26 @@ function evaluateImpact(race:Race,reference:ReferenceData|null,course:CourseRefe
     detail:explanation+(immune?' Explicit race team groups match; reference debuff immunity excludes this selected recipient. This is mask selection, not an applied hit.':proc.source.id!==target.id&&proc.source.teamGroup!=null&&target.teamGroup!=null?' Explicit race team groups differ.':'')};
 }
 export function contributionTotals(values:SkillImpact[],label:string):ContributionTotal {
-  const sorted=values.slice().sort((a,b)=>a.start-b.start),overlap=sorted.some((v,i)=>sorted.slice(0,i).some(p=>windowOverlaps({start:v.start,end:v.end} as SkillActivation,{start:p.start,end:p.end} as SkillActivation)));
+  const overlaps=(rows:SkillImpact[])=>rows.some((v,i)=>rows.slice(0,i).some(p=>
+    windowOverlaps({start:v.start,end:v.end} as SkillActivation,{start:p.start,end:p.end} as SkillActivation)));
+  const overlap=overlaps(values);
   const observationOverlap=values.some((v,i)=>v.observationStart!==null&&v.observationEnd!==null&&values.slice(0,i).some(p=>p.observationStart!==null&&p.observationEnd!==null&&v.observationStart!<p.observationEnd&&p.observationStart<v.observationEnd!));
-  const sum=(key:'observedDistance'|'observedHpConsumed'|'observedHpRecovered'|'modeledDistanceDelta'|'modeledTimeDelta'|'modeledHpDelta')=>!(key.startsWith('observed')?observationOverlap:overlap&&!(key==='modeledDistanceDelta'&&values.every(v=>v.additiveDistance)||key==='modeledHpDelta'&&values.every(v=>v.additiveDistance&&v.modeledHpDelta===0)))&&values.every(v=>v[key]!==null)?values.reduce((n,v)=>n+v[key]!,0):null;
+  // HP-only hits don't change velocity directly. Unknown movement still
+  // invalidates the total, and only direct velocity stacks during overlap.
+  const movement=values.filter(v=>!v.hpOnly);
+  const motion=movement.length?movement:values;
+  const motionOverlap=overlap&&overlaps(motion);
+  const hpAdditive=values.every(v=>v.hpOnly||v.additiveDistance&&v.modeledHpDelta===0);
+  function sum(key:'observedDistance'|'observedHpConsumed'|'observedHpRecovered'|'modeledDistanceDelta'|'modeledTimeDelta'|'modeledHpDelta'){
+    const moving=key==='modeledDistanceDelta'||key==='modeledTimeDelta';
+    if(moving?motionOverlap&&!(key==='modeledDistanceDelta'&&motion.every(v=>v.additiveDistance))
+      :key==='modeledHpDelta'?overlap&&!hpAdditive:observationOverlap)return null;
+    const rows=moving?motion:values;
+    return rows.every(v=>v[key]!=null)?rows.reduce((n,v)=>n+v[key]!,0):null;
+  }
   return {intervals:values.length,duration:values.reduce((n,v)=>n+(v.activeDuration??0),0),assessedDuration:values.reduce((n,v)=>n+v.assessableDuration,0),
     observedDistance:sum('observedDistance'),observedHpConsumed:sum('observedHpConsumed'),observedHpRecovered:sum('observedHpRecovered'),modeledDistanceDelta:sum('modeledDistanceDelta'),modeledTimeDelta:sum('modeledTimeDelta'),modeledHpDelta:sum('modeledHpDelta'),
-    detail:`${label}. Signed distance helps when positive; signed time/HP is cost when positive. ${overlap?'Active windows overlap; model totals are withheld to avoid double counting. ':''}${observationOverlap?'Observation brackets overlap; sampled totals are withheld. ':''}Unknown contributions make the respective total unknown. Sampled HP/travel include other causes. ${values.map(v=>v.detail).filter((d,i,a)=>a.indexOf(d)===i).join(' ')}`};
+    detail:`${label}. Signed distance helps when positive; signed time/HP is cost when positive. ${overlap?'Active windows overlap; non-additive overlapping totals are withheld to avoid double counting. ':''}${observationOverlap?'Observation brackets overlap; sampled totals are withheld. ':''}Unknown contributions make the respective total unknown. Sampled HP/travel include other causes. ${values.map(v=>v.detail).filter((d,i,a)=>a.indexOf(d)===i).join(' ')}`};
 }
 /** Aggregates this runner's own activations; incoming targets are separate. */
 export function skillImpactSummary(detail:RunnerAnalysis,skillId:number):SkillImpactSummary|null {

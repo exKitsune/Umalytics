@@ -76,6 +76,9 @@ export interface SkillImpact extends EffectContribution {
   effectiveness: 'useful' | 'partial' | 'not-useful' | 'unresolved'; evidence: Evidence;
   /** Direct current-speed components are additive at a fixed trajectory. */
   additiveDistance: boolean;
+  hpOnly?: boolean;
+  /** Instant self cost, separate from changes in running drain. */
+  selfHpCost?: number | null;
   assessedModeledDistanceDelta: number | null; assessedModeledTimeDelta: number | null; assessedModeledHpDelta: number | null;
   utilization:number|null;unavailableReasons:string[];carryover:SkillCarryover;
   utilizationKind:'movement-active-time'|'hp-capacity'|'lane'|'unknown';recovery:RecoveryTiming|null;

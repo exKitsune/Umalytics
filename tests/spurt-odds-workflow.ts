@@ -19,6 +19,8 @@ function evaluate(hp:number,target=maximum,delay=0,missingWisdom=false){
   return {race,analysis,value:spurtComparison(race,reference,analysis,race.runners[0],motion)};
 }
 const full=evaluate(high+100);
+assert.equal(full.value.delayLossMetres,undefined);
+assert.ok(evaluate(high+100,maximum,80).value.delayLossMetres!>0);
 assert.ok(Math.abs(full.value.maximum!.mid-maximum)<1e-8);
 assert.ok(Math.abs(full.value.target!.mid-maximum)<.001);
 assert.ok(full.analysis.runners['runner-1'].summary.spurtSpeed!<maximum-1,'Spurt-start speed must not be displayed as target.');

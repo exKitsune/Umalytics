@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 const run=promisify(execFile),root=resolve(import.meta.dirname,'..'),folder=resolve(process.argv[2]);
 await mkdir(folder,{recursive:true});const ref=join(folder,'reference');await mkdir(ref);
 const metadata=JSON.parse(await readFile(join(root,'public/data/metadata.json'),'utf8'));
-const definitions:[number,number,number,number][]=[[700001,21,10000,1],[700002,27,10000,1],[700003,31,4000,1],[700004,21,-1500,2],[700005,9,-100,2],[700006,8,100000,1],[700007,1,600000,1],[700008,27,10000,1],[700009,21,100000,1],[700010,9,550,1],[700011,9,550,1],[700012,22,10000,1],[100031,21,10000,1],[900031,21,2500,1]];
+const definitions:[number,number,number,number][]=[[700001,21,10000,1],[700002,27,10000,1],[700003,31,4000,1],[700004,21,-1500,2],[700005,9,-100,2],[700098,9,-400,1],[700099,9,-200,1],[700006,8,100000,1],[700007,1,600000,1],[700008,27,10000,1],[700009,21,100000,1],[700010,9,550,1],[700011,9,550,1],[700012,22,10000,1],[100031,21,10000,1],[900031,21,2500,1]];
 for(const [id,type,rawValue,targetType] of definitions)metadata.skills[id]={name:`Synthetic effect ${id}`,rarity:1,groupId:id,activateLot:0,
  branches:[{condition:'always==1',precondition:'',branchIndex:0,rawDuration:id===700007?-1:20000,durationUsage:1,effects:[{type,rawValue,targetType,valueUsage:1,levelUsage:1,additionalActivateType:0}]}]};
 const publicCourses=JSON.parse(await readFile(join(root,'public/data/courses.json'),'utf8'));
@@ -37,6 +37,12 @@ near(ot.modeledDistanceDelta,-.6);assert.equal(ot.modeledTimeDelta,null);assert.
 const incoming=base();incoming.events=[event(700004,50,2,0,2),event(700005,60,0,0,2)];const incomingResult=(await analyze(incoming,'incoming')).result;
 assert.deepEqual(incomingResult.debuffs[0].targetRunnerIds,['fixture-2']);assert.equal(incomingResult.debuffs[0].recipientsKnown,true);
 const received=incomingResult.runners['fixture-2'].receivedDebuffImpacts;near(received[0].modeledDistanceDelta,-.3);near(received[1].modeledHpDelta,27.6);assert.notEqual(received[1].observedHpConsumed,received[1].modeledHpDelta);assert.equal(incomingResult.runners['fixture-1'].skillImpacts.length,0);
+near(incomingResult.runners['fixture-2'].receivedDebuffTotals.modeledDistanceDelta,-.3);
+const costs=base();costs.events=[event(700098,50.05,0,1),event(700005,50.1,0,0,2),event(700099,70,0,1),event(700004,50,2,0,2),event(700004,51,2,0,2)];
+const paid=(await analyze(costs,'own-costs')).result.runners['fixture-2'];
+near(paid.skillImpacts.reduce((n:number,i:any)=>n+i.selfHpCost,0),165.6);
+near(paid.receivedDebuffTotals.modeledHpDelta,27.6);
+near(paid.receivedDebuffTotals.modeledDistanceDelta,-.6);
 const immune=structuredClone(incoming);immune.runners[1].teamGroup=1;const im=(await analyze(immune,'immune')).result.runners['fixture-2'].receivedDebuffImpacts;assert.ok(im.every((v:any)=>v.modeledDistanceDelta===0&&v.modeledHpDelta===0&&v.usefulDuration===0));
 const unknownMask=structuredClone(incoming);unknownMask.events[0].params.pop();const um=(await analyze(unknownMask,'unknown-mask')).result;assert.equal(um.debuffs[0].recipientsKnown,false);assert.equal(um.runners['fixture-2'].receivedDebuffTotals.modeledDistanceDelta,null);
 const accel=base();accel.events=[event(700003)];for(const f of accel.frames)if(f.time>=50&&f.time<=52)f.runners[0].speed=17+.9*(f.time-50);

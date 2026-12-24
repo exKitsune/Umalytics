@@ -10,7 +10,7 @@
   import { preparedFor } from '../analysis/prepared';
   import { effectiveStrategyCode } from '../data/skill-details';
   import { combinedStatusIntervals, substantialNearIntervals } from '../data/status-presentation';
-  import { runnerName, type ReferenceData } from '../data/reference';
+  import { skillName, runnerName, type ReferenceData } from '../data/reference';
   import UmaPortrait from './UmaPortrait.svelte';
   import GameIcon from './GameIcon.svelte';
   import StrategyBadge from './StrategyBadge.svelte';
@@ -19,6 +19,7 @@
   import ModeImpactSummary from './ModeImpactSummary.svelte';
   import ImpactLine, { type ImpactBit } from './ImpactLine.svelte';
   import PowerStats from './PowerStats.svelte';
+  import LossBreakdown from './LossBreakdown.svelte';
   import SpurtSpeed from './SpurtSpeed.svelte';
   import HillStats from './HillStats.svelte';
   import PodiumTrophy from './PodiumTrophy.svelte';
@@ -107,13 +108,30 @@
     if(duration>0&&value?.modeledExtraDistance!=null&&value.modeledExtraDistance<.05)bits.unshift({text:'No gain',tone:''});
     return bits;
   }
-  function stolenTotal(id:string){
-    const incoming=analysis.runners[id]?.receivedDebuffTotals?.modeledHpDelta;
+  function hpLoss(id:string){
+    const detail=analysis.runners[id],incoming=detail?.receivedDebuffTotals;
     const rushed=impact(id,'rushed')?.modeledExtraHp;
-    if(incoming==null&&rushed==null)return null;
-    return (incoming??0)+(rushed??0);
+    const parts=(detail?.skillImpacts??[]).filter(i=>i.selfHpCost!==undefined)
+      .map(i=>({name:skillName(reference,i.skillId),amount:i.selfHpCost}));
+    if(incoming?.intervals)parts.push({name:'Incoming debuffs',amount:incoming.modeledHpDelta});
+    if(rushed!=null&&rushed>0)parts.push({name:'Rushed',amount:rushed});
+    const partial=parts.some(p=>p.amount==null);
+    const total=parts.reduce((n,p)=>n+(p.amount??0),0);
+    const rows=parts.map(p=>({name:p.name,value:p.amount==null?'Unknown':f(p.amount)+' HP'}));
+    return {total:partial&&total===0||!parts.length&&incoming?.modeledHpDelta==null?null:total,partial,rows};
   }
-  function hpView(s:{hpStart:number|null;hpFinish:number|null;hpUsed:number|null;hpRecovered:number|null}|undefined,stolenHp:number|null|undefined){
+  function debuffRows(id:string){
+    return [...analysis.runners[id].receivedDebuffImpacts].sort((a,b)=>a.start-b.start).map(hit=>{
+      const source=race.runners.find(r=>r.id===hit.sourceRunnerId);
+      const from=source?runnerName(reference,source)+(source.gate!=null?' · Gate '+source.gate:''):'Unknown runner';
+      const hp=hit.modeledHpDelta,distance=hit.modeledDistanceDelta;
+      const values=[];
+      if(hp!=null&&(hp!==0||distance==null))values.push(f(hp)+' HP');
+      if(distance!=null)values.push(signed(distance,2)+' m');
+      return {name:skillName(reference,hit.skillId),source:from+' · '+f(hit.start,2)+' s',value:values.join(' · ')||'Unknown'};
+    });
+  }
+  function hpView(s:{hpStart:number|null;hpFinish:number|null;hpUsed:number|null;hpRecovered:number|null}|undefined,lostHp:number|null|undefined){
     if(!s)return null;
     const whole=(v:number|null|undefined)=>v==null?'—':String(Math.round(v));
     return {
@@ -122,7 +140,7 @@
       percent:s.hpStart&&s.hpFinish!=null?(s.hpFinish/s.hpStart*100).toFixed(1):null,
       spent:whole(s.hpUsed),
       gained:s.hpRecovered==null?'—':`+${Math.round(s.hpRecovered)}`,
-      stolen:stolenHp==null?'—':stolenHp===0?'0':`${stolenHp>0?'−':'+'}${Math.round(Math.abs(stolenHp))}`,
+      lost:lostHp==null?'—':lostHp===0?'0':`${lostHp>0?'−':'+'}${Math.round(Math.abs(lostHp))}`,
     };
   }
   function modelBlock(id:string){
@@ -197,7 +215,8 @@
       {@const corners=analysis.runners[r.id]?.cornerPath}
       <!-- Keep the chart object out of Svelte's per-row dependency scan. -->
       {@const hole=blockHole(motions[r.id])}
-      {@const hp=hpView(s,stolenTotal(r.id))}
+      {@const loss=hpLoss(r.id)}
+      {@const hp=hpView(s,loss.total)}
       {@const empty=emptyHpView(r.id)}
       <tr class:row-selected={selected===r.id} onclick={()=>onSelect(r.id)} oncontextmenu={e=>onRunnerMenu?.(e,r.id)}>
         <td class="finish"><span class="finish-mark"><span class="finish-place">{r.finishOrder??'—'}</span>{#if r.finishOrder===1||r.finishOrder===2||r.finishOrder===3}<PodiumTrophy place={r.finishOrder} size={15}/>{/if}</span></td>
@@ -205,7 +224,16 @@
         <td><div class="fact"><strong title="Race completion time.">{f(s?.rawTime,3)}</strong><span class="unit">s</span></div><span class="note" title="Distance behind the winner at the instant the winner finishes.">{s?.finishGapDistance==null?'':`${s.finishGapDistance>=0?'+':''}${f(s.finishGapDistance)} m`}</span></td>
         <td>{#if s?.startDelay==null}—{:else}{@const quality=startQuality(s.startDelay)}<div class="fact" title="Time before leaving the gate."><strong>{f(s.startDelay*1000,1)}</strong><span class="unit">/ 100 ms</span></div>{#if quality}<span title="Start quality based on gate delay." class={`verdict start-${quality.tone}`}>{quality.label}</span>{/if}{/if}</td>
         <td><SpurtSpeed value={prepared?.runners[r.id]?.spurt} startDistance={s?.spurtDistance} name={runnerName(reference,r)} reserveStages={resultSlots.spurtStages}/></td>
-        <td class="hp-cell" class:empty-hp={s?.hpFinish!=null&&s.hpFinish<=0}><div class="hp-content">{#if hp}<div class="hp-main"><div class="hp-final"><strong title="HP remaining at the finish.">{hp.finish}</strong><span class="hp-max" title="HP at the start of the race.">/ {hp.start}</span>{#if hp.percent}<small title="Starting HP remaining at the finish.">{hp.percent}%</small>{/if}</div><div class="hp-flow"><span title="HP consumed during the race.">{hp.spent}</span><span class="hp-gain" title="HP recovered during the race.">{hp.gained}</span><span class="hp-loss" title="HP lost to debuffs and extra rushed drain.">{hp.stolen}</span></div><div class="hp-legend"><span>spent</span><span>gained</span><span>stolen</span></div></div>{/if}{#if empty}<div class="hp-empty"><small title="Time when HP runs out.">{empty.when}</small>{#if empty.metres}<small class:modeled={empty.modeled} title="Distance lost after HP runs out.">{empty.metres}</small><small class:modeled={empty.modeled} title="Travel-time loss after HP runs out.">{empty.time}{#if empty.partial} · partial{/if}</small>{:else}<small>{empty.fallback}</small>{/if}</div>{/if}</div></td>
+        <td class="hp-cell" class:empty-hp={s?.hpFinish!=null&&s.hpFinish<=0}><div class="hp-content">{#if hp}<div class="hp-main"><div class="hp-final"><strong title="HP remaining at the finish.">{hp.finish}</strong><span class="hp-max" title="HP at the start of the race.">/ {hp.start}</span>{#if hp.percent}<small title="Starting HP remaining at the finish.">{hp.percent}%</small>{/if}</div><div class="hp-flow">
+          <span title="HP consumed during the race.">{hp.spent}<span class="hp-legend">spent</span></span>
+          <span class="hp-gain" title="HP recovered during the race.">{hp.gained}<span class="hp-legend">gained</span></span>
+          {#if loss.rows.length}
+            <LossBreakdown heading="HP lost" runner={runnerName(reference,r)} rows={loss.rows}
+              total={loss.total==null?'Unknown':(loss.partial?'≥ ':'')+f(loss.total)+' HP'}>
+              <span class="hp-loss">{hp.lost}{loss.partial&&loss.total!=null?'*':''}</span><span class="hp-legend">lost <span class="info" aria-hidden="true">i</span></span>
+            </LossBreakdown>
+          {:else}<span class="hp-loss">{hp.lost}<span class="hp-legend">lost</span></span>{/if}
+        </div></div>{/if}{#if empty}<div class="hp-empty"><small title="Time when HP runs out.">{empty.when}</small>{#if empty.metres}<small class:modeled={empty.modeled} title="Distance lost after HP runs out.">{empty.metres}</small><small class:modeled={empty.modeled} title="Travel-time loss after HP runs out.">{empty.time}{#if empty.partial} · partial{/if}</small>{:else}<small>{empty.fallback}</small>{/if}</div>{/if}</div></td>
         <td>{@render statusCell(duel, impact(r.id,'dueling'))}</td>
         <td><HillStats kind="uphill" hills={analysis.runners[r.id]?.hillImpacts??[]} total={uphill} name={runnerName(reference,r)}/></td>
         <td><HillStats kind="downhill" hills={analysis.runners[r.id]?.hillImpacts??[]} total={downhill} mode={mode(r.id,'downhill-mode')} name={runnerName(reference,r)}/></td>
@@ -214,7 +242,21 @@
         <td>{#if front}{@render modeCell(ot, r.id, 'overtake')}{:else}{@render modeCell(pd, r.id, 'pace-down')}{/if}</td>
         <td>{@render statusCell(ss, impact(r.id,'spot-struggle'))}</td><td><PowerStats available={analysis.source!=='recorded'} value={prepared?.runners[r.id]?.power} benefit={prepared?.runners[r.id]?.powerBenefit} intervals={intervals[r.id]??[]}/></td>
         <td><div class="fact" class:empty={!s?.rushedDuration}><strong title="Time spent rushed.">{f(s?.rushedDuration)}</strong><span class="unit">s</span></div><ImpactLine bits={rushedBits(r.id)} modeled title="Status effect"/></td>
-        <td>{#if debuffs?.intervals}<div class="fact"><strong class="modeled" title="HP lost to incoming debuffs.">{debuffs.modeledHpDelta==null?'—':f(debuffs.modeledHpDelta,0)}</strong><span class="unit">HP</span></div><ImpactLine bits={[...(debuffs.modeledDistanceDelta==null?[]:[{text:`${signed(debuffs.modeledDistanceDelta,1)} m`,tone:signTone(debuffs.modeledDistanceDelta)}]),...(debuffs.modeledTimeDelta==null?[]:[{text:`${Math.abs(debuffs.modeledTimeDelta).toFixed(3)} s`,tone:signTone(-debuffs.modeledTimeDelta)}])]} modeled title="Incoming debuffs"/>{:else}—{/if}</td>
+        <td>{#if debuffs?.intervals}
+          {@const metres=debuffs.modeledDistanceDelta}
+          {@const cost=debuffs.modeledTimeDelta}
+          {@const drain=debuffs.modeledHpDelta}
+          <LossBreakdown heading="Debuffs received" runner={runnerName(reference,r)} rows={debuffRows(r.id)}
+            total={(drain==null?'—':f(drain))+' HP'+(metres==null?'':' · '+signed(metres,2)+' m')}>
+            <span class="fact"><strong class="modeled">{f(drain,0)}</strong><span class="unit">HP</span><span class="info" aria-hidden="true">i</span></span>
+            {#if metres!=null||cost!=null}
+              <span class="debuff-impact">
+                {#if metres!=null}<span class:hp-loss={metres<0} class:hp-gain={metres>0}>{signed(metres)} m</span>{/if}
+                {#if cost!=null}<span class="unit">{metres!=null?' · ':''}{signed(-cost,3)} s</span>{/if}
+              </span>
+            {/if}
+          </LossBreakdown>
+        {:else}—{/if}</td>
         <td>{#if traffic[r.id]}<div class="fact" title="Time with a traffic speed cut of at least 0.001 m/s; matches the colored lane."><strong>{f(traffic[r.id].slowedSeconds,2)}</strong><span class="unit">s slowed</span></div><span class="note" title="Time in blocking contact, including contact with no speed cut.">{f(traffic[r.id].contactSeconds,2)} s contact</span>{:else}<div class="fact" title="Time in blocking contact."><strong>{f(s?.blockedDuration)}</strong><span class="unit">s blocked</span>{#if near&&near.text!=='—'}<span class="aside" title={near.title}>{near.text} near</span>{/if}</div>{/if}{#if hole}<ImpactLine bits={[{text:`${range(hole.distance)} m`,tone:'loss' as const},{text:`${range(hole.time,3)} s`,tone:'loss' as const},...(hole.partial?[{text:'partial',tone:'' as const}]:[])]} modeled title="Traffic"/>{:else if prepared?.runners[r.id]?.blocking}{@const clamps=prepared.runners[r.id].blocking!}<span class="note" title="Largest speed reduction from traffic.">Peak cut {Math.max(clamps.maximumSelfClamp,clamps.maximumFinalClamp).toFixed(2)} m/s</span>{:else}<span class="note">{motions[r.id]?'Loss unavailable':'Calculating loss…'}</span>{/if}</td>
       </tr>
     {/each}</tbody>
@@ -257,9 +299,11 @@
   .hp-empty small{line-height:1.35}
   .hp-final{display:flex;align-items:baseline;gap:6px;font-variant-numeric:tabular-nums}
   .hp-final strong{font-size:var(--font-15);font-weight:600}.hp-max{color:var(--muted);font-weight:550}.hp-final small{color:var(--muted);margin-left:2px}
-  .hp-flow,.hp-legend{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-top:3px;font-variant-numeric:tabular-nums}
+  .hp-flow{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-top:3px;font-variant-numeric:tabular-nums}
   .hp-flow{font-weight:550}.hp-gain{color:#6dce86}.hp-loss{color:#e28f7f}
-  .hp-legend{color:var(--muted);font-size:var(--font-9);line-height:1.2}
+  .info{display:inline-grid;place-items:center;vertical-align:middle;border:1px solid currentColor;border-radius:50%;width:12px;height:12px;font-size:10px;font-weight:650;line-height:1;color:var(--muted)}
+  .debuff-impact{display:block;margin-top:3px;font-size:var(--font-11);font-weight:550}
+  .hp-legend{display:block;margin-top:3px;font-weight:400;color:var(--muted);font-size:var(--font-9);line-height:1.2}
   .start-great{color:#6dce86;font-weight:650}.start-good{color:#b3e4a2;font-weight:650}.start-poor{color:#e2c04a;font-weight:650}.start-late{color:#ef7474;font-weight:650}
   .modeled{text-decoration:underline dotted var(--muted);text-underline-offset:4px;cursor:help}
   td :global(.impact-line){margin-top:3px}
