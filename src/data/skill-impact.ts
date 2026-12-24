@@ -353,7 +353,7 @@ function evaluateImpact(race:Race,reference:ReferenceData|null,course:CourseRefe
   const utilizationFor=()=>utilizationRows??=componentUtilization(race,analysis,proc,target,effects,all,ctx,duration,end,scheduledDuration,finishClippedDuration);
   if(!deferUtilization)utilizationFor();
   return {hpOnly:effects.length>0&&effects.every(e=>e.type===9),
-    selfHpCost:proc.source.id===target.id&&effects.some(e=>e.type===9&&e.rawValue<0)?instantHp:undefined,
+    ...(proc.source.id===target.id&&effects.some(e=>e.type===9&&e.rawValue<0)?{selfHpCost:instantHp}:{}),
     scheduledDuration,finishClippedDuration,get effectUtilization(){return utilizationFor();},set effectUtilization(value:EffectUtilization[]){utilizationRows=value;},skillId:a.referenceSkillId??a.skillId,sourceRunnerId:proc.source.id,targetRunnerId:target.id,start:a.start,end:a.effectiveEnd,activeDuration:duration,durationEvidence:a.timingKind==='reference'?'estimated':a.timingKind==='instant'?'derived':a.durationEvidence,observationStart,observationEnd,
     utilization,utilizationKind:laneOnly?'lane':instant?'hp-capacity':movement?'movement-active-time':'unknown',recovery,blockingDuration,blockingAssessedDuration:blockingAssessed,blockingDistanceLoss:Math.abs(blockingDuration-blockingAssessed)<1e-4?blockingLoss:null,assessedBlockingDistanceLoss:blockingAssessed>0?blockingLoss:blockingDuration===0?0:null,unavailableReasons,carryover,assessableDuration:assessable,usefulDuration:immune?0:assessable>0?useful:null,usefulRate:complete&&duration!>0?useful/duration!:null,
     coverageRate:instant?instantUtilization!==null?1:0:duration!==null&&duration>0?Math.min(1,assessable/duration):null,usefulAmongAssessed:assessable>0?useful/assessable:null,
