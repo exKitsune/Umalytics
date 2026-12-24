@@ -29,12 +29,24 @@ const groups={
   inputs:[py('scripts/audit-public-files.py',...(staged?['--staged']:[])),...files(['public-inventory-workflow']),py('desktop/generate_manifest.py','--check'),...files(['history-retirement-workflow','simulator-checkout-workflow','simulator-source-workflow','source-package-workflow'])],
   system:[npm('test')],
   compatibility:[py('-m','unittest','discover','-s','tests/globalsim','-p','test_*.py'),[process.execPath,['tests/globalsim/test_contracts.mjs','--python',python]],...files(['launcher-identity-workflow'])],
+  'installed-worker':[py('tests/globalsim/test_skill_catalog.py','InstalledCatalogTests')],
   'windows-service':files(['app-components-workflow','frontend-bundle-workflow','native-frontend-workflow','updater/test_transfer','updater/test_parallel','updater/test_release_flow','portable-storage-workflow','service-fixture-lifetime-workflow']),
   'windows-handoff':files(['frozen-handoff-workflow']),
   'windows-capture':files(['state-lifecycle-workflow','analysis-lifecycle-workflow','proxy-envelope-workflow','local-catalog-workflow','debug-controls-workflow','debug-writer-workflow','saved-data-workflow','root-constraints-workflow','capture-identity-workflow','capture-inspection-workflow']),
 };
-if(group&&!Object.hasOwn(groups,group))throw new Error(`Unknown check group: ${group}`);
-const selected=group?[group]:['inputs','compatibility','frontend','system',...Object.keys(groups).filter(name=>process.platform==='win32'&&name.startsWith('windows-'))];
+const portable=['inputs','compatibility','frontend','system'];
+if(group==='preflight'){
+  const pin=file=>readFileSync(file,'utf8').trim();
+  const versions=spawnSync(python,['-c','import platform,importlib.metadata as m; print(platform.python_version(),m.version("numpy"))'],{encoding:'utf8',windowsHide:true});
+  const expected=[pin('.node-version'),pin('.python-version'),pin('scripts/requirements-checks.txt').split('==')[1]];
+  const actual=[process.versions.node,...(versions.stdout??'').trim().split(/\s+/)];
+  console.log('Checking Node, Python and NumPy:',actual.join(' '));
+  if(versions.status!==0||expected.some((v,i)=>v!==actual[i])){
+    throw new Error(`Expected Node, Python and NumPy ${expected.join(' ')}. Run npm run checks:install. ${versions.error?.message??versions.stderr??''}`);
+  }
+}
+if(group&&group!=='preflight'&&!Object.hasOwn(groups,group))throw new Error(`Unknown check group: ${group}`);
+const selected=group==='preflight'?portable:group?[group]:[...portable,...Object.keys(groups).filter(name=>process.platform==='win32'&&name.startsWith('windows-'))];
 for(const name of selected){
   const report={group:name,node:process.version,python,platform:process.platform,checks:[]};
   mkdirSync('.cache/release-checks',{recursive:true});
@@ -42,7 +54,8 @@ for(const name of selected){
   for(const [command,args] of groups[name]){
     console.log(`[release checks: ${name}] ${args.join(' ')}`);
     const started=Date.now();
-    const result=spawnSync(command,args,{stdio:'inherit',windowsHide:true,shell:false});
+    const env={...process.env,UMALYTICS_TEST_INSTALLED:name==='installed-worker'?'1':'0'};
+    const result=spawnSync(command,args,{stdio:'inherit',windowsHide:true,shell:false,env});
     report.checks.push({command,args,status:result.status,signal:result.signal,error:result.error?.message,durationMs:Date.now()-started});
     writeFileSync(`.cache/release-checks/${name}.json`,JSON.stringify(report,null,2)+'\n');
     if(result.error)throw result.error;

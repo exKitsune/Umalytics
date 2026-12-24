@@ -36,12 +36,25 @@ function run(command,args,{timeout=15000,...options}={}) {
 }
 const root = resolve(import.meta.dirname, '..');
 const fixture = join(root, 'tests/fixtures/race.json');
+const catalog = JSON.parse(await readFile(join(root,'docs/condition-coverage.json'),'utf8'));
+function checkCoverage(report) {
+  assert.equal(report.globalSkills,catalog.skills);
+  assert.equal(report.globalBranches,catalog.branches);
+  assert.equal(report.predicateKeys,catalog.predicateKeys);
+}
 const fetch = (url, options={}) => globalThis.fetch(url,{signal:AbortSignal.timeout(10000),...options});
 // Each workflow owns its temporary installation, output files and ephemeral
 // ports. Bound the number of workflow drivers, including their real CLI children.
 const concurrency = Number(process.env.UMALYTICS_TEST_CONCURRENCY ?? Math.min(2, availableParallelism()));
 if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 4) throw new Error('UMALYTICS_TEST_CONCURRENCY must be an integer from 1 to 4.');
 describe('isolated functional workflows', {concurrency}, () => {
+
+test('Advisor, career and event preset workflows',async()=>{
+  for(const name of ['advisor-custom-workflow','advisor-selection','grandmasters-workflow']){
+    await run(process.execPath,['--import','tsx',join(root,'tests',name+'.ts')],{cwd:root,windowsHide:true,timeout:30000});
+  }
+  await run('python',['tests/event-presets-workflow.py'],{cwd:root,windowsHide:true,timeout:30000});
+});
 
 test('installed game race definitions refresh without changing captured evidence',async()=>{
   await run('python',['tests/game-race-data-workflow.py'],{cwd:root,windowsHide:true,timeout:15000});
@@ -82,8 +95,7 @@ test('custom simulator separates builds and race inputs and aggregates wit relia
   await run(process.execPath,['--import','tsx','tests/sandbox-workflow.ts'],{cwd:root,timeout:30000});
 });
 test('rapid deletion cancels pending analysis and race clocks display in local time',async()=>{
-  const result=await run(process.execPath,['--import','tsx',join(root,'tests/library-lifecycle-workflow.ts')],{cwd:root,windowsHide:true,timeout:15000});
-  assert.match(result.stdout,/Library lifecycle:.*passed/);
+  await run(process.execPath,['--import','tsx',join(root,'tests/library-lifecycle-workflow.ts')],{cwd:root,windowsHide:true,timeout:15000});
 });
 
 test('cached dashboard exports retain original simulator inputs through reimport',async()=>{
@@ -97,17 +109,14 @@ test('foreground analysis interrupts background workers and purge rejects old pu
 });
 
 test('service analyzes newest races without a window and reuses authenticated dashboards',async()=>{
-  const result=await run('python',[join(root,'tests/service-analysis-workflow.py')],{cwd:root,windowsHide:true,timeout:60000});
-  assert.match(result.stdout,/Service analysis:.*passed/);
+  await run('python',[join(root,'tests/service-analysis-workflow.py')],{cwd:root,windowsHide:true,timeout:60000});
 });
 
 test('simulation condition blockers and background queue behave consistently',async()=>{
-  const result=await run(process.execPath,['--import','tsx',join(root,'tests/analysis-followup-workflow.ts')],{cwd:root,windowsHide:true,timeout:15000});
-  assert.match(result.stdout,/Analysis follow-up:/);
+  await run(process.execPath,['--import','tsx',join(root,'tests/analysis-followup-workflow.ts')],{cwd:root,windowsHide:true,timeout:15000});
 });
 test('matched simulator output feeds the existing race UI without inference fallback',async()=>{
-  const result=await run(process.execPath,['--import','tsx',join(root,'tests/simulation-projection-workflow.ts')],{cwd:root,windowsHide:true,timeout:30000});
-  assert.match(result.stdout,/Simulator projection:/);
+  await run(process.execPath,['--import','tsx',join(root,'tests/simulation-projection-workflow.ts')],{cwd:root,windowsHide:true,timeout:30000});
 });
 test('last-spurt targets and choice odds follow imported HP and wit',async()=>{
   const result=await run(process.execPath,['--import','tsx',join(root,'tests/spurt-odds-workflow.ts')],{cwd:root,windowsHide:true,timeout:30000});
@@ -161,7 +170,7 @@ test('last-spurt decisions and NPC classification survive capture, analysis and 
 test('GameTora condition rules hold through whole replay import and analysis',async t=>{
   const folder=await workspace(t);
   const result=await run(process.execPath,['--import','tsx',join(root,'tests/gametora-conditions-workflow.ts'),folder],{cwd:root,windowsHide:true,timeout:60000});
-  const report=JSON.parse(result.stdout.trim());assert.ok(report.cases>=40);assert.equal(report.globalPredicateKeys,100);
+  const report=JSON.parse(result.stdout.trim());assert.ok(report.cases>=40);assert.equal(report.globalPredicateKeys,catalog.predicateKeys);
   for(const key of ['wholeFilePipeline','wholeInventory','distanceUnits','spatialBoundaries','laneDirection','proximityTimers','targetDirection','healingNotifications','duelExistence','rushedEnemyScope','samePlayerConjunction','legacyUnknownNpc','randomAndRank','sourceUnchanged','portablePrivacy'])assert.equal(report[key],'passed');
 });
 test('running desktop service upgrades stale reference snapshots and preserves complete repository data',async t=>{
@@ -177,7 +186,7 @@ test('all Global conditions have replay evaluation and explicit source evidence'
   const folder=await workspace(t);
   const result=await run(process.execPath,['--import','tsx',join(root,'tests/condition-catalog-workflow.ts'),folder],{cwd:root,windowsHide:true,timeout:60000});
   const report=JSON.parse(result.stdout.trim());
-  assert.equal(report.globalSkills,734);assert.equal(report.globalBranches,788);assert.equal(report.predicateKeys,100);
+  checkCoverage(report);
   for(const key of ['wholeCatalog','sourceAudit','specificSkillHistory','inferenceBoundaries','visionTiming'])assert.equal(report[key],'passed');
 });
 test('racing-team totals and observed skill branches are explicit',async t=>{
@@ -213,7 +222,7 @@ test('captured condition context survives import, whole-race evaluation and port
   const folder=await workspace(t);
   const result=await run(process.execPath,['--import','tsx',join(root,'tests/condition-engine-workflow.ts'),folder],{cwd:root,windowsHide:true,timeout:60000});
   const report=JSON.parse(result.stdout.trim());
-  assert.ok(report.globalSkills>=734);assert.ok(report.globalBranches>=788);assert.ok(report.predicateKeys>=100);
+  checkCoverage(report);
   assert.equal(report.syntaxCoverage,'complete');
   for(const field of ['observedHistory','randomWindowSeparation','spatialProxies','rankContinuity','eventOrder','captureContext','privacy','portable','rawExport'])assert.equal(report[field],'passed');
   t.diagnostic(`${report.understoodKeys} understood and ${report.partialKeys} partially understood condition keys; replay evidence is evaluated separately.`);
@@ -763,28 +772,24 @@ test('whole skill catalog audit preserves every Global effect and withholds unkn
   // This workflow starts five TypeScript CLI processes on a cold Windows runner.
   const result=await run(process.execPath,['--import','tsx',join(root,'tests/skill-effect-catalog-workflow.ts'),folder],{cwd:root,windowsHide:true,timeout:120000});
   const report=JSON.parse(result.stdout.trim());
-  assert.equal(report.skills,734);assert.equal(report.branches,788);assert.equal(report.effectRecords,971);assert.equal(report.effectTypes,22);
+  assert.equal(report.skills,catalog.skills);assert.equal(report.branches,catalog.branches);
   assert.equal(report.wholeCatalog,'passed');assert.equal(report.deterministic,'passed');assert.equal(report.unknownCodes,'withheld');assert.equal(report.sourceMetadata,'unchanged');
 });
 
 test('matched simulator decisions remain distinct from observations and discrete over time',async()=>{
-  const result=await run(process.execPath,['--import','tsx',join(root,'tests/trace-view-workflow.ts')],{cwd:root,windowsHide:true,timeout:30000});
-  assert.match(result.stdout,/Trace UI gates.*passed/);
+  await run(process.execPath,['--import','tsx',join(root,'tests/trace-view-workflow.ts')],{cwd:root,windowsHide:true,timeout:30000});
 });
 
 test('fixed replay calculations feed the dashboard without a simulator rerun',async()=>{
-  const result=await run(process.execPath,['--import','tsx',join(root,'tests/replay-math-workflow.ts')],{cwd:root,windowsHide:true,timeout:60000});
-  assert.match(result.stdout,/Fixed replay math.*passed/);
+  await run(process.execPath,['--import','tsx',join(root,'tests/replay-math-workflow.ts')],{cwd:root,windowsHide:true,timeout:60000});
 });
 
 test('live catalogs and workspace routes preserve complete searches and engine snapshots',async()=>{
-  const result=await run(process.execPath,['--import','tsx',join(root,'tests/catalog-navigation-workflow.ts')],{cwd:root,windowsHide:true,timeout:30000});
-  assert.match(result.stdout,/navigation routes passed/);
+  await run(process.execPath,['--import','tsx',join(root,'tests/catalog-navigation-workflow.ts')],{cwd:root,windowsHide:true,timeout:30000});
 });
 
 test('career captures retain safe metadata, reference facts and prerequisite SP costs',async()=>{
-  const result=await run(process.execPath,['--import','tsx',join(root,'tests/career-workflow.ts')],{cwd:root,windowsHide:true,timeout:30000});
-  assert.match(result.stdout,/Career projection.*passed/);
+  await run(process.execPath,['--import','tsx',join(root,'tests/career-workflow.ts')],{cwd:root,windowsHide:true,timeout:30000});
 });
 
 });

@@ -26,6 +26,34 @@ def git(*args):
         cwd=ROOT, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
 
 
+def staged_files():
+    # Read the index blobs through a single Git process. Object IDs keep
+    # whitespace, newlines and colons in filenames out of the batch protocol.
+    entries = git('ls-files', '--stage', '-z').split(b'\0')
+    with subprocess.Popen(['git', '-c', f'safe.directory={ROOT.as_posix()}', 'cat-file', '--batch'],
+                          cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as batch:
+        for entry in entries:
+            if not entry:
+                continue
+            info, name = entry.split(b'\t', 1)
+            _, oid, stage = info.split()
+            if stage != b'0':
+                raise SystemExit('Resolve index conflicts before the publication audit.')
+            batch.stdin.write(oid + b'\n')
+            batch.stdin.flush()
+            header = batch.stdout.readline().split()
+            if len(header) != 3 or header[:2] != [oid, b'blob']:
+                raise SystemExit('Unable to read a staged file for the publication audit.')
+            size = int(header[2])
+            raw = batch.stdout.read(size)
+            if len(raw) != size or batch.stdout.read(1) != b'\n':
+                raise SystemExit('Incomplete staged file in the publication audit.')
+            yield name.decode('utf8'), raw
+        batch.stdin.close()
+        if batch.wait():
+            raise SystemExit('Git failed while reading the publication inventory.')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     inventory = parser.add_mutually_exclusive_group()
@@ -37,14 +65,15 @@ def main():
         if not (source / 'index.html').is_file():
             raise SystemExit('Build the viewer before auditing its output.')
         files = sorted(path.relative_to(source).as_posix() for path in source.rglob('*') if path.is_file())
-    else:
-        names = git('ls-files', '--cached', '-z') if args.staged else git('ls-files', '--cached', '--others', '--exclude-standard', '-z')
+    elif not args.staged:
+        names = git('ls-files', '--cached', '--others', '--exclude-standard', '-z')
         files = sorted(set(item.decode('utf-8') for item in names.split(b'\0') if item))
-        if not args.staged:
-            files = [name for name in files if (source / name).is_file()]
+        files = [name for name in files if (source / name).is_file()]
+    inventory = staged_files() if args.staged else ((name, (source / name).read_bytes()) for name in files)
     issues = []
-    size = 0
-    for name in files:
+    size = count = 0
+    for name, raw in inventory:
+        count += 1
         path = Path(name)
         if PUBLIC_NAME_PATTERN.search(name):
             issues.append((name, 'public naming in file path'))
@@ -56,7 +85,6 @@ def main():
             issues.append((name, 'machine-specific investigation note'))
         if path.name in ('credentials.json', 'settings.local.json', '.env') or path.name.startswith('.env.') and path.name != '.env.example':
             issues.append((name, 'local credentials/configuration file'))
-        raw = git('show', ':' + name) if args.staged else (source / name).read_bytes()
         size += len(raw)
         if any(PUBLIC_NAME_PATTERN.search(raw.decode(encoding, errors='ignore'))
                for encoding in ('utf-8', 'utf-16-le', 'utf-16-be')):
@@ -64,7 +92,7 @@ def main():
         for label, pattern in PATTERNS.items():
             if pattern.search(raw):
                 issues.append((name, label))
-    print(f'Audited {len(files)} files ({size / 1024 / 1024:.2f} MiB).')
+    print(f'Audited {count} files ({size / 1024 / 1024:.2f} MiB).')
     for name, issue in issues:
         print(f'{name}: {issue}')
     if issues:

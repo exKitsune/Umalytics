@@ -346,7 +346,24 @@ assert.equal(restoreDerived(restored,'wrong-key',packed),false);
 assert.equal(restoreDerived(restored,'authorized-synthetic-key',new Uint8Array([1,2])),false);
 assert.equal(restoreDerived(restored,'authorized-synthetic-key',packed),true);
 assert.deepEqual(restored.runners.r0.totals,value.runners.r0.totals);
-assert.deepEqual(restored.analysis.runners.r0.skillImpacts,value.analysis.runners.r0.skillImpacts);
+// A missing optional field and an undefined one both mean no cost. Keep
+// comparing every persisted value, including null (unknown) and zero.
+const expectedImpacts=value.analysis.runners.r0.skillImpacts.map(row=>
+  Object.fromEntries(Object.entries(row).filter(([,v])=>v!==undefined)));
+assert.deepEqual(restored.analysis.runners.r0.skillImpacts,expectedImpacts);
+const originals=value.analysis.runners.r0.skillImpacts;
+try{
+  const [impact]=originals;
+  assert.equal(impact.selfHpCost,undefined);
+  value.analysis.runners.r0.skillImpacts=[impact,...[null,0,12.5].map(selfHpCost=>({...impact,selfHpCost}))];
+  const savedCosts=projectSimulation(race,report,reference)!;
+  assert.ok(restoreDerived(savedCosts,'costs',packDerived(value,'costs')));
+  const costs=savedCosts.analysis.runners.r0.skillImpacts;
+  assert.equal(Object.hasOwn(costs[0],'selfHpCost'),false);
+  assert.deepEqual(costs.map(row=>row.selfHpCost),[undefined,null,0,12.5]);
+}finally{
+  value.analysis.runners.r0.skillImpacts=originals;
+}
 assert.deepEqual(restored.runners.r0.metrics,value.runners.r0.metrics);
 const malicious=JSON.parse(ungzip(packed,{to:'string'}));
 malicious.runners.r0.analysis.skillActivations=[];malicious.runners.r0.prepared.spurt={rolls:[]};malicious.runners.r0.motion.samples=[];malicious.runners.r0.breakdown.stats.speed.final=99999;

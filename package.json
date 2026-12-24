@@ -4,6 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "checks:install": "node scripts/pre-push.mjs --install",
+    "check:push": "node scripts/pre-push.mjs",
     "check:release": "node scripts/check-release.mjs",
     "build:inference": "node scripts/build-inference.mjs",
     "pretest": "node scripts/build-inference.mjs",

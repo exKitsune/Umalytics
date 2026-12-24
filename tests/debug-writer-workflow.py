@@ -49,10 +49,22 @@ with tempfile.TemporaryDirectory(prefix='debug-writer-', dir=ROOT / '.cache') as
         item.request.raw_content = b'changed body'
         item.request.headers.fields[:] = [(b'changed', b'value')]
         item.request.path = '/changed'
+        # Prove the enqueue returns while compression is still blocked.
+        # The watchdog is only for a deadlock, not a performance threshold.
+        submitted = threading.Event()
+        def enqueue():
+            archive.submit(flow(b'next body', 'second'), 'request', results.append)
+            submitted.set()
+        sender = threading.Thread(target=enqueue)
         before = time.perf_counter()
-        archive.submit(flow(b'next body', 'second'), 'request', results.append)
-        enqueue_seconds = time.perf_counter() - before
-        assert enqueue_seconds < .2, 'Network hook waited for compression/disk work'
+        sender.start()
+        try:
+            assert submitted.wait(5), 'Network hook waited for compression/disk work'
+            enqueue_seconds = time.perf_counter() - before
+        finally:
+            release.set()
+            sender.join(5)
+            assert not sender.is_alive()
     finally:
         release.set()
         archive.close()

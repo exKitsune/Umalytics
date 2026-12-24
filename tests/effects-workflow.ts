@@ -1,5 +1,7 @@
 /** Whole-file offline import → reference join → analysis → portable roundtrip.
  * All trajectories below are explicitly synthetic, never private captures. */
+import { loadReference } from '../scripts/offline-analysis.ts';
+import { raceReport } from '../scripts/race-report.ts';
 import assert from 'node:assert/strict';
 import { readFile, writeFile, mkdir, readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -25,7 +27,20 @@ const base=()=>({schemaVersion:1,title:'Explicit synthetic contribution workflow
  runners:[runner(0),runner(1)],frames:Array.from({length:401},(_,i)=>({time:i/4,runners:[0,1].map(j=>({runnerId:`fixture-${j+1}`,distance:i*5-j,speed:19.6,hp:2760-i*5,lane:.1+j*.1,temptationMode:0,blockFrontRunnerIndex:-1}))})),events:[] as any[],warnings:['Explicit synthetic public system fixture.']});
 const event=(id:number,time=50,duration=2,source=0,mask=0)=>({time,type:3,runnerId:`fixture-${source+1}`,skillId:id,label:'Synthetic recorded activation',params:[source,id,duration*10000,0,mask]});
 let cases=0;
-async function analyze(value:any,name:string){const input=join(folder,`${name}.json`),output=join(folder,`${name}-analysis.json`);await writeFile(input,JSON.stringify(value));await run(process.execPath,['--import','tsx',join(root,'scripts/analyze-race.ts'),input,output,'--reference-dir',ref],{cwd:root,windowsHide:true,timeout:30000});cases++;return {input,result:JSON.parse(await readFile(output,'utf8'))[0].analysis};}
+const reference=await loadReference(ref);
+async function analyze(value:any,name:string){
+  const input=join(folder,`${name}.json`),output=join(folder,`${name}-analysis.json`);
+  await writeFile(input,JSON.stringify(value));
+  // Keep file import, serialization and independent race objects on every case.
+  // Check the production CLI against the shared path on original and portable input.
+  const report=JSON.stringify(await raceReport(input,reference));
+  if(name==='direct'||name==='portable'){
+    await run(process.execPath,['--import','tsx',join(root,'scripts/analyze-race.ts'),input,output,'--reference-dir',ref],{cwd:root,windowsHide:true,timeout:30000});
+    assert.deepEqual(JSON.parse(await readFile(output,'utf8')),JSON.parse(report),name);
+  }else await writeFile(output,report);
+  cases++;
+  return {input,result:JSON.parse(report)[0].analysis};
+}
 const near=(actual:number,expected:number)=>assert.ok(Math.abs(actual-expected)<1e-5,`${actual} ≠ ${expected}`);
 const own=(analysis:any,id:number)=>analysis.runners['fixture-1'].skillImpacts.find((v:any)=>v.skillId===id);
 const direct=base();direct.events=[event(700001)];const directResult=await analyze(direct,'direct');const d=own(directResult.result,700001);

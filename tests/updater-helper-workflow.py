@@ -58,6 +58,33 @@ def wait_health(port, version=None):
     raise AssertionError(f'Synthetic collector did not become ready: {version}')
 
 
+def stop_service(install, port, path):
+    receipt = request(port, path, {'onlyIfIdle': True})
+    marker = install / f"service-stopped-{receipt['pid']}"
+    deadline = time.monotonic() + 10
+    while not marker.exists():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f'Fixture did not confirm shutdown: {marker}')
+        time.sleep(.05)
+
+
+def remove_fixture_output(path):
+    # A detached rollback process can briefly retain the redirected stream.
+    # Retry only that Windows sharing violation after the owned-process waits.
+    deadline = time.monotonic() + 3
+    while True:
+        try:
+            path.unlink()
+            return
+        except PermissionError as error:
+            if getattr(error, 'winerror', None) != 32:
+                raise
+            if time.monotonic() >= deadline:
+                receipts = sorted(p.name for p in (path.parent / 'fixture-processes').glob('*'))
+                raise AssertionError(f'{path} still locked after shutdown. Fixture PIDs: {receipts}') from error
+            time.sleep(.05)
+
+
 def stop_fixture_desktops(install):
     """Wait for all relaunched native fixtures, including detached rollback apps."""
     (install / 'fixture-stop').touch()
@@ -204,7 +231,7 @@ def owned_service(payload, install, port):
                 with (install / 'events.txt').open('a') as output:
                     output.write(self.path + '\n')
                 state['phase'] = 'stopping'
-                self.send_json({'ok': True})
+                self.send_json({'ok': True, 'pid': os.getpid()})
                 if payload.get('slowShutdown'):
                     # The real service sends its reply before draining workers.
                     # Its HTTP port remains reserved throughout the drain.
@@ -219,6 +246,8 @@ def owned_service(payload, install, port):
     server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
     server.serve_forever(poll_interval=.05)
     server.server_close()
+    if state['phase'] == 'stopping':
+        (install / f'service-stopped-{os.getpid()}').touch()
 
 
 def main(harness, cross_drive_root=None, startup_only=False):
@@ -400,8 +429,7 @@ def main(harness, cross_drive_root=None, startup_only=False):
                     assert (update / 'backup/journal.json').exists()
                     helper_process.kill()
                     helper_process.wait(timeout=5)
-                    request(port, '/api/app/exit', {'onlyIfIdle': True})
-                    time.sleep(.3)
+                    stop_service(install, port, '/api/app/exit')
                     output_path=install / 'recovery-output.txt'
                     output=output_path.open('w');outputs.append(output)
                     helper_process = subprocess.Popen([str(helper), '--rollback-update', str(transaction), public, str(port)],
@@ -488,8 +516,7 @@ def main(harness, cross_drive_root=None, startup_only=False):
                 if name == 'desktop-exited-rollback':
                     assert 'desktop exited' in report['error'], report
                 if expected or recovery:
-                    request(port, '/fixture/exit' if hot else '/api/app/exit', {'onlyIfIdle': True})
-                    time.sleep(.3)
+                    stop_service(install, port, '/fixture/exit' if hot else '/api/app/exit')
                     clean = subprocess.run([str(exe), '--cleanup', str(data)], env=env, capture_output=True,
                                            text=True, creationflags=FLAGS, check=True, timeout=10)
                     assert json.loads(clean.stdout)['ok']
@@ -525,6 +552,8 @@ def main(harness, cross_drive_root=None, startup_only=False):
                 finally:
                     for output in outputs:
                         output.close()
+                for output in outputs:
+                    remove_fixture_output(Path(output.name))
 
         scenario('slow-collector-shutdown')
         scenario('success')

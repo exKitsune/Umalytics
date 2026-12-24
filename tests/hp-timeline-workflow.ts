@@ -42,29 +42,40 @@ async function imported(name:string,input:any){
   await run(process.execPath,['--import','tsx',join(root,'scripts/import-race.ts'),path,output],{cwd:root,windowsHide:true,timeout:15000});
   const bytes=await readFile(join(output,(await readdir(output))[0]));const races=await importRace(bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength) as ArrayBuffer,'portable.json');cases++;return races[0];
 }
+// Read the plotted move/line commands as numbers, independent of decimal padding.
+function verticesOf(path:string){
+  return [...path.matchAll(/([ML])\s*([-+\d.eE]+)[,\s]+([-+\d.eE]+)/g)]
+    .map(([,command,x,y])=>({command,x:Number(x),y:Number(y)}));
+}
+function checkFinish(path:string){
+  const end=verticesOf(path).at(-1);
+  assert.equal(end?.command,'L');
+  near(end!.x,80);near(end!.y,600);
+}
 const near=(a:number|null,b:number)=>{assert.ok(a!=null&&Math.abs(a-b)<1e-5,`${a} != ${b}`);};
 let race=await imported('instant',base()),id=race.runners[0].id,before=JSON.stringify(race);
 let points=hpTimeline(race,id,reference),jump=points.filter(p=>p.time===15);assert.deepEqual(jump.map(p=>p.kind),['jump-before','jump-after']);near(jump[0].hp,787.5);near(jump[1].hp,842.5);
 near(hpAt(race,id,15,reference),842.5);near(sampleAt(race,15,reference)[0].hp,842.5);near(hpAt(race,id,10,reference),800);near(hpAt(race,id,20,reference),830);assert.ok(hpAt(race,id,15-1e-5,reference)!<788);
-const path=metricPaths(race,'hp','time',v=>v,v=>v,reference)[0].path;assert.match(path,/L15\.0,787\.5 L15\.0,842\.5/);assert.equal(JSON.stringify(race),before);assert.equal(hpTimeline(race,id,reference),points);
+const path=metricPaths(race,'hp','time',v=>v,v=>v,reference)[0].path;const jumpLine=verticesOf(path);
+assert.ok(jumpLine.some((v,i)=>v.command==='L'&&v.x===15&&v.y===787.5&&jumpLine[i+1]?.command==='L'&&jumpLine[i+1].x===15&&jumpLine[i+1].y===842.5));assert.equal(JSON.stringify(race),before);assert.equal(hpTimeline(race,id,reference),points);
 // Imported runout must not extend either the main metric or secondary overlay.
 const runout:any=base();runout.events=[];runout.runners[1].finishTimeRaw=82;
 runout.frames=[0,70,79,81,85].map(time=>({time,runners:[0,1].map(i=>({runnerId:`fixture-${i}`,distance:1600*time/(i?82:80),speed:20+time*.01,hp:1000-5*time,lane:.1+i*.1}))}));
 const ended=await imported('finish-cutoff-with-runout',runout);
 for(const axis of ['time','distance'] as const)for(const metric of ['speed','hp','lane','position'] as const){
   const plotted=metricPaths(ended,metric,axis,v=>v,v=>v,reference);
-  plotted.forEach((p,i)=>{const vertices=[...p.path.matchAll(/[ML]([\d.]+),([-\d.]+)/g)].map(m=>[Number(m[1]),Number(m[2])]),end=axis==='time'?(i?82:80):1600;assert.ok(vertices.length);near(vertices.at(-1)![0],end);assert.ok(vertices.every(v=>v[0]<=end));});
+  plotted.forEach((p,i)=>{const vertices=verticesOf(p.path),end=axis==='time'?(i?82:80):1600;assert.ok(vertices.length);near(vertices.at(-1)!.x,end);assert.ok(vertices.every(v=>v.x<=end));});
 }
 const endedId=ended.runners[0].id,overlay=timedPlotPath(ended,endedId,'time',hpTimeline(ended,endedId,reference).map(p=>({time:p.time,value:p.hp})),v=>v,v=>v);
-assert.ok(overlay.endsWith('L80.00,600.00'),'HP overlays interpolate the finish endpoint instead of displaying runout.');
-assert.ok(timedPlotPath(ended,endedId,'time',[{time:79,value:605},{time:81,value:595}],v=>v,v=>v).endsWith('L80.00,600.00'),'Sampled HP bridges use the same finish cutoff.');
+checkFinish(overlay);
+checkFinish(timedPlotPath(ended,endedId,'time',[{time:79,value:605},{time:81,value:595}],v=>v,v=>v));
 const afterFinish=structuredClone(runout);afterFinish.events=[event(820101,81)];afterFinish.frames[3].runners[0].hp+=55;afterFinish.frames[4].runners[0].hp+=55;
 const healedAfter=await imported('post-finish-heal-excluded',afterFinish);
-assert.ok(metricPaths(healedAfter,'hp','time',v=>v,v=>v,reference)[0].path.endsWith('L80.0,600.0'),'A post-finish recovery must not smear back into the displayed endpoint.');
+checkFinish(metricPaths(healedAfter,'hp','time',v=>v,v=>v,reference)[0].path);
 let input:any=base();input.events=[event(820102)];input.frames[1].runners[0].hp=990;input.frames[2].runners[0].hp=950;
 race=await imported('partial-cap',input);id=race.runners[0].id;jump=hpTimeline(race,id,reference).filter(p=>p.time===15);near(jump[0].hp,940);near(jump[1].hp,1000);
 const unresolved=[['unknown-branch',()=>{const r=base();r.events=[event(820101,15,99)];return r;}],['unknown-scaling',()=>{const r=base();r.events=[event(820103)];return r;}],['unknown-mask',()=>{const r=base();r.events=[event(820104,15,0,1)];return r;}],['same-tick',()=>{const r=base();r.events.push(event(820102));return r;}],['missing-max',()=>{const r=base();r.frames.shift();return r;}],['unexplained-gain',()=>{const r=base();r.events=[];return r;}],['insufficient-heal',()=>{const r=base();r.frames[2].runners[0].hp=900;return r;}],['clamp-plateau',()=>{const r=base();r.events=[event(820102,20)];r.frames[1].runners[0].hp=990;r.frames[2].runners[0].hp=1000;return r;}]] as const;
-for(const [name,make] of unresolved){race=await imported(name,make());id=race.runners[0].id;const raw=JSON.stringify(race),start=race.frames.find(f=>f.time===10)!.runners[0].hp!,end=race.frames.find(f=>f.time===20)!.runners[0].hp!;near(hpAt(race,id,15.1,reference),start+(end-start)*.51);assert.equal(hpSampledBridges(race,id,reference).length,1,name);assert.equal(hpTimeline(race,id,reference).some(p=>p.kind==='jump-after'),false,name);assert.equal(hpAt(race,id,20,reference),end);assert.equal(JSON.stringify(race),raw);const path=metricPaths(race,'hp','time',v=>v,v=>v,reference)[0].path;assert.match(path,/M20\.0,/);}
+for(const [name,make] of unresolved){race=await imported(name,make());id=race.runners[0].id;const raw=JSON.stringify(race),start=race.frames.find(f=>f.time===10)!.runners[0].hp!,end=race.frames.find(f=>f.time===20)!.runners[0].hp!;near(hpAt(race,id,15.1,reference),start+(end-start)*.51);assert.equal(hpSampledBridges(race,id,reference).length,1,name);assert.equal(hpTimeline(race,id,reference).some(p=>p.kind==='jump-after'),false,name);assert.equal(hpAt(race,id,20,reference),end);assert.equal(JSON.stringify(race),raw);const path=metricPaths(race,'hp','time',v=>v,v=>v,reference)[0].path;assert.ok(verticesOf(path).some(v=>v.command==='M'&&v.x===20));}
 input=base();input.events=[event(820104,15,0,1,1)];race=await imported('recorded-recipient',input);id=race.runners[0].id;near(hpAt(race,id,15,reference),842.5);
 input=base();input.events=[];input.frames[2].runners[0].hp=700;race=await imported('ordinary-drain',input);id=race.runners[0].id;near(hpAt(race,id,15,reference),750);near(sampleAt(race,15)[0].hp,750);
 for(const [name,idValue] of [['default-self',820105],['source-slot',820101]] as const){input=base();input.events=[event(idValue)];if(name==='source-slot')input.events[0].runnerId=null as any;race=await imported(name,input);near(hpAt(race,race.runners[0].id,15,reference),842.5);}

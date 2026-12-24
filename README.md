@@ -477,6 +477,12 @@ the same rules. The constrained-CA build still needs a live-game capture check.
 See [capture security details](docs/capture-key-security.md) for the full test
 setup and file layout.
 
+## Release checks
+
+Run `npm run checks:install` once to prepare the pinned runtimes and enable
+automatic checks for pushes to `master`. See [release checks](docs/release-checks.md)
+for setup, local verification and testing a packaged simulator.
+
 ## License and source
 
 Umalytics original software is licensed under [AGPL-3.0-only](LICENSE),

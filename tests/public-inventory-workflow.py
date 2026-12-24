@@ -64,6 +64,14 @@ with tempfile.TemporaryDirectory(prefix='public-inventory-') as directory:
     audit()
     audit(staged=True)
 
+    unusual = folder / 'non-ascii Ω with spaces.txt'
+    unusual.write_bytes(TERMS[0].encode())
+    subprocess.run(['git', 'add', '--', unusual.name], cwd=folder, check=True)
+    unusual.write_bytes(b'clean worktree')
+    assert 'public naming in file content' in audit(staged=True, success=False)
+    subprocess.run(['git', 'add', '--', unusual.name], cwd=folder, check=True)
+    audit(staged=True)
+
     # Even force-staged private simulator backups must fail the index gate.
     backup = folder / 'backups' / 'simulator' / 'src.rs'
     backup.parent.mkdir(parents=True)

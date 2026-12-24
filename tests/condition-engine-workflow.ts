@@ -10,7 +10,7 @@ const run = promisify(execFile), root = resolve(import.meta.dirname, '..'), fold
 await mkdir(folder, { recursive: true });
 const metadata = JSON.parse(await readFile(join(root, 'public/data/metadata.json'), 'utf8'));
 const coverage = conditionCoverage(metadata);
-assert.equal(coverage.invalidExpressions, 0); assert.equal(coverage.unsupportedKeys, 0); assert.ok(coverage.predicateKeys >= 100);
+assert.equal(coverage.invalidExpressions, 0); assert.equal(coverage.unsupportedKeys, 0); assert.ok(coverage.predicateKeys === coverage.keys.length && coverage.keys.length > 0);
 const reference = join(folder, 'reference'); await mkdir(reference);
 for (const name of ['courses.json', 'reference-source.json', 'simulator-skill-ids.json']) await writeFile(join(reference, name), await readFile(join(root, 'public/data', name)));
 const rules = [

@@ -9,14 +9,19 @@ const publicBytes=await readFile(join(root,'public/data/metadata.json'));
 const auditPath=join(folder,'catalog.json');
 await run(process.execPath,['--import','tsx',join(root,'scripts/report-condition-coverage.ts'),join(root,'public/data/metadata.json'),auditPath],{cwd:root,windowsHide:true,timeout:30000});
 const audit=JSON.parse(await readFile(auditPath,'utf8'));
-assert.equal(audit.skills,734);assert.equal(audit.branches,788);assert.equal(audit.predicateKeys,100);assert.equal(audit.invalidExpressions,0);assert.equal(audit.unsupportedKeys,0);
-assert.equal(audit.understoodKeys,100);assert.equal(audit.partialKeys,0);assert.equal(audit.understoodBranches,788);
-assert.equal(audit.conditionReference.reviewedKeys,100);assert.deepEqual(audit.conditionReference.unreviewedKeys,[]);
+const originals=Object.values(JSON.parse(publicBytes.toString()).skills) as any[];
+assert.ok(originals.length>0);
+assert.equal(audit.skills,originals.length);
+assert.equal(audit.branches,originals.reduce((n,s)=>n+s.branches.length,0));
+assert.equal(audit.predicateKeys,new Set(audit.keys.map((k:any)=>k.key)).size);
+assert.equal(audit.invalidExpressions,0);assert.equal(audit.unsupportedKeys,0);
+assert.equal(audit.understoodKeys,audit.predicateKeys);assert.equal(audit.partialKeys,0);assert.equal(audit.understoodBranches,audit.branches);
+assert.equal(audit.conditionReference.reviewedKeys,audit.predicateKeys);assert.deepEqual(audit.conditionReference.unreviewedKeys,[]);
 assert.ok(audit.keys.every((k:any)=>k.gametora?.reviewed===true&&k.gametora.key===k.key&&/^[a-f0-9]{64}$/.test(k.gametora.sectionSha256)));
 assert.equal(audit.keys.reduce((n:number,k:any)=>n+k.occurrences,0),audit.parsedAtoms);
 assert.ok(audit.keys.every((k:any)=>k.skillIds.length&&k.branches.length&&k.expressions.length&&k.simulator));
-const emptyBranches=Object.values(JSON.parse(publicBytes.toString()).skills).flatMap((s:any)=>s.branches).filter((b:any)=>!b.condition&&!b.precondition).length;
-assert.equal(new Set(audit.keys.flatMap((k:any)=>k.branches)).size+emptyBranches,788);
+const emptyBranches=originals.flatMap((s:any)=>s.branches).filter((b:any)=>!b.condition&&!b.precondition).length;
+assert.equal(new Set(audit.keys.flatMap((k:any)=>k.branches)).size+emptyBranches,audit.branches);
 assert.deepEqual(audit,JSON.parse(await readFile(join(root,'docs/condition-coverage.json'),'utf8')),'committed catalog report must be reproducible');
 const metadata=JSON.parse(publicBytes.toString()),reference=join(folder,'reference');await mkdir(reference);
 for(const name of ['courses.json','reference-source.json','simulator-skill-ids.json'])await writeFile(join(reference,name),await readFile(join(root,'public/data',name)));
@@ -39,7 +44,7 @@ for(const b of metadata.skills[890022].branches)for(const e of b.effects){e.targ
 // Public catalog branches are installed as independently addressable probes so
 // the real importer + analysis CLI evaluates every branch, including mutually
 // exclusive branches of the same source skill, in one complete synthetic race.
-const probes=Object.values(JSON.parse(publicBytes.toString()).skills).flatMap((s:any)=>s.branches.map((b:any)=>({skill:s,branch:b})));
+const probes=originals.flatMap((s:any)=>s.branches.map((b:any)=>({skill:s,branch:b})));
 for(const [i,{skill,branch}]of probes.entries())metadata.skills[910000+i]={...skill,name:`Public catalog branch probe ${i}`,groupId:910000+i,branches:[{...branch,branchIndex:0}]};
 await writeFile(join(reference,'metadata.json'),JSON.stringify(metadata));
 const ids=Array.from({length:9},(_,i)=>`catalog-${i}`),times=[0,10,20,21,22,24,25,30,50,60,70,80,90,100,110,120];
@@ -87,8 +92,8 @@ for(const selected of [0,99]){
   assert.equal(branch(after,890011).state,'unmet','expiry resolves missing-mask uncertainty for known and unknown branches');
 }
 const entireCatalog=structuredClone(base);entireCatalog.events=[];entireCatalog.runners[0].skills=probes.map((_:unknown,i:number)=>({id:910000+i,level:1}));
-const catalog=await analyze(entireCatalog,'all-global-branches'),evaluations=catalog.skillRows.filter((r:any)=>r.skillId>=910000&&r.skillId<910788).map((r:any)=>r.conditionEvaluation.branches[0]);
-assert.equal(evaluations.length,788);assert.equal(new Set(evaluations.flatMap((b:any)=>b.predicates.map((p:any)=>p.key))).size,100);
+const catalog=await analyze(entireCatalog,'all-global-branches'),evaluations=catalog.skillRows.filter((r:any)=>r.skillId>=910000&&r.skillId<910000+probes.length).map((r:any)=>r.conditionEvaluation.branches[0]);
+assert.equal(evaluations.length,probes.length);assert.equal(new Set(evaluations.flatMap((b:any)=>b.predicates.map((p:any)=>p.key))).size,audit.predicateKeys);
 assert.ok(evaluations.every((b:any)=>b.mechanicsState!=='unsupported'&&b.absenceAssessment&&b.inferenceBasis));
 assert.deepEqual(await readFile(join(root,'public/data/metadata.json')),publicBytes);
 console.log(JSON.stringify({globalSkills:audit.skills,globalBranches:audit.branches,predicateKeys:audit.predicateKeys,cases:22,wholeCatalog:'passed',sourceAudit:'passed',specificSkillHistory:'passed',inferenceBoundaries:'passed',visionTiming:'passed',metadata:'unchanged'}));

@@ -12,10 +12,17 @@ assert.ok((await readFile(one)).equals(await readFile(two)),'Repeated audits mus
 assert.ok((await readFile(join(root,'public/data/metadata.json'))).equals(before),'Source metadata must stay unchanged.');
 assert.ok((await readFile(one)).equals(await readFile(join(root,'docs/skill-effectiveness-coverage.json'))),'Published coverage snapshot must match current registry/catalog.');
 const report=JSON.parse(await readFile(one,'utf8')),metadata=JSON.parse(before.toString('utf8'));
-assert.equal(report.totals.skills,734);assert.equal(report.totals.branches,788);assert.equal(report.totals.effectRecords,971);assert.equal(report.totals.effectTypes,22);
-assert.equal(report.totals.directMagnitudeEffectRecords,933);assert.equal(report.totals.nonDirectMagnitudeEffectRecords,38);
-assert.deepEqual(report.totals.branchClassification,{'local-effect-formula-candidate':559,'initial-context-only':155,'partial-or-unsupported':74});
-assert.equal(report.branches.length,report.totals.branches);assert.equal(report.branches.reduce((n:number,b:any)=>n+b.effects.length,0),971);
+const branches=Object.values(metadata.skills).flatMap((s:any)=>s.branches);
+const effects=branches.flatMap(b=>b.effects);
+const totals=report.totals;
+assert.equal(totals.skills,Object.keys(metadata.skills).length);
+assert.equal(totals.branches,branches.length);
+assert.equal(totals.effectRecords,effects.length);
+assert.equal(totals.effectTypes,new Set(effects.map(e=>e.type)).size);
+assert.equal(totals.directMagnitudeEffectRecords+totals.nonDirectMagnitudeEffectRecords,effects.length);
+assert.equal(Object.values<number>(totals.branchClassification).reduce((n,v)=>n+v,0),branches.length);
+assert.equal(report.branches.length,branches.length);
+assert.equal(report.branches.reduce((n:number,b:any)=>n+b.effects.length,0),effects.length);
 assert.ok(report.effectTypes.every((e:any)=>e.calculation.metric&&e.calculation.requirements.length>0));
 for(const [code,name] of [[501,'Carnival legacy bonus'],[502,'Carnival status bonus'],[503,'Carnival motivation bonus']]){const calculation=report.effectTypes.find((e:any)=>e.code===code).calculation;assert.equal(calculation.formulaState,'partial');assert.equal(calculation.name,name);assert.equal(calculation.implementation,'unsupported-event-metadata');assert.equal(calculation.formulas.length,0);assert.ok(calculation.evidence.some((e:any)=>e.source.includes('IL2CPP metadata')&&e.locator.includes('declaration only')));}
 assert.equal(report.effectTypes.find((e:any)=>e.code===8).calculation.implementation,'vision-model');
@@ -38,4 +45,4 @@ assert.equal((await readFile(one,'utf8')).includes(root),false);
 await assert.rejects(run(process.execPath,['--import','tsx',cli,join(future,'metadata.json'),'--reference-dir',future],{cwd:root,windowsHide:true,timeout:15000}));
 assert.equal(JSON.parse(await readFile(join(future,'metadata.json'),'utf8')).skills[899999].branches[0].effects[0].type,999);
 await assert.rejects(run(process.execPath,['--import','tsx',cli,one,'--reference-dir',future,'ignored'],{cwd:root,windowsHide:true,timeout:15000}));
-console.log(JSON.stringify({skills:734,branches:788,effectRecords:971,effectTypes:22,wholeCatalog:'passed',deterministic:'passed',unknownCodes:'withheld',sourceMetadata:'unchanged'}));
+console.log(JSON.stringify({...report.totals,wholeCatalog:'passed',deterministic:'passed',unknownCodes:'withheld',sourceMetadata:'unchanged'}));

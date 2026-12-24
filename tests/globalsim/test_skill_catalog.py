@@ -2,6 +2,7 @@
 from copy import deepcopy
 from dataclasses import replace
 import hashlib
+import os
 import json
 from pathlib import Path
 import sys
@@ -172,10 +173,26 @@ class DisplayReferenceConcurrencyTests(unittest.TestCase):
 class InstalledCatalogTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        path=ROOT/'simulation/installed-bundles.json'
-        if not path.exists():raise unittest.SkipTest('Installed engine integration requires a packaged worker')
-        cls.base=next((r for r in reversed(json.loads(path.read_bytes())['bundles']) if r['kind']=='simulation' and r.get('persistentWorker')),None)
-        if not cls.base or not (ROOT/cls.base['artifact']).is_file():raise unittest.SkipTest('Packaged worker unavailable')
+        if os.environ.get('UMALYTICS_TEST_INSTALLED') != '1':
+            raise unittest.SkipTest('Run the installed-worker group after packaging')
+        lock = json.loads((ROOT/'simulation/source-lock.json').read_bytes())
+        path = ROOT/'simulation/installed-bundles.json'
+        if not path.is_file():
+            raise RuntimeError('Build the pinned simulator before running installed-worker')
+        # Exercise the same last simulation entry as current(), even if an older
+        # matching bundle also happens to be installed.
+        cls.base = next((r for r in reversed(json.loads(path.read_bytes())['bundles'])
+                         if r['kind'] == 'simulation'), None)
+        if not cls.base or not cls.base.get('persistentWorker') or cls.base.get('profile') != lock['version']:
+            raise RuntimeError(f"Expected pinned {lock['version']} persistent worker, found {cls.base and cls.base['engine_id']}")
+        artifact = ROOT/cls.base['artifact']
+        build = json.loads(artifact.with_name('build.json').read_bytes())
+        if (build.get('instrumentation', {}).get('sourceSha256') != lock['preparedSourceSha256'] or
+                build.get('sourceCommit') != lock['revision'] or build.get('development') or
+                build.get('upstreamCommit') != lock['upstreamRevision'] or
+                build.get('artifactSha256') != cls.base['artifact_sha256'] or
+                hashlib.sha256(artifact.read_bytes()).hexdigest() != cls.base['artifact_sha256']):
+            raise RuntimeError('Installed worker does not match the pinned release source and manifest')
 
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory(dir=ROOT/'.cache');self.addCleanup(self.temp.cleanup)
@@ -269,7 +286,7 @@ class InstalledCatalogTests(unittest.TestCase):
         from globalsim_bridge.skill_catalog import GRANDMASTERS_SOURCE
         _,_,config,refs = self.current()
         if (config.skill_catalog or {}).get('mechanicsSource')!=GRANDMASTERS_SOURCE:
-            self.skipTest('Current single-runner worker required')
+            self.fail('Current single-runner worker required')
         template = setup()['participants'][0]
         def runner(*extra):
             inventory = (110061,200331,200572,201352,201571,201611,*extra)
@@ -296,7 +313,7 @@ class InstalledCatalogTests(unittest.TestCase):
         from globalsim_bridge.skill_catalog import GRANDMASTERS_SOURCE
         _,_,config,refs = self.current()
         if (config.skill_catalog or {}).get('mechanicsSource')!=GRANDMASTERS_SOURCE:
-            self.skipTest('Current observation worker required')
+            self.fail('Current observation worker required')
         value = setup()
         value.update(courseId=10506,keepSeed=True,shuffleGates=False,seed=1)
         for i,p in enumerate(value['participants']):
@@ -345,7 +362,7 @@ class InstalledCatalogTests(unittest.TestCase):
         self.rows = {sid: rows[sid] for sid in ('1000013', '210281')}
         _, _, config, refs = self.current()
         if (config.skill_catalog or {}).get('mechanicsSource') != GRANDMASTERS_SOURCE:
-            self.skipTest('Requires a worker with event-only import support')
+            self.fail('Requires a worker with event-only import support')
         self.assertEqual(refs.skill_data['1000013'], refs.skill_data['1000012'])
         value = setup()
         value.update(courseId=10903, keepSeed=True, shuffleGates=False, seed=4)
@@ -396,7 +413,7 @@ class InstalledCatalogTests(unittest.TestCase):
         self.rows = {str(i): rows[str(i)] for i in speeds}
         _, _, config, refs = self.current()
         if (config.skill_catalog or {}).get('mechanicsSource') not in GRANDMASTERS_SOLO_SOURCES:
-            self.skipTest('Requires a worker with top-four targeting')
+            self.fail('Requires a worker with top-four targeting')
         value = setup()
         value.update(courseId=10903, keepSeed=True, shuffleGates=False, seed=4)
         # Same field, interchanging white and gold so each gets a chance to fire.
@@ -514,7 +531,7 @@ class InstalledCatalogTests(unittest.TestCase):
         from sandbox_service import SandboxService
         from test_sandbox import setup
         if not shutil.which('node') or not (ROOT/'simulation/analysis/worker.mjs').exists():
-            self.skipTest('Built dashboard worker required')
+            self.fail('Built dashboard worker required')
         future=deepcopy(ROWS['110671']);future.update(id=1234567,name_en='Future supported skill')
         self.rows['1234567']=future;self.revision='future'
         manifest,bundle,config,refs=self.current()
